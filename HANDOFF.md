@@ -1,0 +1,396 @@
+# HANDOFF.md — `localshield`: Lokaler, reversibler PII- & Secret-Firewall-Proxy (Projekt 3.2)
+
+> **Zweck dieses Dokuments:** Zentrale, verbindliche Informationsquelle („Single Source of Truth“) für alle KI-Agenten und menschlichen Entwickler, die dieses Projekt umsetzen.  
+> **Pflichtregel für jeden Agenten:** Lies diese Datei **vollständig** vor Beginn jeder Aufgabe und aktualisiere am Ende deiner Arbeit Abschnitt **9 (Lebendes Arbeitsprotokoll)** sowie ggf. getroffene Architekturentscheidungen in Abschnitt **5**.
+
+---
+
+## Projekt-Metadaten & Schnellstatus
+
+| Feld | Wert |
+|---|---|
+| **Projektbasis** | Projekt **3.2** aus `Softwarelücken_im_KI-Ökosystem_(H2_2026).pdf` (Priorität #1 im Bericht) |
+| **Produkt- & CLI-Name** | **`localshield`** (verbindlich gemäß ADR-001) |
+| **Tech-Stack** | **Rust** (Tokio, Hyper/Axum, `ort` ONNX-Runtime) + **Tauri v2** (Desktop-Tray, Phase 3) (ADR-002) |
+| **Lizenz (Core CLI)** | **MIT-Lizenz** (Open-Core-CLI, ADR-005) |
+| **Aktuelle Phase** | `Phase 0 abgeschlossen` (P0.1–P0.3 `DONE`; bereit für Gate-1-Review & Start von Phase 1: P1.1/P1.2/P1.4) |
+| **Repo-Status** | Git-Repo initialisiert (`main`), Cargo-Workspace unter `crates/localshield-*` (8 Crates), MIT-`LICENSE`, `AGENTS.md`, GitHub-Actions-CI, `localshield-core` Traits/Typen + 100 % synthetischer Gold-Testkorpus & Protokoll-Fixtures (`testdata/`) grün (54/54 Tests) |
+| **Ziel-Plattformen** | Linux, macOS, Windows (100 % CPU-lauffähig, **keine GPU erforderlich**) |
+| **Zuletzt aktualisiert** | 2026-12-22 |
+
+---
+
+## 1. Mission, Problemstellung & Produktpositionierung
+
+### 1.1 Das Problem (Marktlage H2 2026)
+Entwickler und KMU nutzen täglich lokale Coding-Agents (Claude Code, OpenAI Codex, Cursor, Google Antigravity, OpenCode). Dabei entstehen zwei akute, bisher nur unzureichend abgedeckte Datenabfluss-Pfade:
+1. **Entwickler-Secrets & interne Daten:** Coding-Agents lesen lokal `.env`-Dateien, Produktions-Logs, Datenbank-Dumps und Projektdateien ein und senden sie über HTTP-APIs oder MCP-Loops an Cloud-LLMs (laut Bericht: 3,2 % Secret-Leak-Rate in KI-Commits vs. 1,5 % Baseline; 22–26 % sensible Daten in hochgeladenen Dateien; 50 % der Entwickler nennen Datenschutz/Datensicherheit als größtes Akzeptanzhindernis).
+2. **DACH-/EU-Regulierungsdruck:** Europäische KMU, Agenturen, Kanzleien und Berufsgeheimnisträger (§ 203 StGB) stehen unter parallelem Druck durch **DSGVO (Art. 25/32)**, **EU AI Act Art. 50** (Durchsetzung seit 2. August 2026, Ablauf der Schonfrist für maschinenlesbare Kennzeichnung bestehender Systeme am 2. Dezember 2026) und **NIS-2/BSIG**. Bestehende Cloud-Wrapper (z. B. Langdock, Logicc Secure+) laufen für kleine Teams meist in US-Clouds und schützen lokale Coding-CLIs nicht.
+
+### 1.2 Produktvision
+Eine **lokale, native Firewall-Middleware** (Open-Core CLI + MCP-Proxy + spätere native Desktop-Tray-App), die sich transparent zwischen Coding-Agents und Cloud-/LLM-APIs sowie MCP-Server schaltet:
+- **Scant alle 5 Daten-Tore** (kein blinder Fleck bei `system`-Prompts oder `CLAUDE.md`).
+- **Kombiniert deterministische EU-/DACH-Validatoren & Secret-Erkennung mit lokalem CPU-NER (ONNX).**
+- **Ersetzt PII reversibel durch typisierte, session-konsistente Platzhalter** (z. B. `<KUNDE_1>`, `<IBAN_1>`) und **rehydriert sie verlustfrei im SSE-Streaming inkl. JSON-Tool-Call-Argumenten**.
+- **Blockiert harte Secrets (Fail-Closed)** und erzeugt ein **lokales, prüfbares Audit-Log** (Compliance-Quittungen).
+
+### 1.3 Rechtlicher Realismus (verbindlich für Code, Doku & UI-Texte)
+- **Kein falsches Compliance-Versprechen:** Ein lokaler Proxy **ersetzt keinen Auftragsverarbeitungsvertrag (AVV)**, weil statistische NER-Modelle Restfehler haben können und eine Kontext-Reidentifikation prinzipiell möglich bleibt.
+- **Korrekte Positionierung:** Technische Datenminimierungs- und Pseudonymisierungsmaßnahme nach **Art. 25 & Art. 32 DSGVO**, harter **Secret-Blocker vor Egress**, und prüfbarer lokaler Nachweis, welche sensiblen Daten vor dem Versand entfernt oder blockiert wurden.
+
+### 1.4 Strategischer Burggraben („Moat“) & Geschäftsmodell (Kontext für Produktentscheidungen)
+- **Moat:** Deterministische europäische/DACH-ID-Normalisierung mit Prüfziffern (IBAN, DE Steuer-ID/Steuernummer, USt-IdNr., AT SVNR, CH AHV), lückenlose Abdeckung aller 5 Daten-Tore, saubere Streaming-Rehydrierung inkl. Tool-Calls, prüfbare Audit-Quittungen.
+- **Open-Core-Strategie:** Kostenlose Open-Source-CLI als Vertrauens- und Verbreitungskanal -> Pro Desktop-Tray-App (Einmalkauf ~€59–€99) -> Team-Compliance-Paket (€149–€399/Monat). **Keine eigenen Token-Kosten / 100 % lokal/BYOK.**
+
+---
+
+## 2. Verbindliche Invarianten („Non-Negotiables“)
+
+Kein Agent darf diese Regeln verletzen. Verstöße gelten als kritischer Blocker im Review:
+
+1. **Loopback-Only Default:** Der HTTP-/MCP-Proxy bindet standardmäßig ausschließlich an `127.0.0.1` (und `[::1]` falls explizit konfiguriert). **Niemals** standardmäßig an `0.0.0.0` binden. Eine Öffnung im LAN darf nur per explizitem Opt-in-Flag + deutlicher Sicherheitswarnung möglich sein.
+2. **Strict Fail-Closed:** Wenn ein Scanner, Parser, JSON-Decoder, ONNX-Worker oder Policy-Check fehlschlägt, abstürzt oder ein Timeout überschreitet, wird der Request **blockiert** (z. B. HTTP `503`/`422` bzw. MCP-Error mit sauberer Diagnosemeldung). Daten dürfen im Fehlerfall **niemals** still und ungescannt an die Upstream-API durchgereicht werden.
+3. **Alle 5 Daten-Tore sind Pflicht:** User-Prompts, System-Prompts/Kontextdateien (`CLAUDE.md`/`AGENTS.md`), RAG-Chunks/eingebettete Dateien, MCP-Tool-Argumente und Tool-Antworten müssen alle durch die Pipeline laufen. Keine Ausnahme für das `system`-Feld!
+4. **Zero Plaintext Leak in Logs & Audit:** Weder Anwendungs-Logs noch das Audit-Log dürfen erkannte Secrets oder Klartext-PII ungeschwärzt auf die Festplatte schreiben. Audit-Einträge speichern Metadaten (Typ, Tor, Aktion, Länge/Hash, Platzhalter-ID), nicht den Klartext.
+5. **Ephemerer Session-Vault (RAM-First):** Die Zuordnungstabelle `Klartext <-> Platzhalter` lebt standardmäßig ausschließlich im Arbeitsspeicher (mit TTL/Zeroize beim Beenden). Persistenz nur optional und stark verschlüsselt.
+6. **Zero Telemetry / Zero Unsolicited Egress:** Die Software selbst sendet keinerlei Telemetrie, Crash-Reports oder Modell-Anfragen ins Internet. Einziger ausgehender Traffic ist der explizit konfigurierte Upstream-LLM-Call.
+7. **Prompt-Cache-Stabilität:** Innerhalb derselben Session/Projekt-Scope muss derselbe Klartext **deterministisch** auf denselben Platzhalter gemappt werden (`Max Mustermann` -> immer `<PERSON_1>`), und unveränderte Request-Teile (insb. Prefix, `cache_control`-Marker, Tool-Reihenfolge) dürfen strukturell nicht unnötig umgeordnet werden, um Prompt-Cache-Treffer (Anthropic/OpenAI) nicht zu zerstören.
+8. **100 % CPU-lauffähig & Offline-testbar:** Alle Entwicklungs-, Unit-, Integrations- und Benchmark-Tests müssen auf einem normalen Laptop ohne GPU und ohne kostenpflichtige Live-API-Calls (mittels lokaler Mock-Upstreams & aufgezeichneter Protokoll-Fixtures) ausführbar sein.
+
+---
+
+## 3. Wettbewerbs-Check & Pflicht-Differenzierung (Anti-Patterns vermeiden)
+
+Jede bekannte Schwäche bestehender Lösungen muss durch **explizite Architektur-Regeln und automatisierte Regressionstests** abgedeckt werden:
+
+| Referenz-Tool | Was es gut macht | Bekannte Schwäche (Stand Dez. 2026) | Unsere verbindliche Gegenmaßnahme |
+|---|---|---|---|
+| **Microsoft Presidio** (`v2.2.366`) | Breite Basis-Bibliothek | Kein Proxy, kein Vault, kein Streaming; verfehlte im **Wavect-Test (Dez. 2026)** 10/10 gruppierte spanische IBANs, AT-SVNR und IBANs, sobald ein längeres Wort direkt folgte. | Eigene deterministische Normalisierer + Prüfziffern-Validatoren vor NER; verpflichtende **Wavect-Regression-Testsuite** (gruppierte EU-IBANs, adjazente Wörter, AT-SVNR). |
+| **PrivAiTe** (`v0.8.5`) | Gute Referenz-Architektur: Streaming-Rehydrierung inkl. JSON-Tool-Argumenten + Fail-Closed | Keine Desktop-GUI, keine DACH-Erkenner; **lässt `system`-Prompts und `CLAUDE.md` ungescannt**; **bindet default an `0.0.0.0`**. | `system`-Feld und injizierte Dateien sind Pflicht-Tor #2; striktes `127.0.0.1`-Default; DACH-Normalisierer; später native Desktop-Tray-App. |
+| **Textwash Pro** | Starke lokale Offline-Anonymisierung für Dokumente | Kein Drop-in HTTP-/MCP-Proxy für Coding-CLIs & Entwickler-Secrets. | Fokus auf Entwickler-Protokolle (`/v1/messages`, `/v1/responses`, `/v1/chat/completions`, MCP) + Secret-Erkennung. |
+| **Langdock / Logicc** | DSGVO-Marketing für KMU | Laufen für kleine Teams in US-Cloud (Azure), schützen lokale Coding-CLIs nicht. | 100 % lokale Ausführung auf dem Entwicklerrechner/KMU-Host, nahtlose CLI-Integration. |
+
+---
+
+## 4. Funktionale Anforderungen & Systemarchitektur
+
+### 4.1 High-Level Datenfluss
+
+```mermaid
+flowchart LR
+    Agent["Coding-Agent\n(Claude Code / Codex / Cursor / Antigravity)"]
+    
+    subgraph LocalProxy["Lokaler Firewall-Proxy (127.0.0.1)"]
+        direction TB
+        Ingress["Protokoll-Adapter\nHTTP (/v1/messages, /v1/responses, /v1/chat/completions)\n& MCP (stdio / Streamable HTTP)"]
+        Stage1["Stufe 1: Deterministisch\nSecrets + EU/DACH Normalisierer\n& Prüfziffern (<5 ms)"]
+        Stage2["Stufe 2: CPU-NER (ONNX)\nPersonen, Firmen, Adressen\n(<30 ms, lokal)"]
+        Policy["Policy-Engine\nBlock / Redact / Allowlist\n(Fail-Closed)"]
+        Vault[("Session-Vault\nRAM-only Mapping\nKlartext zu Platzhalter")]
+        Rehydrate["Streaming-Rehydrator\nSSE Chunk-Buffer +\nJSON-Tool-Argument-Escaping"]
+        Audit[("Lokales Audit-Log\nAppend-only / Hash-Chain\n(Zero-Plaintext)")]
+    end
+
+    Upstream["Cloud LLM API\n(Anthropic / OpenAI / EU-API)"]
+    MCPServer["Lokale / Remote MCP-Server"]
+
+    Agent -->|"1. Egress Request (Tore 1-4)"| Ingress
+    Ingress --> Stage1 --> Stage2 --> Policy
+    Policy <--> Vault
+    Policy --> Audit
+    Policy -->|"Redacted Request"| Upstream
+    Upstream -->|"2. SSE Stream / Tool Calls"| Rehydrate
+    Rehydrate <--> Vault
+    Rehydrate -->|"3. Rehydrated Response / Tool Args"| Agent
+    Agent <-->|"4. MCP Tool Calls & Outputs (Tore 4-5)"| Ingress
+    Ingress <--> MCPServer
+```
+
+### 4.2 Die 5 Daten-Tore (Detail-Spezifikation)
+
+| Tor | Beschreibung | Technische Fundstellen im Protokoll | Verhalten |
+|---|---|---|---|
+| **Tor 1: User-Prompts** | Direkte Eingaben des Entwicklers/Nutzers | `messages[].content` (`role: user`), Responses API `input` | Scannen -> Redact/Block -> ggf. Rehydrieren im Rückweg |
+| **Tor 2: System-Prompts & Kontextdateien** | System-Anweisungen, `CLAUDE.md`, `AGENTS.md`, `.cursor/rules` | Anthropic `system` (String oder Content-Block-Array), OpenAI `system`/`developer`-Messages | **Darf niemals übersprungen werden!** Cache-Prefix-Stabilität wahren |
+| **Tor 3: RAG-Chunks, Dateien & Logs** | Eingelesene Code-Dateien, `.env`, Stacktraces, DB-Dumps im Kontext | Große Textblöcke in `user`-/`tool_result`-/`document`-Content-Blöcken | Harte Secret-Prüfung (`.env`, URIs, Keys) + PII-Redaction |
+| **Tor 4: MCP-Tool-Argumente** | Argumente, die das LLM an lokale Tools schickt oder über MCP sendet | Anthropic `tool_use.input` / `input_json_delta`; OpenAI `tool_calls[].function.arguments`; MCP `tools/call` `params.arguments` | Ausgehend zum LLM: Redact. **Eingehend vom LLM zum lokalen Tool:** Rehydrieren (mit sauberem JSON-Escaping!), damit das lokale Tool mit den echten Parametern arbeiten kann |
+| **Tor 5: Tool-Antworten** | Rückgaben lokaler Tools / MCP-Server, die zurück ans LLM gehen | Anthropic `tool_result.content`; OpenAI `role: tool` / `function_call_output`; MCP `tools/call` Result | **Hochkritische Leak-Quelle** (z. B. `cat .env`, SQL-Query-Result, Log-Output) -> Vollscan Stufe 1 + 2 vor Versand ans LLM |
+
+### 4.3 Multi-Stage Erkennungs-Pipeline
+
+#### Stufe 1: Deterministische Erkenner, Normalisierer & Prüfziffern (Priorität P0 / Phase 1)
+Läuft immer **vor** dem NER-Modell und besitzt bei Überschneidungen Vorrang (Overlap-Resolution: Längster / spezifischster deterministischer Match gewinnt).
+
+**Kategorie A — Entwickler-Secrets (Default-Aktion: `BLOCK` oder `REDACT_ONEWAY`, konfigurierbar):**
+- Cloud- & API-Keys: Anthropic (`sk-ant-...`), OpenAI (`sk-...`, `sk-proj-...`), AWS (`AKIA...`, `ASIA...`, AWS Secret Key im Kontext), GCP/Firebase Keys, Stripe (`sk_live_...`, `rk_live_...`), GitHub (`ghp_...`, `github_pat_...`), GitLab (`glpat-...`), Slack (`xoxb-...`, `xoxp-...`), HuggingFace (`hf_...`).
+- Auth & Krypto: JWTs (`eyJ...` mit Header/Payload-Validierung), PEM Private Keys (`-----BEGIN ... PRIVATE KEY-----`), SSH Private Keys.
+- Infrastruktur: Datenbank-URIs mit Credentials (`postgres://user:pass@host`, `mysql://`, `mongodb+srv://`, `redis://`), Basic-Auth-URLs, `.env`-Key-Value-Zuweisungen für sensible Variablennamen (`*_SECRET`, `*_TOKEN`, `*_PASSWORD`, `*_API_KEY`, `DATABASE_URL`).
+- High-Entropy-Erkennung: Shannon-Entropy-Heuristik nur in Kombination mit Kontext-Schlüsselwörtern (um False Positives bei Git-SHAs, UUIDs oder Base64-Assets gering zu halten).
+
+**Kategorie B — EU- & DACH-PII mit Normalisierung & mathematischer Prüfziffern-Validierung (Default-Aktion: `REDACT_REVERSIBLE`):**
+- **EU-IBANs (alle SEPA-Länder, insb. DE, AT, CH, ES, FR, NL, IT):**
+  - Normalisierer entfernt Leerzeichen/Bindestriche in gruppierten Formaten (z. B. `DE89 3704 0044 0532 0130 00`, `ES91 2100 0418 4502 0005 1332`).
+  - Darf **nicht** an nachfolgenden Wörtern oder fehlenden Standard-Wortgrenzen scheitern (expliziter Fix gegen den dokumentierten Presidio-/Wavect-Fehler!).
+  - Strikte Ländercode-Längenprüfung + **ISO 13616 MOD-97-10 Prüfziffern-Validierung** (eliminiert nahezu 100 % der False Positives).
+- **Deutsche Steuer-ID (Steuerliche Identifikationsnummer / IdNr):** 11 Ziffern, optional getrennt, **ISO 7064 Mod 11,10 Prüfziffer** + Regel (eine Ziffer genau 2x oder 3x in den ersten 10 Stellen).
+- **Deutsche Steuernummer (StNr):** Bundesland-spezifische Trennzeichen-Formate (`123/456/78901`, `12/345/67890` etc.) + 13-stelliges bundeseinheitliches ELSTER-Format (mit Kontext-Schlüsselwort-Boost zur False-Positive-Vermeidung).
+- **USt-IdNr. / VAT-ID:** `DE` + 9 Ziffern (Prüfziffer), `ATU` + 8 Ziffern (Prüfziffer), `CHE-xxx.xxx.xxx MWST` (Modulo-11-Prüfziffer).
+- **Österreichische Sozialversicherungsnummer (AT-SVNR):** 10-stellig (`NNNN DDMMYY`), gewichtete Modulo-11-Prüfziffer (explizit im Wavect-Test als Lücke identifiziert!).
+- **Schweizer AHV-Nummer:** `756.NNNN.NNNN.NC`, EAN-13-Prüfziffer.
+- **Allgemeine PII:** E-Mail-Adressen, DACH-Telefonnummern (`+49`, `+43`, `+41`, `0...`), Kreditkartennummern (Luhn-Check), IPv4/IPv6 (optional konfigurierbar, da Entwickler oft `127.0.0.1` oder RFC1918-IPs im Code diskutieren -> Standard: private/Dokumentations-IPs allowlisten!).
+
+#### Stufe 2: Leichtgewichtiges lokales CPU-NER-Modell via ONNX (Priorität P1 / Phase 2)
+- Erkennt kontextuelle, nicht-strukturierte PII auf Deutsch und Englisch: `PERSON`, `ORG` (Kunden/Firmen), `LOC`/`ADDRESS`.
+- Laufzeit: Lokale ONNX-Runtime (CPU-only, INT8-quantisiertes kompaktes Modell wie multilingual MiniLM/DistilBERT-NER oder GLiNER-small-ONNX).
+- Budget: Ziel-Latenz `< 30 ms` pro typischem Prompt-Chunk auf einer Standard-Laptop-CPU; Modell-Download nur einmalig mit SHA-256-Check oder direkt gebündelt.
+- **Code-Awareness / False-Positive-Schutz:** Programmier-Bezeichner (Variablennamen, Imports, Standard-Bibliotheken, bekannte Tech-Firmen wie `React`, `PostgreSQL`, `Anthropic`, `GitHub`) dürfen nicht fälschlich als `<PERSON_1>` oder `<KUNDE_1>` geschwärzt werden -> kombinierte Heuristik (Code-Block-Kontext + Tech-Allowlist + Confidence-Threshold).
+
+#### Stufe 3: Platzhalter-Format & Session-Vault
+- **Platzhalter-Syntax (verbindlich gemäß ADR-003):** `<TYPE_N>`, z. B.:
+  - `<IBAN_1>`, `<STEUER_ID_1>`, `<KUNDE_1>`, `<PERSON_1>`, `<EMAIL_1>`, `<SECRET_BLOCKED_1>`
+  - Typnamen in `UPPER_SNAKE_CASE`, fortlaufende 1-basierte Indizes pro Typ und Session.
+- **Konsistenz:** Innerhalb einer Session (identifiziert per Header, Workspace-ID oder Proxy-Instanz) bildet derselbe normalisierte Wert immer auf denselben Platzhalter ab.
+- **Kollisionsschutz:** Falls der Original-Text bereits einen String enthält, der wie ein Platzhalter aussieht (z. B. Code/XML/TypeScript-Generics), werden nur Platzhalter rehydriert, die aktiv im Session-Vault registriert sind; bei Bedarf überspringt der Counter bereits im Original-Input vorkommende Indizes.
+
+#### Stufe 4: Streaming-Rehydrierung (SSE & JSON-Tool-Argumente)
+Dies ist eine der technisch anspruchsvollsten Komponenten — hier dürfen keine Abkürzungen genommen werden:
+- **Chunk-Boundary-Buffering:** LLM-Streams trennen Tokens an beliebigen Byte-/Zeichengrenzen (z. B. Chunk 1 endet mit `<IB`, Chunk 2 liefert `AN_1> ist`). Der Stream-Rehydrator führt einen kleinen State-Machine-/Lookahead-Puffer:
+  - Solange das Suffix eines Chunks ein gültiges Präfix eines Platzhalters sein könnte (z. B. `<`, `<I`, `<IBAN_1`), wird genau dieses Suffix zurückgehalten, bis der nächste Chunk den Platzhalter abschließt oder widerlegt.
+  - Am Stream-Ende (`[DONE]` / `message_stop`) wird der Restpuffer garantiert geflusht.
+- **JSON-Escaping in Tool-Calls:** Wenn in Anthropic `content_block_delta` (`type: "input_json_delta"`, Feld `partial_json`) oder OpenAI `delta.tool_calls[].function.arguments` ein Platzhalter rehydriert wird, enthält der Originalwert möglicherweise Zeichen wie `"`, `\`, `\n`, `\t`. Der Rehydrator muss erkennen, dass er sich in einem **JSON-encoded-String-Kontext** befindet, und den rehydrierten Wert **JSON-escaped** einfügen, sodass das zusammengesetzte Tool-JSON 100 % valide bleibt!
+- **One-Way-Secrets:** Als `REDACT_ONEWAY` markierte Secrets werden auf dem Rückweg **nicht** in freien Chat-Text rehydriert (nur ggf. bei explizit erlaubten lokalen MCP-Tool-Calls).
+
+#### Stufe 5: Lokales, prüfbares Audit-Log
+- Format: Append-only JSONL oder SQLite mit optionaler kryptografischer Hash-Verkettung (`prev_hash` -> `entry_hash` via SHA-256), um Manipulationen erkennbar zu machen.
+- Felder pro Event: `event_id`, `timestamp_utc`, `session_id`, `client_id`, `upstream_host`, `gate` (`user_prompt` | `system_prompt` | `rag_chunk` | `mcp_tool_args` | `tool_result`), `action` (`redacted` | `blocked` | `rehydrated` | `allowed`), `findings` (Array aus `{entity_type, detector_stage, count, placeholder_id, sha256_prefix_salted}`), `latency_ms`.
+- Export: `audit export --format json|csv|markdown` als fertige DSGVO-Art.-25/32-Prüfquittung.
+
+### 4.4 Protokolle & Client-Integrationen
+Offene Protokolle haben strikt Vorrang vor fragilen CLI-Wrappern:
+1. **Anthropic Messages API:** `POST /v1/messages` (Non-Streaming & SSE-Streaming, `system`-String/Blocks, `tools`, `tool_use`, `tool_result`, `thinking`-Blöcke, `cache_control`-Erhalt).
+   - Client-Integration: `ANTHROPIC_BASE_URL=http://127.0.0.1:<PORT>` (Claude Code).
+2. **OpenAI APIs:** `POST /v1/chat/completions` und `POST /v1/responses` (Non-Streaming & SSE-Streaming, `tool_calls`, `function_call_output`).
+   - Client-Integration: `OPENAI_BASE_URL=http://127.0.0.1:<PORT>/v1` (Codex, Cursor, OpenCode, eigene Apps).
+3. **MCP (Model Context Protocol):**
+   - Modus A: `stdio`-Wrapper (`localshield mcp-wrap -- <original-mcp-server-cmd>`) — fängt JSON-RPC `tools/call` Requests (Rehydrierung vor lokalem Tool / Redaction) und `tools/call` Responses (Scan vor Rückgabe an den Agent!) ab.
+   - Modus B: Streamable HTTP / SSE MCP-Proxy.
+   - Bonus (Synergie aus Bericht 3.3 & 3.5): Deterministische Sortierung der `tools/list`-Antwort, damit MCP-Reconnects den Prompt-Cache nicht invalidieren.
+4. **Perspektivisch (Phase 3+):** Google Gemini API, Agent Client Protocol (ACP), Agent Host Protocol (AHP).
+
+---
+
+## 5. Technologie-Entscheidungen & Architecture Decision Records (ADRs)
+
+> **Status-Legende:** `PROPOSED` = Empfehlung für den Start, sollte vom Projektverantwortlichen bestätigt werden, bevor größerer Code geschrieben wird. `ACCEPTED` = Verbindlich. `SUPERSEDED` = Ersetzt.
+
+| ADR | Thema | Entscheidung / Empfehlung | Begründung & Details | Status |
+|---|---|---|---|---|
+| **ADR-001** | **Produkt- & Binary-Name** | **`localshield`** | Kurzer, einprägsamer CLI-Befehl (`localshield`), konsistent für Cargo-Workspace, Config-Pfade (`~/.config/localshield/`, `.localshield.toml`) und DACH-/internationale Positionierung. | `ACCEPTED` |
+| **ADR-002** | **Core-Programmiersprache & Runtime** | **Rust** (Tokio + Hyper/Axum + `ort` für ONNX + **Tauri v2** für Desktop-Tray) | Einzelne kompakte Binary für Win/macOS/Linux; Memory Safety für Security-Proxy; Sub-Millisekunden-Latenz bei Regex/Streaming; nahtlose Tauri-v2-Integration ohne IPC-Sidecar; native CPU-ONNX-Runtime über `ort`. | `ACCEPTED` |
+| **ADR-003** | **Platzhalter-Format** | **`<TYPE_N>`** (z. B. `<IBAN_1>`, `<KUNDE_1>`, `<PERSON_1>`) | Entspricht exakt dem Bericht (Abschnitt 3.2), ist für LLMs sehr stabil und eindeutig; Rehydrierung erfolgt strikt gegen aktiv im Session-Vault registrierte Platzhalter (Kollisionsschutz gegen Code/Generics). | `ACCEPTED` |
+| **ADR-004** | **CPU-NER-Modell (Phase 2)** | Multilinguales/Deutsches INT8-ONNX-NER-Modell (z. B. `onnx-community/gliner_multi-v2.1` oder `Babelscape/wikineural-multilingual-ner` quantisiert) | Muss Deutsch + Englisch stark abdecken, lizenzrechtlich kommerziell nutzbar (Apache-2.0/MIT) und `< 300 MB` auf Disk / `< 30 ms` pro Chunk auf CPU sein. Endgültige Auswahl durch Benchmark in Phase 2. | `PROPOSED` |
+| **ADR-005** | **Lizenzmodell (Open-Core)** | **MIT-Lizenz** für den Open-Core-CLI-Kern & Detektoren; kommerzielle/proprietäre Module separat für Desktop-Pro-UI & Team-Compliance | Maximales Vertrauen und einfache Adoption bei Entwicklern & Datenschutzbeauftragten (Auditierbarkeit des Kerns) bei klarer Open-Core-Trennung. | `ACCEPTED` |
+| **ADR-006** | **Audit-Log-Speicher** | Append-only JSONL (Phase 1) mit SHA-256 Hash-Chain; optional SQLite-Index (Phase 2/3) | Extrem einfach inspizierbar, git-/SIEM-freundlich, zero external dependencies. | `PROPOSED` |
+
+---
+
+## 6. Umsetzungs-Roadmap & Arbeitspakete
+
+Die Umsetzung folgt dem **14-Tage-Validierungsplan** und dem **3–5-Wochen-MVP-Plan** aus Abschnitt 5 des Berichts: Zuerst ein rasiermesserscharfer, messbarer CLI-Kern („Schmerz-Beweis“), dann MCP & CPU-NER, dann Desktop-Tray-App.
+
+### Phase 0: Architektur-Freeze & Test-Fundament (Tag 1)
+- [x] **P0.1:** Kern-ADRs (ADR-001 `localshield`, ADR-002 Rust + Tauri v2 + `ort`, ADR-003 `<TYPE_N>`, ADR-005 MIT-Lizenz) finalisiert und auf `ACCEPTED` gesetzt.
+- [x] **P0.2:** Rust Cargo-Workspace & Repository initialisieren (`git init`, `LICENSE` mit MIT, Cargo-Workspace unter `crates/localshield-*`, CI-Pipeline für Linux/macOS/Windows, `cargo clippy` / `cargo fmt`).
+- [x] **P0.3:** **DACH- & Secret-Gold-Testkorpus erstellen** (100 % synthetische Daten! Keine echten fremden PII/Keys):
+  - Synthetische deutsche Geschäftsdokumente (Rechnungen, Verträge, Support-Tickets).
+  - Explizite **Wavect-Regression-Cases** (10+ gruppierte EU-/ES-/DE-/AT-/CH-IBANs, IBAN direkt gefolgt von langem Wort, AT-SVNR).
+  - Synthetische `.env`-Dateien, Fake-API-Keys, Fake-JWTs, DB-URIs, Produktions-Log-Ausschnitte.
+  - Realistische Negative-Cases (False-Positive-Suite: Git-SHAs, UUIDs, Code-Snippets, RFC1918-IPs, Preisangaben, Bestellnummern).
+  - Aufgezeichnete JSON/SSE-Fixtures für Anthropic `/v1/messages` (inkl. `system`, `tool_use`, `input_json_delta`, `tool_result`) und OpenAI `/v1/chat/completions` + `/v1/responses`.
+
+**Definition of Done (Phase 0):** Build läuft grün, Gold-Testkorpus liegt versioniert im Repo, ADRs 001–003 sind bestätigt.
+
+---
+
+### Phase 1: Core CLI & HTTP-Privacy-Proxy — „Schmerz-Beweis“ (Tage 2–7)
+Ziel: Ein sofort nutzbares Ein-Befehl-CLI, das reale Coding-Sessions (Claude Code, Codex, Cursor) schützt und messbare Vorher-Nachher-Funde liefert.
+
+- [ ] **P1.1 — Deterministische Detector-Engine (Stufe 1):**
+  - Secret-Detektoren (Cloud/API-Keys, JWTs, PEM/SSH, DB-URIs, `.env`-Muster).
+  - DACH/EU-Normalisierer & Prüfziffern-Validatoren: EU-IBAN (MOD-97-10), DE Steuer-ID (ISO 7064 Mod 11,10), DE Steuernummer, USt-IdNr. (DE/AT/CH), AT-SVNR (Mod 11), CH-AHV (EAN-13), E-Mail, DACH-Telefon, Kreditkarten (Luhn).
+  - Deterministische Overlap-Resolution & konfigurierbare Allowlists.
+- [x] **P1.2 — Session-Vault & Policy-Engine:**
+  - RAM-only, thread-safe Mapping (`Klartext <-> <TYPE_N>`), session-konsistent (Prompt-Cache-freundlich), Zeroize beim Beenden.
+  - Regeln pro Entity-Typ: `BLOCK` (bricht Request mit klarer Fehlermeldung ab), `REDACT_REVERSIBLE`, `REDACT_ONEWAY`, `ALLOW`.
+  - Strikter **Fail-Closed**-Wrapper um jede Pipeline-Stufe.
+- [ ] **P1.3 — HTTP-Proxy & Protokoll-Adapter (Tore 1, 2, 3, HTTP-Teil von 4 & 5):**
+  - Bindet strikt an `127.0.0.1:<PORT>`.
+  - Vollständiger Parser/Rewriter für **Anthropic `/v1/messages`** (inkl. `system` String/Array, `messages`, `tool_use`, `tool_result`, Erhalt von `cache_control` und Header-Passthrough).
+  - Vollständiger Parser/Rewriter für **OpenAI `/v1/chat/completions` & `/v1/responses`**.
+- [ ] **P1.4 — Streaming-Rehydrator (SSE + JSON-Tool-Arguments):**
+  - Chunk-übergreifende State-Machine (getestet mit 1-Byte-Fuzzing-Splits!).
+  - Kontextsensitives JSON-Escaping innerhalb von `input_json_delta` und `tool_calls[].function.arguments`.
+- [ ] **P1.5 — CLI & Lokales Audit-Log:**
+  - Befehle: `start` (Proxy starten + Live-TUI/Log-Summary), `scan <path>` (lokales Trocken-Audit auf Dateien/Repos), `audit` (Anzeige & Export der Hash-chained JSONL-Quittungen), `doctor` (prüft Client-Env-Konfiguration).
+- [ ] **P1.6 — Empirischer Benchmark (Tage 4–7 aus Bericht):**
+  - Testlauf gegen den Gold-Testkorpus + reale lokale Coding-Agent-Sessions (Mock + realer Smoke-Test).
+  - Messbericht erstellen: Precision/Recall pro DACH-Kategorie, Latenz (P50/P95/P99), 0 Leaks bei Fail-Closed-Tests.
+
+**Definition of Done (Phase 1):**
+- Claude Code & Codex funktionieren end-to-end über den lokalen Proxy inkl. Streaming & Tool-Calls.
+- 100 % Erkennung auf den Wavect-Regression-Cases (gruppierte IBANs, adjazente Wörter, AT-SVNR) und Secret-Fixtures.
+- Fuzz-Tests mit beliebigen SSE-Chunk-Splits bestehen fehlerfrei.
+- Fail-Closed-Tests beweisen: bei injiziertem Fehler geht 0 Byte an den Mock-Upstream.
+- `system`-Prompts und `CLAUDE.md`-Inhalte werden nachweislich gescannt.
+
+---
+
+### Phase 2: MCP-Privacy-Proxy, CPU-ONNX-NER & Projekt-Policies (Wochen 2–3)
+Ziel: Vollständige Abdeckung aller 5 Daten-Tore inkl. unstrukturierter PII (Namen/Kunden/Adressen) und MCP-Ökosystem.
+
+- [ ] **P2.1 — MCP-Proxy (Tore 4 & 5 nativ):**
+  - `mcp-wrap` für `stdio`-MCP-Server und HTTP/SSE-Proxy für Remote-MCP-Server.
+  - Rehydrierung eingehender `tools/call`-Argumente (damit lokale Tools echte Pfade/IDs erhalten) + vollständiger Scan der `tools/call`-Antworten vor Rückgabe ans LLM.
+  - Deterministische Sortierung von `tools/list` (Cache-Schutz).
+- [ ] **P2.2 — Stufe-2 CPU-NER-Engine (ONNX):**
+  - Integration eines lokalen, quantisierten multilingualen/deutschen ONNX-Modells (CPU-only, optional abschaltbar per Flag für Ultra-Low-Latency-Modus).
+  - Code-Awareness-Filter gegen False Positives in Source-Code.
+  - Modell-Integritätsprüfung (SHA-256) beim Laden.
+- [ ] **P2.3 — Konfigurations- & Policy-System:**
+  - Globale Config (`~/.config/localshield/policy.toml`) + projektlokale Overrides (`.localshield.toml`).
+  - Benutzerdefinierte Mandanten-/Projekt-Wörterbücher (z. B. Firmennamen, Projektnamen, interne Codenamen -> sofortiges deterministisches Matching als `<KUNDE_N>`).
+  - Vordefinierte Presets: `dev-strict`, `dach-kmu-dsgvo`, `kanzlei-203-stgb`.
+- [ ] **P2.4 — Compliance-Report-Generator:**
+  - Exportierbare Prüfquittungen (JSON/CSV/Markdown/HTML) mit Hash-Chain-Verifikation (`audit verify`).
+
+**Definition of Done (Phase 2):**
+- End-to-End-Test mit echtem lokalen MCP-Testserver beweist: Tool erhält rehydrierte Argumente, und `.env`/IBAN in der Tool-Antwort wird vor dem LLM zuverlässig geschwärzt/blockiert.
+- ONNX-NER erkennt deutsche Personen-/Firmennamen mit `< 30 ms` Median-Latenz auf CPU ohne GPU.
+
+---
+
+### Phase 3: Native Desktop-Tray-App (Wochen 3–5)
+Ziel: Nicht-CLI-affine DACH-KMU-Nutzer und Entwickler mit poliertem Desktop-Komfort (Windows, macOS, Linux).
+
+- [ ] **P3.1 — Desktop-Tray-App (Empfehlung: Tauri v2):**
+  - System-Tray-Icon mit Ampel-Status (Aktiv / Blockiert / Pausiert / Fehler).
+  - Live-Activity-Feed (Echtzeit-Übersicht der erkannten & geschützten Events — strikt ohne Klartext!).
+  - One-Click-Integrations-Assistent (generiert/prüft Env-Konfiguration für Claude Code, Codex, Cursor).
+  - Visueller Policy- & Mandanten-Wörterbuch-Editor + One-Click-Audit-Export.
+- [ ] **P3.2 — Installer & Packaging:**
+  - Signierbare Builds für macOS (`.dmg`), Windows (`.msi`/`.exe`), Linux (`.AppImage`/`.deb`).
+
+---
+
+### Phase 4: Team- & Enterprise-Compliance (Post-MVP / Monetarisierung)
+- [ ] Zentrale, signierte Policy-Verteilung für Teams (Git/HTTPS-Pull mit Signaturprüfung).
+- [ ] OS-Keychain-Integration für Upstream-API-Keys & MCP-Credentials (Synergie mit Projekt 3.5).
+- [ ] Signierte Monats-Compliance-Nachweise für Datenschutzbeauftragte (DSGVO Art. 25/32, EU AI Act Art. 50 Dokumentation).
+
+---
+
+## 7. Test-, Verifikations- & Qualitätsstrategie
+
+Da dieses Produkt eine **Sicherheits- und Compliance-Komponente** ist, gelten strenge Verifikationsstandards:
+
+1. **Test-Pyramide (100 % lokal auf CPU ausführbar):**
+   - **Unit-Tests:** Jeder DACH-Validator (gültige/ungültige Prüfziffern, gruppierte Formate, Randfälle ohne Leerzeichen vor/nach dem Treffer) und jeder Secret-Pattern.
+   - **Property- & Fuzz-Tests (Pflicht für Streaming):** Zerlegt jeden SSE-Stream in zufällige 1-Byte- bis N-Byte-Chunks und prüft, dass der rehydrierte Stream byte-genau dem erwarteten Ergebnis entspricht und jeder `input_json_delta`-Tool-Call zu **100 % validem JSON** parst.
+   - **Protokoll-Integrations-Tests:** Lokaler Mock-Upstream-Server verifiziert exakt, welche Bytes das Proxy-System verlassen (Assertion: `upstream_body` darf **keinen einzigen** Klartext-PII/Secret-String aus dem Input enthalten!).
+   - **Fail-Closed-Chaos-Tests:** Simulierte Scanner-Panics, Timeouts, kaputtes JSON, fehlende ONNX-Datei -> Assertion: Upstream erhält **0 Requests**, Client erhält definierten Fehlercode.
+   - **Performance-Benchmarks:** Automatisierter Latency-Check (Ziel: Stufe 1 `< 5 ms` für 50 KB Payload; Stufe 2 ONNX `< 30 ms` pro Chunk auf CPU).
+2. **Anti-Fake-Success-Regeln für alle Agenten:**
+   - Niemals bestehende Test-Assertions abschwächen, um Tests grün zu bekommen.
+   - Keine leeren `catch`-/Fehler-Schluck-Blöcke (Fehler müssen im Proxy **immer** Fail-Closed eskalieren!).
+   - Keine `// TODO`-Platzhalter in sicherheitskritischen Pfaden (Detektion, Fail-Closed, Loopback-Bind, Escaping).
+   - Jeder Bugfix bekommt zuerst einen reproduzierenden Regressionstest.
+
+---
+
+## 8. Multi-Agent-Kollaborationsprotokoll (Operating Manual)
+
+### 8.1 Empfohlene Rollenaufteilung bei paralleler Agenten-Arbeit
+Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klarer Modul-Grenzen getrennt werden, um Merge-Konflikte zu minimieren:
+
+| Agenten-Rolle | Verantwortungsbereich | Eigentum (Rust Cargo-Workspace-Module) |
+|---|---|---|
+| **Lead / Architect Agent** | ADRs, Schnittstellen-Traits/Typen, Reviews, Integrations-Merge, Pflege dieser `HANDOFF.md` | `HANDOFF.md`, `Cargo.toml`, `docs/`, `crates/localshield-core/` |
+| **Detector & DACH Agent** | Stufe-1-Detektoren, EU/DACH-Normalisierer & Prüfziffern, Stufe-2-ONNX-NER (`ort`), Gold-Testkorpus | `crates/localshield-detector/`, `testdata/dach-corpus/` |
+| **Proxy & Streaming Agent** | HTTP-Server (`127.0.0.1`), Anthropic/OpenAI-Protokoll-Adapter, Session-Vault, SSE- & JSON-Streaming-Rehydrator | `crates/localshield-proxy/`, `crates/localshield-vault/`, `crates/localshield-streaming/` |
+| **MCP & CLI Agent** | MCP-`stdio`/HTTP-Proxy, CLI-Subcommands (`localshield`), Audit-Log & Export, Policy-Loader | `crates/localshield-mcp/`, `crates/localshield-cli/`, `crates/localshield-audit/` |
+| **QA & Security Agent** | Mock-Upstream-E2E-Tests, Fuzzing, Fail-Closed-Chaos-Tests, Performance-Benchmarks, Security-Audit | `tests/`, `benches/` |
+| **Desktop-UI Agent** *(ab Phase 3)* | Tauri-v2-Tray-App, Live-Feed-UI, Setup-Assistent, Packaging | `apps/desktop/` |
+
+### 8.2 Arbeitsablauf für jeden Agenten (Pflichtprotokoll)
+1. **Orientieren:** Lies diese `HANDOFF.md` komplett, prüfe Abschnitt **5 (ADRs)** und Abschnitt **9 (Arbeitsprotokoll / Blocker)**.
+2. **Claimen:** Trage dich vor Beginn einer Aufgabe im Status-Board (Abschnitt 9.1) als `IN_PROGRESS` ein, um Doppelarbeit zu vermeiden.
+3. **Umsetzen & Verifizieren:** Implementiere deinen Scope strikt nach Abschnitt **2 (Invarianten)** und **7 (Teststrategie)**. Führe alle relevanten Tests lokal aus.
+4. **Übergabe dokumentieren:** Aktualisiere vor Beendigung deiner Session:
+   - Status-Board (Abschnitt 9.1),
+   - Agent-Handover-Log (Abschnitt 9.2) mit: *Was wurde erledigt*, *Geänderte Dateien*, *Verifikationsergebnis*, *Offene Punkte / Nächster Schritt für Folge-Agenten*,
+   - Blocker & offene Fragen (Abschnitt 9.3), falls eine Entscheidung durch den User oder Architect nötig ist.
+
+### 8.3 Sprach- & Code-Konventionen
+- **Code, Identifiers, Commits, interne Code-Kommentare:** Englisch.
+- **Benutzer-Dokumentation, UI & DACH-Compliance-Texte:** Deutsch (primär für DACH-Markt) + Englisch (für internationale GitHub-Developer-Community / Open-Core CLI).
+- **Secrets im Repository:** Niemals echte API-Keys, Passwörter oder reale personenbezogene Daten einchecken — Testdaten müssen eindeutig synthetisch generiert und als Test-Fixtures gekennzeichnet sein.
+
+---
+
+## 9. Lebendes Arbeitsprotokoll (Live-Status für Übergaben)
+
+> **Anweisung an alle Agenten:** Dieser Abschnitt wird fortlaufend aktualisiert. Alte erledigte Handover-Einträge können nach Phasenabschluss kompakt archiviert werden.
+
+### 9.1 Aktuelles Status-Board
+
+| ID | Arbeitspaket | Phase | Status | Bearbeiter / Agent | Notizen / Link |
+|---|---|---|---|---|---|
+| P0.1 | Kern-ADRs (Name, Tech-Stack, Platzhalter, Lizenz) finalisieren | Phase 0 | `DONE` | User + Architect | `localshield`, Rust+Tauri v2+`ort`, `<TYPE_N>`, MIT |
+| P0.2 | Rust Cargo-Workspace, MIT-Lizenz & CI aufsetzen | Phase 0 | `DONE` | Architect | Cargo-Workspace (8 Crates), MIT-`LICENSE`, `AGENTS.md`, CI, `localshield-core` Traits/Typen & 46 Tests grün |
+| P0.3 | DACH- & Secret-Gold-Testkorpus + Protokoll-Fixtures | Phase 0 | `DONE` | Detector & DACH / QA | 100 % synthetischer Gold-Korpus (`testdata/dach-corpus/` + `testdata/protocols/`) inkl. Wavect-Suite, False-Positive-Suite, Anthropic/OpenAI-SSE- & MCP-Fixtures + Selbstprüf-Tests (54/54 Tests grün) |
+| P1.1 | Stufe-1-Detektoren (Secrets + DACH/EU-Prüfziffern) | Phase 1 | `DONE` | Detector & DACH | `localshield-detector::Stage1Detector` für alle 5 Tore, typisierte Allowlists und deterministische Überlappungsauflösung. Alle 53 Korpusfälle stimmen exakt mit Stufe 1 überein. |
+| P1.2 | Session-Vault & Fail-Closed Policy-Engine | Phase 1 | `DONE` | Proxy & Streaming | `crates/localshield-vault`: `InMemoryVault` (TTL, Zeroize, Collision-Protection, Kapazitätsgrenzen), `RulePolicyEngine` (Entity/Gate/Rule-Regeln, IP-/Tech-Allowlists, Presets) & `FailClosedPipeline` + Stage-Guards (28/28 Tests grün) |
+| P1.3 | Loopback-HTTP-Proxy (Anthropic & OpenAI APIs) | Phase 1 | `TODO` | — | Wartet auf P1.1, P1.2 |
+| P1.4 | Streaming-Rehydrator (SSE + JSON-Tool-Args) | Phase 1 | `DONE` | Proxy & Streaming | `localshield-streaming::SseRehydrator` für Anthropic Messages, OpenAI Chat Completions und Responses. 17/17 Streaming-Tests grün. |
+| P1.5 | CLI (`start`, `scan`, `audit`, `doctor`) & Audit-Log | Phase 1 | `TODO` | — | Wartet auf P1.3, P1.4 |
+| P1.6 | Empirischer Benchmark & Validierungsbericht | Phase 1 | `TODO` | — | Wartet auf P1.5, P0.3 |
+| P2.1 | MCP-Proxy (`stdio` + Streamable HTTP) | Phase 2 | `TODO` | — | Phase 2 |
+| P2.2 | Stufe-2 CPU-ONNX-NER + Code-Awareness | Phase 2 | `TODO` | — | Phase 2 |
+| P2.3 | Projekt-Policies & Mandanten-Wörterbücher | Phase 2 | `TODO` | — | Phase 2 |
+| P3.1 | Native Desktop-Tray-App (Win/macOS/Linux) | Phase 3 | `TODO` | — | Erst nach Phase-1/2-Validierung |
+
+### 9.2 Agent-Handover-Log
+
+| Datum (UTC/Lokal) | Agent / Rolle | Erledigt | Verifikation | Nächster Schritt |
+|---|---|---|---|---|
+| 2026-12-21 | Initialisierung / Architect | `HANDOFF.md` vollständig aus Projekt 3.2 des Basis-Berichts erstellt (Vision, Invarianten, 5 Daten-Tore, DACH-Spezifikation, Wettbewerbs-Gegenmaßnahmen, ADRs, Roadmap, Agent-Protokoll). | Abgleich gegen `Softwarelücken_im_KI-Ökosystem_(H2_2026).pdf` (Abschnitte 1, 2, 3.2, 3.3, 3.5, 4, 5). | User bestätigt ADR-001/002/003/005. |
+| 2026-12-21 | Architect | ADR-001 (`localshield`), ADR-002 (`Rust + Tauri v2 + ort`), ADR-003 (`<TYPE_N>`) und ADR-005 (`MIT`) gemäß User-Entscheidung auf `ACCEPTED` gesetzt; Cargo-Workspace-Module, Config-Pfade und Status-Board aktualisiert (`P0.1` -> `DONE`, `P0.2` & `P0.3` -> `READY`). | Alle Verweise auf `<app>`, `TBD` und offene Phase-0-ADRs konsistent aktualisiert. | **P0.2** (Rust Cargo-Workspace + MIT-LICENSE + CI) und **P0.3** (DACH-/Secret-Gold-Testkorpus & Protokoll-Fixtures) parallel starten. |
+| 2026-12-22 | Architect | **P0.2 umgesetzt:** Git-Repo (`main`) initialisiert; Cargo-Workspace (`Cargo.toml`, `Cargo.lock`, `clippy.toml`, `rust-toolchain.toml`, `.gitignore`) mit 8 Crates unter `crates/localshield-*` angelegt (`core`, `detector`, `vault`, `streaming`, `proxy`, `mcp`, `audit`, `cli`); MIT-`LICENSE`, schlanke `AGENTS.md` (33 Zeilen) und GitHub-Actions-CI (`.github/workflows/ci.yml` für Linux/macOS/Windows + MSRV 1.85) erstellt. In `crates/localshield-core` alle Kern-Traits (`Detector`, `SessionVault`, `PolicyEngine`, `AuditSink`) und Typen (`Gate`, `SensitiveString`, `Span`, `Placeholder`/`PlaceholderTag` inkl. `pending_suffix_len`, `EntityType`, `Finding`, `Action`/`Reversibility`, `AuditEvent`, `ShieldError` mit Fail-Closed-HTTP-Mapping) samt Contract-Integrationstest (`tests/contract.rs`) implementiert. | `cargo fmt --all --check`, `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (46/46 Tests grün: 37 Unit + 8 Contract + 1 CLI), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` — alle 0 Warnungen/Fehler. | **P0.3** (DACH-/Secret-Gold-Testkorpus + SSE-/Protokoll-Fixtures) umsetzen und **Gate 1** (`crates/localshield-core` Trait-Review + Gold-Testkorpus) abnehmen, danach Start von P1.1/P1.2/P1.4. |
+| 2026-12-22 | Detector & DACH / QA | **P0.3 umgesetzt:** 100 % synthetischen Gold-Testkorpus unter `testdata/` erstellt und per Rust-Integrationstests selbst-verifiziert. **Korpus (`testdata/dach-corpus/`):** `wavect_regression.json` (12 gruppierte ES-IBANs, 10 weitere EU-IBANs DE/AT/CH/FR/NL/IT, 5 adjazente-Wort-IBAN-Cases, AT-SVNR Mod-11, DE Steuer-ID 2-/3-fach ISO 7064, DE Steuernummer, DE/AT/CH USt-IdNr., CH-AHV EAN-13, Luhn-Karten, DACH-Telefon, E-Mail, öffentl. IPs), `business_docs.json` (Rechnung, DACH-Vertrag, Support-Ticket, `CLAUDE.md` Tor 2, CRM-Tool-Result Tor 5, MCP-Tool-Args Tor 4 — Stufe 1 + Stufe 2 annotiert), `secrets.json` (Anthropic/OpenAI/AWS/GCP/Stripe/GitHub/GitLab/Slack/HF-Keys, dekodierbare Fake-JWTs, PEM/OpenSSH-Keys, DB-URIs, Basic-Auth, `.env`, High-Entropy mit Kontext, Prod-Logs), `false_positives.json` (Git-SHAs, UUIDs/ULIDs, Rust/TS-Code & Generics, High-Entropy ohne Kontext, RFC1918/Loopback/RFC-5737-IPs, Preise/Daten/Versionen, Bestellnummern/ISBNs, Prüfziffern-ungültige Fast-Treffer) sowie 4 Rohdateien unter `testdata/dach-corpus/samples/` und `testdata/README.md`. **Protokoll-Fixtures (`testdata/protocols/`):** Anthropic `/v1/messages` (String- & Block-`system` mit `cache_control`, `document`, `thinking`, `tool_use`, `tool_result`, Fail-Closed-Secret-Block, Non-Streaming + SSE inkl. Chunk-Splits, JSON-Escaping in `input_json_delta`, One-Way- & Kollisionsschutz), OpenAI `/v1/chat/completions` + `/v1/responses` (alle 5 Tore + SSE-Streams mit `.expected.json`) sowie MCP `tools/call` & unsortiertes `tools/list`. **Verifikationstests:** `crates/localshield-detector/tests/gold_corpus.rs` (mathematische Prüfziffern-, Span-, Gate- und EntityType-Abdeckung), `crates/localshield-streaming/tests/sse_fixtures.rs` (SSE-Chunk-Split- & JSON-Escaping-Rehydrierung), `crates/localshield-proxy/tests/protocol_fixtures.rs`, `crates/localshield-mcp/tests/mcp_fixtures.rs`. | `cargo fmt --all --check`, `RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (54/54 Tests grün: 37 core-Unit + 8 Contract + 1 CLI + 2 Gold-Korpus + 3 SSE + 2 Protocol + 1 MCP), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` — alle 0 Warnungen/Fehler. | **Gate 1** (`localshield-core` + Gold-Testkorpus) abnehmen; danach paralleler Start von **P1.1** (Stufe-1-Detektoren), **P1.2** (Session-Vault & Fail-Closed Policy-Engine) und **P1.4** (Streaming-Rehydrator). |
+| 2026-12-22 | Proxy & Streaming | **P1.2 umgesetzt (`crates/localshield-vault`):** (1) `src/vault.rs`: Thread-sichere, RAM-only `InMemoryVault` (`SessionVault`) mit deterministischem `(EntityType, normalized) <-> <TYPE_N>`-Mapping, Sliding-TTL (`Clock`/`SystemClock`/`ManualClock`), Kapazitäts-/Längenlimits (`VaultConfig`), ADR-003-Kollisionsschutz (`reserve`/`reserve_in_text`), Strictest-Reversibility-Upgrade, redigiertem `Debug`, `SensitiveString`-Zeroize bei `end_session`/TTL/`clear_all`/`Drop` (auch bei poisoned lock) und Fail-Closed-Fehlerpfaden. (2) `src/policy.rs`: Deterministische `RulePolicyEngine` (`PolicyEngine`) mit Präzedenz `rule_actions > gate_entity_actions > entity_actions > category_default`, Built-in-Presets (`DevStrict`, `DachKmuDsgvo`, `Kanzlei203Stgb`), Non-Public-IP-Allowlist (`is_non_public_ip`: RFC 1918, Loopback, Link-Local, ULA, CGNAT, RFC 5737/3849, IPv4-mapped IPv6), Stage-2-NER-Tech-Term-Allowlist & Confidence-Threshold sowie Fail-Closed-Konfigurationsprüfung (`allow_secret_allowlisting`-Schutz). (3) `src/pipeline.rs`: Strenger Fail-Closed-Wrapper für jede Pipeline-Stufe (`guard_stage`, `guard_stage_with_budget`, `guard_stage_with_timeout`, `StageBudgets`), deterministische `resolve_overlaps`, `FailClosedPipeline` (Tore 1–5, Block-Prüfung vor Vault-Schreibzugriff, aggregierte Zero-Plaintext-Audit-Events, Rehydrierungs-Wrapper). (4) `tests/vault_policy_pipeline.rs`: 10 Integrations-, Chaos-, Gold-Korpus-Policy- & 16-Thread-Concurrency-Tests (+ 18 Unit-Tests). **Geänderte Dateien:** `crates/localshield-vault/Cargo.toml`, `crates/localshield-vault/src/{lib,vault,policy,pipeline}.rs`, `crates/localshield-vault/tests/vault_policy_pipeline.rs`, `Cargo.lock`, `HANDOFF.md`. | `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` (115 passed, 0 failed; davon 28/28 in `localshield-vault`: 18 Unit + 10 Integration/Chaos), `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` — alle 0 Warnungen/Fehler. | Nach Abschluss von **P1.1** und **P1.4**: Integration in **P1.3** (Loopback-HTTP-Proxy unter `crates/localshield-proxy`) mit `InMemoryVault`, `RulePolicyEngine` und `FailClosedPipeline`. |
+| 2026-12-22 | Detector & DACH | **P1.1 umgesetzt** in `crates/localshield-detector/` (`Cargo.toml`, `src/{lib,secrets,identifiers,contacts,tests}.rs`, `tests/gold_corpus.rs`) und `HANDOFF.md` §9. Secret-Muster inkl. JWT-Struktur und kontextgebundener Shannon-Entropie, SEPA-IBANs, DACH-IDs, Karten, Kontakte, IP-Modi und exakte typgebundene Allowlists. `validate_findings` prüft die Ergebnisse. Unvollständige Schlüsselblöcke, widersprüchliche Secret-Spannen und übermäßige Überlappungen (Summe der Kandidatenlängen über 8× Eingabelänge) liefern einen redigierten Fehler. | Offline auf CPU bestanden. `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace` (115 bestanden, nur die Latenzmessung im Debug-Build ausgenommen). `cargo test --release -p localshield-detector --offline --locked -- --nocapture` (28/28, 50 KiB synthetische Logs in 1,77 ms Median über 31 Durchläufe). 118 erwartete Stufe-1-Treffer in 53 Fällen einschließlich 12 Negativfällen, identische Typen, UTF-8-Bytebereiche und Normalisierungen, keine Zusatztreffer. | **P1.3** kann `Stage1Detector::default()` über den Core-Trait in die Fail-Closed-Pipeline einbinden. Zeitlimits am Aufrufer durchsetzen und die tatsächlichen Upstream-Bytes am Mock prüfen. |
+| 2026-12-22 | Proxy & Streaming | **P1.4 umgesetzt** in `crates/localshield-streaming/` (`Cargo.toml`, `src/{lib,sse,protocol,delta}.rs`, `tests/sse_fixtures.rs`, `tests/sse_fixtures/streaming.rs`) und `HANDOFF.md` §9. SSE-Framing über beliebige Byte-Grenzen, separate Platzhalterpräfixe je Kanal, JSON-Escaping für Tool-Argumente und Responses-Abschlussdaten. Nur freigegebene Vault-Werte werden rehydriert. Tool-Events warten in Originalreihenfolge auf ein valides JSON-Objekt. Grenzen von 4 MiB je Eingangsframe, 8 MiB für gepufferte Frames und Feldkopien, 8192 Frames und 256 Tool-Aufrufen pro Antwort. Fehler brechen den Stream endgültig ab. | Offline auf CPU. `cargo fmt --all --check` und `cargo clippy --all-targets -- -D warnings` grün. `cargo test --workspace` 121 bestanden, 0 Fehler, 1 Latenztest im Debug-Build übersprungen. `cargo test --workspace --release` 122/122 bestanden. 17 Streaming-Tests inkl. bytegenauem Sollvergleich aller drei Gold-Streams mit 1-Byte-Chunks und je 127 Zufallsaufteilungen, parallelen Calls, One-Way-Schutz, Parser-, Vault-, Panic- und Timeout-Fehlern. Zusätzlicher lokaler Integrationstest mit P1.1/P1.2 über alle fünf Tore und Rustdoc für das Crate grün. | **P1.3** wählt das Protokoll je Route und bindet `FailClosedPipeline::resolve_placeholder` über `SseRehydrator::with_resolver` an. Pro Antwort `push` und am EOF `finish` aufrufen. Bei Fehler die Übertragung abbrechen. |
+| 2026-12-22 | Repo-Setup | `.gitignore` für Rust/Cargo, Fuzzing/Coverage, `localshield`-Laufzeitartefakte/Audit-Logs/ONNX-Modelle, Secrets/Keys (mit Negationen für synthetische `testdata/`-Fixtures), Tauri v2/Node (Phase 3), OS/IDE und Logs vervollständigt; initialen Commit erstellt und privates GitHub-Repository `TheLukas110/localshield` angelegt und gepusht. | `git check-ignore -v` bestätigt alle Schutz- und Negationsregeln (`.swp`, `target/`, `.env` ignoriert; `sample_prod.log` und `sample.env.fixture` behalten). | **P1.3** (Loopback-HTTP-Proxy) starten. |
+
+### 9.3 Offene Fragen & Blocker (Eskalation an Projektverantwortlichen)
+
+*Keine Blocker für Phase 0 und Phase 1.*
+
+- **Nicht-blockierend (erst ab Phase 1.5 / Phase 2 relevant):**
+  - **ADR-006 (Audit-Log-Speicher):** Default-Empfehlung ist Append-only JSONL mit SHA-256 Hash-Chain (Phase 1) + optionalem SQLite-Index (Phase 2/3). Kann bei Bedarf angepasst werden.
+  - **ADR-004 (Konkretes CPU-ONNX-NER-Modell):** Wird in Phase 2 datengetrieben über einen CPU-Benchmark auf dem DACH-Testkorpus (P0.3) entschieden.
+
+---
+
+## 10. Referenzen & Primärquellen
+
+- **Basis-Bericht im Workspace:** `Softwarelücken_im_KI-Ökosystem_(H2_2026).pdf`
+  - **Abschnitt 3.2 (S. 7–8):** Detailanalyse *Lokaler, reversibler PII- & Secret-Firewall-Proxy für Coding-Agents und DACH-KMU*
+  - **Abschnitt 3.3 (S. 8–9):** Prompt-Cache-Stabilität (wichtig, damit der Proxy keine Cache-Misses verursacht)
+  - **Abschnitt 3.5 (S. 10–11):** MCP-Response-Governance & OS-Keychain-Vault (Synergien für Phase 2 & 4)
+  - **Abschnitt 4 (S. 14–15):** Geschäftsmodell (Open-Core, keine eigenen Token-Kosten) & offene Agent-Protokolle (`/v1/messages`, `/v1/responses`, MCP, ACP/AHP)
+  - **Abschnitt 5 (S. 15–17):** Priorisierung (Rang #1), Moat, MVP-Zeitplan (3–5 Wochen) und 14-Tage-Validierungsplan
+- **Wichtige externe Referenzpunkte aus dem Bericht (für Benchmarks & Spezifikation):**
+  - Wavect PII Redaction Benchmark (Dez. 2026) — Referenz für Presidio-Schwächen bei gruppierten IBANs & AT-SVNR
+  - PrivAiTe (`v0.8.5`) — Referenz für Streaming-Rehydrierung inkl. JSON-Tool-Argumenten & Negativbeispiel für ungescannte `system`-Prompts/`0.0.0.0`-Bind
+  - Regulatorischer Rahmen: DSGVO Art. 25 & 32, EU AI Act Art. 50, NIS-2/BSIG, § 203 StGB

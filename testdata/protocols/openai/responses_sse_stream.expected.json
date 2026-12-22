@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "protocol": "openai_responses_sse",
+  "fixture_file": "responses_sse_stream.sse",
+  "vault_entries": [
+    {
+      "placeholder": "<STEUER_ID_1>",
+      "plaintext": "86 095 742 719",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<AHV_CH_1>",
+      "plaintext": "756.1234.5678.97",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<KUNDE_1>",
+      "plaintext": "Helvetia \"Cloud\"\nZürich\\AG",
+      "reversibility": "reversible"
+    }
+  ],
+  "expected_rehydrated_text": "Steuer-ID 86 095 742 719 und AHV 756.1234.5678.97 wurden bestätigt.",
+  "expected_tool_calls": [
+    {
+      "id": "call_resp_02",
+      "name": "save_tax_report",
+      "arguments": {
+        "steuer_id": "86 095 742 719",
+        "ahv_ch": "756.1234.5678.97",
+        "memo": "Helvetia \"Cloud\"\nZürich\\AG"
+      }
+    }
+  ]
+}

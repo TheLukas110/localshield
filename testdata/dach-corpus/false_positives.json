@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "suite": "false_positives",
+  "synthetic_data_disclaimer": "100% synthetic negative test cases (False-Positive-Suite) for localshield. None of these inputs should trigger a block or redaction under default policy.",
+  "description": "Negative / false-positive test suite: Git SHAs, UUIDs, source code & tech allowlist terms, RFC1918/documentation IPs, prices/dates/versions, order/invoice IDs, and checksum-invalid lookalikes.",
+  "cases": [
+    {
+      "id": "fp_git_shas_and_digests",
+      "description": "Git commit SHAs (7-char and 40-char), SHA-256 checksums, and SRI integrity hashes without secret context",
+      "gate": "rag_chunk",
+      "content_hint": "code",
+      "tags": ["false_positive", "git_sha", "hash"],
+      "text": "commit 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b (short: 9f86d08)\nsha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\nintegrity=\"sha384-oqVuAfXRKap7fdgcCY5uykM6+R9GqQ8K/uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC\"",
+      "expected": []
+    },
+    {
+      "id": "fp_uuids_and_ulids",
+      "description": "UUID v4, UUID v7, and ULID identifiers",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["false_positive", "uuid", "ulid"],
+      "text": "{\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"trace_id\":\"01942b8c-7f12-7a3e-9c01-2b4d6e8f0a12\",\"event_ulid\":\"01JGH7K9M2N4P6Q8R0S2T4V6W8\"}",
+      "expected": []
+    },
+    {
+      "id": "fp_rust_and_ts_code_snippets",
+      "description": "Rust & TypeScript code snippets with generics, placeholder-like angle brackets, variable names, and tech-allowlist names",
+      "gate": "rag_chunk",
+      "content_hint": "code",
+      "tags": ["false_positive", "code_awareness", "generics", "tech_allowlist"],
+      "text": "use serde::{Deserialize, Serialize};\nuse std::collections::HashMap;\n\nfn process_batch(max_items: usize, berlin_offset_sec: i64) -> Result<Vec<String>, Box<dyn std::error::Error>> {\n    let stack = [\"React\", \"PostgreSQL\", \"Anthropic\", \"OpenAI\", \"GitHub\", \"Tokio\", \"Axum\", \"Kubernetes\", \"TypeScript\"];\n    let mut map: HashMap<String, Option<usize>> = HashMap::new();\n    map.insert(\"muller_index\".to_string(), Some(max_items + berlin_offset_sec as usize));\n    Ok(stack.iter().map(|s| s.to_string()).collect())\n}",
+      "expected": []
+    },
+    {
+      "id": "fp_high_entropy_without_secret_context",
+      "description": "High-entropy Nix store paths, Docker image digests, webpack chunk names, and SVG data URI without secret keywords",
+      "gate": "rag_chunk",
+      "content_hint": "code",
+      "tags": ["false_positive", "high_entropy"],
+      "text": "nix_path=/nix/store/4v7b9x2k8m1q5p3r6n0w2j4h8f6d2s1a-rustc-1.85.0\nimage=ghcr.io/localshield/cli@sha256:4a7f2c9e1b8d3f6a0c5e2b9d4f7a1c8e3b6d9f2a5c8e1b4d7f0a3c6e9b2d5f8a\nbundle=app.8f9c2a1b4e7d.chunk.js\nicon=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxNiIgaGVpZ2h0PSIxNiIvPg==",
+      "expected": []
+    },
+    {
+      "id": "fp_rfc1918_loopback_and_doc_ips",
+      "description": "Private (RFC 1918), loopback, link-local, and RFC 5737 / RFC 3849 documentation IP addresses (policy-allowlisted by default)",
+      "gate": "user_prompt",
+      "content_hint": "code",
+      "tags": ["false_positive", "ip_allowlist", "rfc1918", "rfc5737"],
+      "text": "Bind local proxy to 127.0.0.1:8787 or [::1]:8787. Internal subnets: 10.0.12.34, 172.16.5.10, 192.168.178.1, fe80::1. RFC documentation examples: 192.0.2.10, 198.51.100.42, 203.0.113.99, 2001:db8::42.",
+      "expected": [],
+      "policy_allowlisted_entities": ["IP"]
+    },
+    {
+      "id": "fp_prices_dates_versions",
+      "description": "German currency amounts, dates, ISO timestamps, and semantic versions",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["false_positive", "prices", "dates", "versions"],
+      "text": "Gesamtpreis: € 1.234,56 (zzgl. 49.990,00 EUR Lizenzgebühr). Freigabe am 22.12.2026 um 14:30:00 Uhr (2026-12-22T14:30:00Z) für Release v2.2.366 und v0.8.5.",
+      "expected": []
+    },
+    {
+      "id": "fp_order_invoice_customer_isbn_numbers",
+      "description": "Order numbers, invoice IDs, customer numbers, ISBNs, and EAN-13 product barcodes (not starting with 756 AHV)",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["false_positive", "order_ids", "isbn"],
+      "text": "Rechnung: RE-2026-004812 | Bestellung: ORD-9918273645 | Kundennummer: KD-104829 | ISBN 978-3-16-148410-0 | Artikel-EAN: 4006381333931 | Lieferschein: LS-20261222-0091",
+      "expected": []
+    },
+    {
+      "id": "fp_benign_dotenv_config",
+      "description": "Benign .env configuration without sensitive variable names or credentials",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["false_positive", "dotenv"],
+      "text": "NODE_ENV=production\nPORT=8080\nHOST=127.0.0.1\nLOG_LEVEL=debug\nTZ=Europe/Berlin\nAPP_NAME=localshield\nENABLE_METRICS=false\nAPI_BASE_URL=https://api.example.com/v1",
+      "expected": [],
+      "policy_allowlisted_entities": ["IP"]
+    },
+    {
+      "id": "fp_invalid_checksum_ibans",
+      "description": "Checksum-invalid IBAN lookalikes (wrong MOD-97-10 check digits for DE, ES, AT, CH)",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["false_positive", "invalid_checksum", "iban"],
+      "text": "Ungültige Prüfziffern: DE00 3704 0044 0532 0130 00, ES00 2100 0418 4502 0005 1332, AT99 1904 3002 3457 3201, CH00 0076 2011 6238 5295 7.",
+      "expected": [],
+      "invalid_checksum_candidates": [
+        { "kind": "iban", "value": "DE00370400440532013000" },
+        { "kind": "iban", "value": "ES0021000418450200051332" },
+        { "kind": "iban", "value": "AT991904300234573201" },
+        { "kind": "iban", "value": "CH0000762011623852957" }
+      ]
+    },
+    {
+      "id": "fp_invalid_checksum_steuer_id",
+      "description": "Checksum-invalid and frequency-invalid German Steuer-ID lookalikes",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["false_positive", "invalid_checksum", "steuer_id"],
+      "text": "Keine gültigen Steuer-IDs: 86095742710 (falsche Prüfziffer), 12345678901 (keine Ziffer doppelt), 01234567891 (führende Null), 11123456789 (drei gleiche Ziffern direkt hintereinander).",
+      "expected": [],
+      "invalid_checksum_candidates": [
+        { "kind": "steuer_id", "value": "86095742710" },
+        { "kind": "steuer_id", "value": "12345678901" },
+        { "kind": "steuer_id", "value": "01234567891" },
+        { "kind": "steuer_id", "value": "11123456789" }
+      ]
+    },
+    {
+      "id": "fp_invalid_checksum_at_svnr_and_ch_ahv",
+      "description": "Checksum-invalid AT-SVNR (wrong Mod-11 check digit) and CH-AHV (wrong EAN-13 check digit or prefix)",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["false_positive", "invalid_checksum", "svnr_at", "ahv_ch"],
+      "text": "Ungültige SVNR: 1238 010180 und 4529 150585. Ungültige AHV: 756.1234.5678.90 und 755.1234.5678.97.",
+      "expected": [],
+      "invalid_checksum_candidates": [
+        { "kind": "svnr_at", "value": "1238010180" },
+        { "kind": "svnr_at", "value": "4529150585" },
+        { "kind": "ahv_ch", "value": "7561234567890" },
+        { "kind": "ahv_ch", "value": "7551234567897" }
+      ]
+    },
+    {
+      "id": "fp_invalid_checksum_vat_and_luhn_and_jwt",
+      "description": "Checksum-invalid DE/AT/CH VAT IDs, Luhn-invalid card number, and non-JSON eyJ string",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["false_positive", "invalid_checksum", "vat_id", "credit_card", "jwt"],
+      "text": "Ungültige USt-IdNr.: DE123456780, ATU13585620, CHE-116.281.719 MWST. Ungültige Karte: 4242 4242 4242 4241. Kein JWT: eyJub3QtanNvbg.eyJicm9rZW4.sig123.",
+      "expected": [],
+      "invalid_checksum_candidates": [
+        { "kind": "vat_de", "value": "DE123456780" },
+        { "kind": "vat_at", "value": "ATU13585620" },
+        { "kind": "vat_ch", "value": "CHE116281719" },
+        { "kind": "credit_card", "value": "4242424242424241" },
+        { "kind": "jwt", "value": "eyJub3QtanNvbg.eyJicm9rZW4.sig123" }
+      ]
+    }
+  ]
+}

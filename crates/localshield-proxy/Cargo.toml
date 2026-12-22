@@ -1,0 +1,17 @@
+[package]
+name = "localshield-proxy"
+description = "Loopback-only HTTP privacy proxy (Anthropic / OpenAI protocol adapters) for localshield"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+localshield-core.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

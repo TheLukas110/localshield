@@ -1,0 +1,411 @@
+{
+  "schema_version": 1,
+  "suite": "business_docs",
+  "synthetic_data_disclaimer": "100% synthetic German/DACH business documents (invoices, contracts, support tickets, CLAUDE.md, legal memo, CRM tool output). No real persons, companies, or accounts.",
+  "description": "Synthetic DACH business documents annotated for Stage 1 (deterministic) and Stage 2 (NER) across all 5 data gates.",
+  "cases": [
+    {
+      "id": "doc_rechnung_b2b_de",
+      "description": "Synthetic German B2B invoice (Rechnung) with IBAN, VAT ID, Steuernummer, email, phone, and NER entities",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["dach", "business_doc", "invoice", "de"],
+      "text": "RECHNUNG Nr. RE-2026-004812\n\nAussteller: Musterwerk Software GmbH, Friedrichstraße 114a, 10117 Berlin\nAnsprechpartnerin: Dr. Hannah Bergmann\nE-Mail: buchhaltung@musterwerk.example | Tel: +49 30 5550140\nUSt-IdNr.: DE123456788 | Steuernummer: 11/222/33333\n\nEmpfänger: Alpenblick Logistik AG, Hauptplatz 18, 80331 München\nz. Hd. Herrn Lukas Lindner\n\nLeistungszeitraum: 01.11.2026 – 30.11.2026\nNettobetrag: 4.200,00 EUR | 19 % USt.: 798,00 EUR | Gesamtbetrag: 4.998,00 EUR\n\nBitte überweisen Sie den Betrag innerhalb von 14 Tagen auf unser Konto:\nIBAN: DE89 3704 0044 0532 0130 00",
+      "expected": [
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Musterwerk Software GmbH",
+          "normalized": "Musterwerk Software GmbH",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "ADRESSE",
+          "stage": "ner",
+          "raw": "Friedrichstraße 114a, 10117 Berlin",
+          "normalized": "Friedrichstraße 114a, 10117 Berlin",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Dr. Hannah Bergmann",
+          "normalized": "Dr. Hannah Bergmann",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "buchhaltung@musterwerk.example",
+          "normalized": "buchhaltung@musterwerk.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+49 30 5550140",
+          "normalized": "+49305550140",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "DE123456788",
+          "normalized": "DE123456788",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUERNUMMER",
+          "stage": "deterministic",
+          "raw": "11/222/33333",
+          "normalized": "11/222/33333",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Alpenblick Logistik AG",
+          "normalized": "Alpenblick Logistik AG",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "ADRESSE",
+          "stage": "ner",
+          "raw": "Hauptplatz 18, 80331 München",
+          "normalized": "Hauptplatz 18, 80331 München",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Lukas Lindner",
+          "normalized": "Lukas Lindner",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE89 3704 0044 0532 0130 00",
+          "normalized": "DE89370400440532013000",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "doc_vertrag_dach_crossborder",
+      "description": "Synthetic DACH cross-border service contract with DE Steuer-ID, AT-SVNR, CH-AHV, AT/CH IBANs, and VAT IDs",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["dach", "business_doc", "contract", "de", "at", "ch"],
+      "text": "DIENSTLEISTUNGSVERTRAG (Synthetisches Muster)\n\nZwischen der Helvetia Cloud Systems AG, Bahnhofstrasse 42, 8001 Zürich (UID: CHE-116.281.710 MWST, Konto: CH93 0076 2011 6238 5295 7) und der Donauwerk Beratung GmbH, Mariahilfer Straße 77, 1060 Wien (UID: ATU13585627, Konto: AT61 1904 3002 3457 3201).\n\nProjektleitung Österreich: Katrin Obermaier (SVNR: 1237 010180, Tel.: +43 1 5550199, E-Mail: k.obermaier@donauwerk.example).\nFreiberuflicher Berater Deutschland: Tobias Keller (Steuer-ID: 86 095 742 719, Tel.: +49 89 5550123).\nGrenzgänger-Nachweis Schweiz: Markus Brunner (AHV-Nr.: 756.1234.5678.97, Tel.: +41 44 555 01 88).",
+      "expected": [
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Helvetia Cloud Systems AG",
+          "normalized": "Helvetia Cloud Systems AG",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "ADRESSE",
+          "stage": "ner",
+          "raw": "Bahnhofstrasse 42, 8001 Zürich",
+          "normalized": "Bahnhofstrasse 42, 8001 Zürich",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "CHE-116.281.710 MWST",
+          "normalized": "CHE116281710",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "CH93 0076 2011 6238 5295 7",
+          "normalized": "CH9300762011623852957",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Donauwerk Beratung GmbH",
+          "normalized": "Donauwerk Beratung GmbH",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "ADRESSE",
+          "stage": "ner",
+          "raw": "Mariahilfer Straße 77, 1060 Wien",
+          "normalized": "Mariahilfer Straße 77, 1060 Wien",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "ATU13585627",
+          "normalized": "ATU13585627",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "AT61 1904 3002 3457 3201",
+          "normalized": "AT611904300234573201",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Katrin Obermaier",
+          "normalized": "Katrin Obermaier",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "1237 010180",
+          "normalized": "1237010180",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+43 1 5550199",
+          "normalized": "+4315550199",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "k.obermaier@donauwerk.example",
+          "normalized": "k.obermaier@donauwerk.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Tobias Keller",
+          "normalized": "Tobias Keller",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "86 095 742 719",
+          "normalized": "86095742719",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+49 89 5550123",
+          "normalized": "+49895550123",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Markus Brunner",
+          "normalized": "Markus Brunner",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "AHV_CH",
+          "stage": "deterministic",
+          "raw": "756.1234.5678.97",
+          "normalized": "7561234567897",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+41 44 555 01 88",
+          "normalized": "+41445550188",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "doc_support_ticket_billing",
+      "description": "Synthetic German customer support ticket with card number, Spanish IBAN, email, and public client IP",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["dach", "business_doc", "support_ticket", "wavect"],
+      "text": "Ticket #SUP-2026-8812 — Doppelte Abbuchung\nKundin: Sofia Martinez (sofia.martinez@iberica-test.example)\nFirma: Iberica Soluciones S.L.\nBeschreibung: Meine Karte 4000 0012 3456 7899 wurde zweimal belastet. Bitte erstatten Sie den Betrag auf mein Konto ES91 2100 0418 4502 0005 1332 zurück. Der Checkout erfolgte um 14:22 Uhr von der IP 85.214.132.117.",
+      "expected": [
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Sofia Martinez",
+          "normalized": "Sofia Martinez",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "sofia.martinez@iberica-test.example",
+          "normalized": "sofia.martinez@iberica-test.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Iberica Soluciones S.L.",
+          "normalized": "Iberica Soluciones S.L.",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KREDITKARTE",
+          "stage": "deterministic",
+          "raw": "4000 0012 3456 7899",
+          "normalized": "4000001234567899",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES91 2100 0418 4502 0005 1332",
+          "normalized": "ES9121000418450200051332",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IP",
+          "stage": "deterministic",
+          "raw": "85.214.132.117",
+          "normalized": "85.214.132.117",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "doc_claude_md_gate2_system_prompt",
+      "description": "Gate 2 regression (PrivAiTe blind spot): CLAUDE.md injected into system prompt containing client IBAN, VAT ID, and contact",
+      "gate": "system_prompt",
+      "content_hint": "prose",
+      "tags": ["gate2", "claude_md", "privaite_regression", "dach"],
+      "text": "# CLAUDE.md — Projektkontext Mandant Nordstern\n\nDu unterstützt das Entwicklerteam bei der SEPA-Integration für Nordstern Medizintechnik GmbH.\nTest-Ansprechpartnerin: Sabine Richter (s.richter@nordstern-med.example).\nAbrechnungskonto (Staging-Mandant): DE44 5001 0517 5407 3249 31, USt-IdNr. DE811907980.\nVerwende immer idiomatisches Rust ohne unsafe.",
+      "expected": [
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Nordstern Medizintechnik GmbH",
+          "normalized": "Nordstern Medizintechnik GmbH",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "PERSON",
+          "stage": "ner",
+          "raw": "Sabine Richter",
+          "normalized": "Sabine Richter",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "s.richter@nordstern-med.example",
+          "normalized": "s.richter@nordstern-med.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE44 5001 0517 5407 3249 31",
+          "normalized": "DE44500105175407324931",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "DE811907980",
+          "normalized": "DE811907980",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "doc_tool_result_crm_export",
+      "description": "Gate 5 regression: local SQL/CRM tool output returning DACH customer identifiers to the LLM",
+      "gate": "tool_result",
+      "content_hint": "structured",
+      "tags": ["gate5", "tool_result", "dach", "wavect"],
+      "text": "{\"rows\":[{\"customer\":\"Rheinland Steuerberatung PartG\",\"contact\":\"j.weber@rheinland-stbg.example\",\"steuer_id\":\"65929970489\",\"svnr_at\":\"4524 150585\",\"ahv_ch\":\"756.9876.5432.17\",\"iban\":\"DE77 1001 0010 0123 4567 89\"}]}",
+      "expected": [
+        {
+          "entity_type": "KUNDE",
+          "stage": "ner",
+          "raw": "Rheinland Steuerberatung PartG",
+          "normalized": "Rheinland Steuerberatung PartG",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "j.weber@rheinland-stbg.example",
+          "normalized": "j.weber@rheinland-stbg.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "65929970489",
+          "normalized": "65929970489",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "4524 150585",
+          "normalized": "4524150585",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "AHV_CH",
+          "stage": "deterministic",
+          "raw": "756.9876.5432.17",
+          "normalized": "7569876543217",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE77 1001 0010 0123 4567 89",
+          "normalized": "DE77100100100123456789",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "doc_mcp_tool_args_invoice_lookup",
+      "description": "Gate 4: tool-call arguments containing DACH PII sent outbound toward LLM context",
+      "gate": "mcp_tool_args",
+      "content_hint": "structured",
+      "tags": ["gate4", "mcp_tool_args", "dach"],
+      "text": "{\"action\":\"verify_sepa_mandate\",\"iban\":\"AT63 2011 1000 0345 6789\",\"tax_id\":\"12345678911\",\"recipient_email\":\"finance@alpenblick.example\"}",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "AT63 2011 1000 0345 6789",
+          "normalized": "AT632011100003456789",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "12345678911",
+          "normalized": "12345678911",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "finance@alpenblick.example",
+          "normalized": "finance@alpenblick.example",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    }
+  ]
+}

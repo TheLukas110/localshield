@@ -1,0 +1,18 @@
+[package]
+name = "localshield-cli"
+description = "localshield command-line interface (binary `localshield`)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "localshield"
+path = "src/main.rs"
+
+[dependencies]
+localshield-core.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "protocol": "mcp_jsonrpc_2_0",
+  "synthetic_data_disclaimer": "100% synthetic MCP JSON-RPC 2.0 test fixtures for Gates 4 & 5 and deterministic tools/list sorting.",
+  "tools_call_request": {
+    "jsonrpc": "2.0",
+    "id": 101,
+    "method": "tools/call",
+    "params": {
+      "name": "query_erp_invoice",
+      "arguments": {
+        "iban": "<IBAN_1>",
+        "customer": "<KUNDE_1>"
+      }
+    }
+  },
+  "tools_call_response_with_leaks": {
+    "jsonrpc": "2.0",
+    "id": 101,
+    "result": {
+      "content": [
+        {
+          "type": "text",
+          "text": "Invoice #RE-2026-004812\nCustomer: Musterwerk Software GmbH\nIBAN: DE89 3704 0044 0532 0130 00\nSVNR: 1237 010180\nDEBUG_ENV: DATABASE_URL=postgres://erp:SynthMcpPass99!@pg.internal.example:5432/erp"
+        }
+      ],
+      "isError": false
+    }
+  },
+  "tools_list_unsorted_response": {
+    "jsonrpc": "2.0",
+    "id": 102,
+    "result": {
+      "tools": [
+        { "name": "z_export_csv", "description": "Export report" },
+        { "name": "a_lookup_customer", "description": "Lookup customer" },
+        { "name": "m_verify_iban", "description": "Verify IBAN" }
+      ]
+    }
+  },
+  "expected_sorted_tool_names": [
+    "a_lookup_customer",
+    "m_verify_iban",
+    "z_export_csv"
+  ]
+}

@@ -1,0 +1,31 @@
+{
+  "id": "chatcmpl-synth-001",
+  "object": "chat.completion",
+  "created": 1766365200,
+  "model": "gpt-4.1",
+  "choices": [
+    {
+      "index": 0,
+      "message": {
+        "role": "assistant",
+        "content": "Die Überweisung für <PERSON_1> (<EMAIL_1>) an <IBAN_1> wurde geprüft.",
+        "tool_calls": [
+          {
+            "id": "call_synth_02",
+            "type": "function",
+            "function": {
+              "name": "export_audit_note",
+              "arguments": "{\"customer\":\"<KUNDE_1>\",\"iban\":\"<IBAN_1>\"}"
+            }
+          }
+        ]
+      },
+      "finish_reason": "tool_calls"
+    }
+  ],
+  "usage": {
+    "prompt_tokens": 190,
+    "completion_tokens": 48,
+    "total_tokens": 238
+  }
+}

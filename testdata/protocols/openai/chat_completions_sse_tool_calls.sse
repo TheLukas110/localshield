@@ -1,0 +1,21 @@
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"role":"assistant","content":"Konto <IB"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"AN_1> ("},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"<PERSON"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"_1>, <EM"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"content":"AIL_1>) wird verarbeitet."},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_synth_sse_01","type":"function","function":{"name":"create_invoice_note","arguments":"{\"company\":\"<KU"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"NDE_1>\",\"iban\":\"<IB"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"AN_1>\",\"note\":\"<ADRESSE_"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1>\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-synth-sse-01","object":"chat.completion.chunk","created":1766365200,"model":"gpt-4.1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]

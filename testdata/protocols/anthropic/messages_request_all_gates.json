@@ -1,0 +1,81 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 2048,
+  "stream": true,
+  "system": [
+    {
+      "type": "text",
+      "text": "Du bist ein lokaler DACH-Coding-Assistent. Halte alle Antworten präzise.",
+      "cache_control": { "type": "ephemeral" }
+    },
+    {
+      "type": "text",
+      "text": "CLAUDE.md Kontext: Mandant Alpenblick Logistik AG, Ansprechpartner Lukas Lindner, USt-IdNr. DE123456788, IBAN DE89 3704 0044 0532 0130 00.",
+      "cache_control": { "type": "ephemeral" }
+    }
+  ],
+  "tools": [
+    {
+      "name": "lookup_invoice",
+      "description": "Looks up a local invoice by IBAN and customer name.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "customer": { "type": "string" },
+          "iban": { "type": "string" },
+          "address": { "type": "string" }
+        },
+        "required": ["customer", "iban"]
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "text",
+          "text": "Prüfe bitte die Rechnung von Katrin Obermaier (SVNR 1237 010180, k.obermaier@donauwerk.example)."
+        },
+        {
+          "type": "document",
+          "source": {
+            "type": "text",
+            "media_type": "text/plain",
+            "data": "Rechnungsauszug: Helvetia Cloud Systems AG, Bahnhofstrasse 42, 8001 Zürich, CHE-116.281.710 MWST, CH93 0076 2011 6238 5295 7."
+          },
+          "title": "rechnung_auszug.txt"
+        }
+      ]
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "thinking",
+          "thinking": "Ich rufe zunächst das lokale Rechnungs-Tool mit den übergebenen Daten auf."
+        },
+        {
+          "type": "tool_use",
+          "id": "toolu_synth_01",
+          "name": "lookup_invoice",
+          "input": {
+            "customer": "Alpenblick Logistik AG",
+            "iban": "DE89 3704 0044 0532 0130 00",
+            "address": "Hauptplatz 18, 80331 München"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_synth_01",
+          "content": "Gefunden: Rechnung RE-2026-004812, Steuer-ID 86 095 742 719, AHV 756.1234.5678.97, Kontakt +49 30 5550140."
+        }
+      ]
+    }
+  ]
+}

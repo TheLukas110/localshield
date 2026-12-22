@@ -1,0 +1,43 @@
+{
+  "model": "gpt-4.1",
+  "stream": true,
+  "instructions": "Projektkontext (AGENTS.md): Mandant Helvetia Cloud Systems AG, UID CHE-116.281.710 MWST, Konto CH93 0076 2011 6238 5295 7.",
+  "input": [
+    {
+      "type": "message",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "Bitte verifiziere die Steuer-ID 86 095 742 719 und AHV-Nummer 756.1234.5678.97 für Tobias Keller."
+        }
+      ]
+    },
+    {
+      "type": "function_call",
+      "id": "fc_synth_01",
+      "call_id": "call_resp_01",
+      "name": "verify_tax_profile",
+      "arguments": "{\"steuer_id\":\"86 095 742 719\",\"ahv_ch\":\"756.1234.5678.97\"}"
+    },
+    {
+      "type": "function_call_output",
+      "call_id": "call_resp_01",
+      "output": "{\"valid\":true,\"iban\":\"AT61 1904 3002 3457 3201\",\"contact\":\"tobias.keller@beispiel.example\"}"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "name": "verify_tax_profile",
+      "description": "Verifies DACH tax identifiers locally.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "steuer_id": { "type": "string" },
+          "ahv_ch": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+/lcov.info
+/tarpaulin-report.*
+
+# Fuzzing / Property testing / Benchmarks
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/target/
+/proptest-regressions/
+
+# Local runtime artefacts (must never be committed; may contain session metadata)
+.localshield/
+*.audit.jsonl
+*.audit.sqlite
+*.audit.sqlite-wal
+*.audit.sqlite-shm
+*.audit.db
+*.audit.db-wal
+*.audit.db-shm
+/models/
+*.onnx
+*.onnx.data
+
+# Secrets & local environment files (keep synthetic fixtures & examples)
+.env
+.env.*
+!.env.example
+!*.env.fixture
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+credentials.json
+secrets.local.*
+
+# Desktop app / Node (Phase 3: Tauri v2)
+node_modules/
+dist/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/gen/schemas/
+
+# OS & editor files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+*.sublime-project
+*.sublime-workspace
+
+# Logs & temporary files
+*.log
+!testdata/**/*.log
+*.tmp
+*.bak

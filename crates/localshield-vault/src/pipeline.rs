@@ -1,0 +1,949 @@
+//! Strict fail-closed wrappers around every pipeline stage (HANDOFF.md §2 Invariant 2, §6 P1.2).
+//!
+//! Any error, contract violation, panic or timeout in any stage (`Parse`, `Detect`,
+//! `Policy`, `Vault`, `Audit`, `Rehydrate`) aborts processing and returns a
+//! [`ShieldError`] (HTTP `422` for policy blocks / malformed inputs, HTTP `503` for
+//! internal failures). Nothing is ever silently skipped or forwarded unscanned.
+
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use localshield_core::placeholder::find_placeholders;
+use localshield_core::{
+    Action, AuditAction, AuditError, AuditEvent, AuditFinding, AuditSink, Detector, DetectorError,
+    DetectorStage, EntityCategory, EntityType, EventId, Finding, Gate, PipelineStage, Placeholder,
+    PolicyEngine, PolicyError, Registration, RehydrationTarget, RuleId, ScanInput, SensitiveString,
+    SessionId, SessionVault, ShieldError, Span, VaultError, validate_findings,
+};
+use serde::{Deserialize, Serialize};
+
+/// Per-stage time budgets enforced by [`FailClosedPipeline`].
+///
+/// Exceeding a stage's budget yields [`ShieldError::Timeout`] (HTTP `503`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageBudgets {
+    /// Budget for protocol parsing / extraction.
+    pub parse: Option<Duration>,
+    /// Budget per detector invocation.
+    pub detect: Option<Duration>,
+    /// Budget per policy evaluation.
+    pub policy: Option<Duration>,
+    /// Budget per vault operation.
+    pub vault: Option<Duration>,
+    /// Budget per audit write.
+    pub audit: Option<Duration>,
+    /// Budget per rehydration vault lookup.
+    pub rehydrate: Option<Duration>,
+}
+
+impl Default for StageBudgets {
+    fn default() -> Self {
+        Self {
+            parse: Some(Duration::from_secs(2)),
+            detect: Some(Duration::from_secs(2)),
+            policy: Some(Duration::from_millis(500)),
+            vault: Some(Duration::from_millis(500)),
+            audit: Some(Duration::from_secs(2)),
+            rehydrate: Some(Duration::from_millis(500)),
+        }
+    }
+}
+
+impl StageBudgets {
+    /// Applies the same budget to every pipeline stage.
+    pub const fn uniform(budget: Duration) -> Self {
+        Self {
+            parse: Some(budget),
+            detect: Some(budget),
+            policy: Some(budget),
+            vault: Some(budget),
+            audit: Some(budget),
+            rehydrate: Some(budget),
+        }
+    }
+
+    /// Disables all stage budgets (panics and errors still fail closed).
+    pub const fn unlimited() -> Self {
+        Self {
+            parse: None,
+            detect: None,
+            policy: None,
+            vault: None,
+            audit: None,
+            rehydrate: None,
+        }
+    }
+
+    /// Returns the configured budget for `stage`.
+    pub const fn for_stage(&self, stage: PipelineStage) -> Option<Duration> {
+        match stage {
+            PipelineStage::Parse => self.parse,
+            PipelineStage::Detect => self.detect,
+            PipelineStage::Policy => self.policy,
+            PipelineStage::Vault => self.vault,
+            PipelineStage::Audit => self.audit,
+            PipelineStage::Rehydrate => self.rehydrate,
+        }
+    }
+}
+
+/// Runs a synchronous stage closure with panic isolation (fail-closed).
+///
+/// * Any panic is caught and converted to [`ShieldError::Panicked`] without leaking
+///   the panic payload (which might contain plaintext).
+/// * Any `Err(e)` is converted into [`ShieldError`].
+pub fn guard_stage<T, E, F>(stage: PipelineStage, f: F) -> Result<T, ShieldError>
+where
+    E: Into<ShieldError>,
+    F: FnOnce() -> Result<T, E>,
+{
+    match catch_unwind(AssertUnwindSafe(f)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => Err(ShieldError::Panicked { stage }),
+    }
+}
+
+/// Runs a synchronous stage closure with panic isolation and an elapsed-time budget check.
+///
+/// * Zero budget fails closed immediately with [`ShieldError::Timeout`].
+/// * If execution exceeds `budget`, returns [`ShieldError::Timeout`] even if `f` returned `Ok`.
+pub fn guard_stage_with_budget<T, E, F>(
+    stage: PipelineStage,
+    budget: Option<Duration>,
+    f: F,
+) -> Result<T, ShieldError>
+where
+    E: Into<ShieldError>,
+    F: FnOnce() -> Result<T, E>,
+{
+    if let Some(limit) = budget {
+        if limit.is_zero() {
+            return Err(ShieldError::Timeout {
+                stage,
+                timeout_ms: 0,
+            });
+        }
+    }
+    let started = Instant::now();
+    let result = guard_stage(stage, f)?;
+    if let Some(limit) = budget {
+        if started.elapsed() > limit {
+            return Err(ShieldError::Timeout {
+                stage,
+                timeout_ms: duration_ms_saturated(limit),
+            });
+        }
+    }
+    Ok(result)
+}
+
+/// Runs a stage closure on a bounded worker thread with an active wall-clock timeout
+/// and panic isolation.
+///
+/// Unlike [`guard_stage_with_budget`], this returns [`ShieldError::Timeout`] promptly
+/// even if `f` blocks indefinitely (e.g. hung ONNX runtime or stalled I/O).
+pub fn guard_stage_with_timeout<T, E, F>(
+    stage: PipelineStage,
+    timeout: Duration,
+    f: F,
+) -> Result<T, ShieldError>
+where
+    T: Send + 'static,
+    E: Into<ShieldError> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
+    let timeout_ms = duration_ms_saturated(timeout);
+    if timeout.is_zero() {
+        return Err(ShieldError::Timeout { stage, timeout_ms });
+    }
+
+    let (tx, rx) = sync_channel::<Result<T, ShieldError>>(1);
+    let spawned = thread::Builder::new()
+        .name(format!("localshield-guard-{}", stage.as_str()))
+        .spawn(move || {
+            let outcome = guard_stage(stage, f);
+            let _ = tx.send(outcome);
+        });
+    if spawned.is_err() {
+        return Err(stage_internal_error(
+            stage,
+            "failed to spawn fail-closed stage guard thread",
+        ));
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(outcome) => outcome,
+        Err(RecvTimeoutError::Timeout) => Err(ShieldError::Timeout { stage, timeout_ms }),
+        Err(RecvTimeoutError::Disconnected) => Err(ShieldError::Panicked { stage }),
+    }
+}
+
+fn duration_ms_saturated(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn stage_internal_error(stage: PipelineStage, reason: &'static str) -> ShieldError {
+    match stage {
+        PipelineStage::Detect => DetectorError::Failed {
+            detector: "fail_closed_guard".to_owned(),
+            reason: Cow::Borrowed(reason),
+        }
+        .into(),
+        PipelineStage::Policy => PolicyError::Evaluation {
+            reason: Cow::Borrowed(reason),
+        }
+        .into(),
+        PipelineStage::Vault | PipelineStage::Rehydrate | PipelineStage::Parse => {
+            VaultError::Internal {
+                reason: Cow::Borrowed(reason),
+            }
+            .into()
+        }
+        PipelineStage::Audit => AuditError::Io {
+            reason: Cow::Borrowed(reason),
+        }
+        .into(),
+    }
+}
+
+/// Deterministic overlap resolution for findings (HANDOFF.md §4.3 Stufe 1, `localshield-core`).
+///
+/// Precedence order when two spans overlap:
+/// 1. Higher [`DetectorStage::precedence`] (`Deterministic` > `Dictionary` > `Ner`).
+/// 2. Longer span (`Span::byte_len`).
+/// 3. Higher [`localshield_core::Confidence`].
+/// 4. Earlier start offset (`Span::start`).
+/// 5. `EntityCategory::Secret` before `EntityCategory::Pii`.
+/// 6. Lexicographic `EntityType` and `RuleId` (total deterministic tie-breaker).
+///
+/// Returns non-overlapping winners sorted by `span.start()` ascending.
+pub fn resolve_overlaps(mut findings: Vec<Finding>) -> Vec<Finding> {
+    if findings.len() <= 1 {
+        return findings;
+    }
+
+    findings.sort_by(compare_priority);
+
+    let mut accepted: Vec<Finding> = Vec::with_capacity(findings.len());
+    for candidate in findings {
+        if accepted
+            .iter()
+            .any(|existing| existing.span.overlaps(&candidate.span))
+        {
+            continue;
+        }
+        accepted.push(candidate);
+    }
+
+    accepted.sort_by_key(|f| (f.span.start(), f.span.end()));
+    accepted
+}
+
+fn compare_priority(a: &Finding, b: &Finding) -> Ordering {
+    b.stage
+        .precedence()
+        .cmp(&a.stage.precedence())
+        .then_with(|| b.span.byte_len().cmp(&a.span.byte_len()))
+        .then_with(|| b.confidence.cmp(&a.confidence))
+        .then_with(|| a.span.start().cmp(&b.span.start()))
+        .then_with(|| {
+            category_rank(b.entity_type.category()).cmp(&category_rank(a.entity_type.category()))
+        })
+        .then_with(|| a.entity_type.cmp(&b.entity_type))
+        .then_with(|| a.rule_id.cmp(&b.rule_id))
+}
+
+const fn category_rank(cat: EntityCategory) -> u8 {
+    match cat {
+        EntityCategory::Secret => 2,
+        EntityCategory::Pii => 1,
+    }
+}
+
+/// Input bundle for [`FailClosedPipeline::process`]. `Debug` is redacted.
+#[derive(Clone, Copy)]
+pub struct PipelineRequest<'a> {
+    /// Vault session identifier.
+    pub session_id: &'a SessionId,
+    /// Text fragment and its mandatory data gate.
+    pub input: ScanInput<'a>,
+    /// Optional caller-provided audit event id; auto-generated if `None`.
+    pub event_id: Option<&'a EventId>,
+    /// Event timestamp (Unix epoch milliseconds UTC) for audit records.
+    pub timestamp_utc_ms: u64,
+    /// Optional client identifier (e.g. `claude-code`, never user data).
+    pub client_id: Option<&'a str>,
+    /// Optional upstream host (e.g. `api.anthropic.com`).
+    pub upstream_host: Option<&'a str>,
+}
+
+impl<'a> PipelineRequest<'a> {
+    /// Creates a minimal request for `session_id` and `input`.
+    pub const fn new(session_id: &'a SessionId, input: ScanInput<'a>) -> Self {
+        Self {
+            session_id,
+            input,
+            event_id: None,
+            timestamp_utc_ms: 0,
+            client_id: None,
+            upstream_host: None,
+        }
+    }
+
+    /// Attaches audit metadata.
+    pub const fn with_audit_metadata(
+        mut self,
+        event_id: Option<&'a EventId>,
+        timestamp_utc_ms: u64,
+        client_id: Option<&'a str>,
+        upstream_host: Option<&'a str>,
+    ) -> Self {
+        self.event_id = event_id;
+        self.timestamp_utc_ms = timestamp_utc_ms;
+        self.client_id = client_id;
+        self.upstream_host = upstream_host;
+        self
+    }
+}
+
+impl fmt::Debug for PipelineRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineRequest")
+            .field("session_id", &self.session_id)
+            .field("input", &self.input)
+            .field("event_id", &self.event_id)
+            .field("timestamp_utc_ms", &self.timestamp_utc_ms)
+            .field("client_id", &self.client_id)
+            .field("upstream_host", &self.upstream_host)
+            .finish()
+    }
+}
+
+/// Plaintext-free metadata describing a single redaction performed by the pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionRecord {
+    /// Detected entity type.
+    pub entity_type: EntityType,
+    /// Detector stage that produced the finding.
+    pub detector_stage: DetectorStage,
+    /// Producing rule identifier.
+    pub rule_id: RuleId,
+    /// Applied redacting action (`RedactReversible` or `RedactOneWay`).
+    pub action: Action,
+    /// Assigned `<TYPE_N>` placeholder.
+    pub placeholder: Placeholder,
+    /// Original byte span in the scanned input.
+    pub original_span: Span,
+}
+
+/// Output of a successful [`FailClosedPipeline::process`] invocation.
+///
+/// `Debug` redacts `redacted_text` so surrounding prompt content cannot leak into debug logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PipelineOutcome {
+    /// Text safe to forward to the upstream API (placeholders substituted).
+    pub redacted_text: String,
+    /// Audit outcome (`Allowed` or `Redacted`).
+    pub action: AuditAction,
+    /// Per-replacement metadata (zero plaintext).
+    pub redactions: Vec<RedactionRecord>,
+    /// Aggregated audit findings (zero plaintext).
+    pub audit_findings: Vec<AuditFinding>,
+    /// Total pipeline duration in microseconds.
+    pub latency_us: u64,
+}
+
+impl fmt::Debug for PipelineOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineOutcome")
+            .field(
+                "redacted_text",
+                &format_args!("<redacted_text, {} bytes>", self.redacted_text.len()),
+            )
+            .field("action", &self.action)
+            .field("redactions", &self.redactions)
+            .field("audit_findings", &self.audit_findings)
+            .field("latency_us", &self.latency_us)
+            .finish()
+    }
+}
+
+/// End-to-end fail-closed orchestrator wrapping `Detector`, `PolicyEngine`,
+/// `SessionVault` and optional `AuditSink`.
+pub struct FailClosedPipeline {
+    detectors: Vec<Arc<dyn Detector>>,
+    policy: Arc<dyn PolicyEngine>,
+    vault: Arc<dyn SessionVault>,
+    audit: Option<Arc<dyn AuditSink>>,
+    budgets: StageBudgets,
+    hard_timeouts: bool,
+    next_event_seq: AtomicU64,
+}
+
+impl FailClosedPipeline {
+    /// Constructs a fail-closed pipeline.
+    ///
+    /// Fails closed (`DetectorError::Unavailable`) if `detectors` is empty, preventing
+    /// accidental construction of an unscanned pass-through pipeline.
+    pub fn new(
+        detectors: Vec<Arc<dyn Detector>>,
+        policy: Arc<dyn PolicyEngine>,
+        vault: Arc<dyn SessionVault>,
+    ) -> Result<Self, ShieldError> {
+        if detectors.is_empty() {
+            return Err(DetectorError::Unavailable {
+                detector: "pipeline".to_owned(),
+                reason: Cow::Borrowed("at least one detector must be configured"),
+            }
+            .into());
+        }
+        Ok(Self {
+            detectors,
+            policy,
+            vault,
+            audit: None,
+            budgets: StageBudgets::default(),
+            hard_timeouts: false,
+            next_event_seq: AtomicU64::new(0),
+        })
+    }
+
+    /// Attaches an [`AuditSink`]. Audit failures block the request (fail-closed).
+    pub fn with_audit(mut self, audit: Arc<dyn AuditSink>) -> Self {
+        self.audit = Some(audit);
+        self
+    }
+
+    /// Overrides the per-stage [`StageBudgets`].
+    pub fn with_budgets(mut self, budgets: StageBudgets) -> Self {
+        self.budgets = budgets;
+        self
+    }
+
+    /// Enables or disables thread-isolated active wall-clock timeouts for every stage
+    /// with a configured budget in [`StageBudgets`].
+    pub fn with_hard_timeouts(mut self, enabled: bool) -> Self {
+        self.hard_timeouts = enabled;
+        self
+    }
+
+    /// Returns a reference to the backing [`SessionVault`].
+    pub fn vault(&self) -> &Arc<dyn SessionVault> {
+        &self.vault
+    }
+
+    /// Returns a reference to the backing [`PolicyEngine`].
+    pub fn policy(&self) -> &Arc<dyn PolicyEngine> {
+        &self.policy
+    }
+
+    /// Runs all pipeline stages in strict fail-closed order for `request`.
+    pub fn process(&self, request: &PipelineRequest<'_>) -> Result<PipelineOutcome, ShieldError> {
+        let started = Instant::now();
+        let text = request.input.text;
+        let gate = request.input.gate;
+
+        // 1. Reserve literal placeholder-shaped tokens from the original input (ADR-003).
+        let literals = find_placeholders(text);
+        for (_, literal) in literals {
+            self.run_vault_reserve(request.session_id, literal)?;
+        }
+
+        // 2. Run every detector + contract validation (fail-closed on any error/panic/timeout).
+        let mut all_findings = Vec::new();
+        let shared_text: Option<Arc<str>> = if self.hard_timeouts && self.budgets.detect.is_some() {
+            Some(Arc::from(text))
+        } else {
+            None
+        };
+        for detector in &self.detectors {
+            let found = self.run_detector(detector, request.input, shared_text.as_ref())?;
+            all_findings.extend(found);
+        }
+
+        // 3. Deterministic overlap resolution.
+        let resolved = resolve_overlaps(all_findings);
+        for pair in resolved.windows(2) {
+            if pair[0].span.end() > pair[1].span.start() {
+                return Err(ShieldError::Malformed {
+                    stage: PipelineStage::Detect,
+                    reason: Cow::Borrowed("overlapping spans remained after overlap resolution"),
+                });
+            }
+        }
+
+        // 4. Policy evaluation for every resolved finding.
+        let mut decided = Vec::with_capacity(resolved.len());
+        for finding in resolved {
+            let action = self.run_policy(&finding, gate)?;
+            decided.push((finding, action));
+        }
+
+        // 5. Block check BEFORE touching vault entries for this request.
+        let mut blocking_entities: Vec<EntityType> = Vec::new();
+        let mut blocking_rules: Vec<RuleId> = Vec::new();
+        let mut blocking_audit: Vec<AuditFinding> = Vec::new();
+        for (finding, action) in &decided {
+            if *action == Action::Block {
+                if !blocking_entities.contains(&finding.entity_type) {
+                    blocking_entities.push(finding.entity_type.clone());
+                }
+                if !blocking_rules.contains(&finding.rule_id) {
+                    blocking_rules.push(finding.rule_id.clone());
+                }
+                push_audit_finding(
+                    &mut blocking_audit,
+                    finding.entity_type.clone(),
+                    finding.stage,
+                    None,
+                );
+            }
+        }
+        if !blocking_entities.is_empty() {
+            let latency_us = elapsed_us_saturated(started);
+            self.record_audit(request, AuditAction::Blocked, blocking_audit, latency_us)?;
+            return Err(ShieldError::Blocked {
+                gate,
+                entity_types: blocking_entities,
+                rule_ids: blocking_rules,
+            });
+        }
+
+        // 6. Redact & register in SessionVault (in ascending span order).
+        let mut redacted_text = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        let mut redactions = Vec::new();
+        let mut audit_findings = Vec::new();
+
+        for (finding, action) in decided {
+            let Some(reversibility) = action.reversibility() else {
+                continue; // Action::Allow
+            };
+            let surface = finding.span.slice(text).ok_or(ShieldError::Malformed {
+                stage: PipelineStage::Detect,
+                reason: Cow::Borrowed("finding span is not valid for input text"),
+            })?;
+            let placeholder = self.run_vault_placeholder(
+                request.session_id,
+                &finding.entity_type,
+                finding.normalized.expose(),
+                surface,
+                reversibility,
+            )?;
+            let prefix = text
+                .get(cursor..finding.span.start())
+                .ok_or(ShieldError::Malformed {
+                    stage: PipelineStage::Detect,
+                    reason: Cow::Borrowed("non-monotonic finding spans during redaction"),
+                })?;
+            redacted_text.push_str(prefix);
+            redacted_text.push_str(&placeholder.to_string());
+            cursor = finding.span.end();
+
+            push_audit_finding(
+                &mut audit_findings,
+                finding.entity_type.clone(),
+                finding.stage,
+                Some(placeholder.clone()),
+            );
+            redactions.push(RedactionRecord {
+                entity_type: finding.entity_type,
+                detector_stage: finding.stage,
+                rule_id: finding.rule_id,
+                action,
+                placeholder,
+                original_span: finding.span,
+            });
+        }
+
+        let tail = text.get(cursor..).ok_or(ShieldError::Malformed {
+            stage: PipelineStage::Detect,
+            reason: Cow::Borrowed("cursor out of bounds at end of redaction"),
+        })?;
+        redacted_text.push_str(tail);
+
+        let action = if redactions.is_empty() {
+            AuditAction::Allowed
+        } else {
+            AuditAction::Redacted
+        };
+        let latency_us = elapsed_us_saturated(started);
+
+        // 7. Record audit event (fail-closed if audit fails).
+        self.record_audit(request, action, audit_findings.clone(), latency_us)?;
+
+        Ok(PipelineOutcome {
+            redacted_text,
+            action,
+            redactions,
+            audit_findings,
+            latency_us,
+        })
+    }
+
+    /// Fail-closed wrapper around [`SessionVault::resolve`] on the response rehydration path.
+    ///
+    /// Returns `Ok(Some(plaintext))` only if `placeholder` was issued by this vault in
+    /// `session` AND its effective [`localshield_core::Reversibility`] permits `target`.
+    pub fn resolve_placeholder(
+        &self,
+        session: &SessionId,
+        placeholder: &Placeholder,
+        target: RehydrationTarget,
+    ) -> Result<Option<SensitiveString>, ShieldError> {
+        let entry = if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.rehydrate {
+                let vault = Arc::clone(&self.vault);
+                let session = session.clone();
+                let placeholder = placeholder.clone();
+                guard_stage_with_timeout(PipelineStage::Rehydrate, timeout, move || {
+                    vault.resolve(&session, &placeholder)
+                })?
+            } else {
+                guard_stage(PipelineStage::Rehydrate, || {
+                    self.vault.resolve(session, placeholder)
+                })?
+            }
+        } else {
+            guard_stage_with_budget(PipelineStage::Rehydrate, self.budgets.rehydrate, || {
+                self.vault.resolve(session, placeholder)
+            })?
+        };
+
+        Ok(entry.and_then(|e| e.reversibility.permits(target).then_some(e.original)))
+    }
+
+    fn run_detector(
+        &self,
+        detector: &Arc<dyn Detector>,
+        input: ScanInput<'_>,
+        shared_text: Option<&Arc<str>>,
+    ) -> Result<Vec<Finding>, ShieldError> {
+        if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.detect {
+                let det = Arc::clone(detector);
+                let text = match shared_text {
+                    Some(arc) => Arc::clone(arc),
+                    None => Arc::from(input.text),
+                };
+                let gate = input.gate;
+                let hint = input.hint;
+                return guard_stage_with_timeout(PipelineStage::Detect, timeout, move || {
+                    let owned_input = ScanInput::new(&text, gate).with_hint(hint);
+                    let found = det.detect(&owned_input)?;
+                    validate_findings(det.as_ref(), &owned_input, &found)?;
+                    Ok::<Vec<Finding>, DetectorError>(found)
+                });
+            }
+        }
+        guard_stage_with_budget(PipelineStage::Detect, self.budgets.detect, || {
+            let found = detector.detect(&input)?;
+            validate_findings(detector.as_ref(), &input, &found)?;
+            Ok::<Vec<Finding>, DetectorError>(found)
+        })
+    }
+
+    fn run_policy(&self, finding: &Finding, gate: Gate) -> Result<Action, ShieldError> {
+        if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.policy {
+                let policy = Arc::clone(&self.policy);
+                let finding = finding.clone();
+                return guard_stage_with_timeout(PipelineStage::Policy, timeout, move || {
+                    policy.decide(&finding, gate)
+                });
+            }
+        }
+        guard_stage_with_budget(PipelineStage::Policy, self.budgets.policy, || {
+            self.policy.decide(finding, gate)
+        })
+    }
+
+    fn run_vault_reserve(
+        &self,
+        session: &SessionId,
+        placeholder: Placeholder,
+    ) -> Result<(), ShieldError> {
+        if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.vault {
+                let vault = Arc::clone(&self.vault);
+                let session = session.clone();
+                return guard_stage_with_timeout(PipelineStage::Vault, timeout, move || {
+                    vault.reserve(&session, &placeholder)
+                });
+            }
+        }
+        guard_stage_with_budget(PipelineStage::Vault, self.budgets.vault, || {
+            self.vault.reserve(session, &placeholder)
+        })
+    }
+
+    fn run_vault_placeholder(
+        &self,
+        session: &SessionId,
+        entity_type: &EntityType,
+        normalized: &str,
+        surface: &str,
+        reversibility: localshield_core::Reversibility,
+    ) -> Result<Placeholder, ShieldError> {
+        if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.vault {
+                let vault = Arc::clone(&self.vault);
+                let session = session.clone();
+                let entity_type = entity_type.clone();
+                let normalized = SensitiveString::new(normalized);
+                let surface = SensitiveString::new(surface);
+                return guard_stage_with_timeout(PipelineStage::Vault, timeout, move || {
+                    vault.placeholder_for(
+                        &session,
+                        &Registration {
+                            entity_type: &entity_type,
+                            normalized: normalized.expose(),
+                            surface: surface.expose(),
+                            reversibility,
+                        },
+                    )
+                });
+            }
+        }
+        guard_stage_with_budget(PipelineStage::Vault, self.budgets.vault, || {
+            self.vault.placeholder_for(
+                session,
+                &Registration {
+                    entity_type,
+                    normalized,
+                    surface,
+                    reversibility,
+                },
+            )
+        })
+    }
+
+    fn record_audit(
+        &self,
+        request: &PipelineRequest<'_>,
+        action: AuditAction,
+        findings: Vec<AuditFinding>,
+        latency_us: u64,
+    ) -> Result<(), ShieldError> {
+        let Some(audit) = &self.audit else {
+            return Ok(());
+        };
+        let event_id = match request.event_id {
+            Some(id) => id.clone(),
+            None => {
+                let seq = self.next_event_seq.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+                EventId::new(format!("evt-{seq}")).map_err(|_| AuditError::Serialization {
+                    reason: Cow::Borrowed("failed to construct sequence event id"),
+                })?
+            }
+        };
+        let event = AuditEvent {
+            event_id,
+            timestamp_utc_ms: request.timestamp_utc_ms,
+            session_id: request.session_id.clone(),
+            client_id: request.client_id.map(str::to_owned),
+            upstream_host: request.upstream_host.map(str::to_owned),
+            gate: request.input.gate,
+            action,
+            findings,
+            latency_us,
+        };
+
+        if self.hard_timeouts {
+            if let Some(timeout) = self.budgets.audit {
+                let audit = Arc::clone(audit);
+                return guard_stage_with_timeout(PipelineStage::Audit, timeout, move || {
+                    audit.record(&event)
+                });
+            }
+        }
+        guard_stage_with_budget(PipelineStage::Audit, self.budgets.audit, || {
+            audit.record(&event)
+        })
+    }
+}
+
+impl fmt::Debug for FailClosedPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let detector_ids: Vec<&str> = self.detectors.iter().map(|d| d.id()).collect();
+        f.debug_struct("FailClosedPipeline")
+            .field("detectors", &detector_ids)
+            .field("has_audit", &self.audit.is_some())
+            .field("budgets", &self.budgets)
+            .field("hard_timeouts", &self.hard_timeouts)
+            .finish()
+    }
+}
+
+fn push_audit_finding(
+    list: &mut Vec<AuditFinding>,
+    entity_type: EntityType,
+    detector_stage: DetectorStage,
+    placeholder_id: Option<Placeholder>,
+) {
+    if let Some(existing) = list.iter_mut().find(|item| {
+        item.entity_type == entity_type
+            && item.detector_stage == detector_stage
+            && item.placeholder_id == placeholder_id
+    }) {
+        existing.count = existing.count.saturating_add(1);
+    } else {
+        list.push(AuditFinding {
+            entity_type,
+            detector_stage,
+            count: 1,
+            placeholder_id,
+            sha256_prefix_salted: None,
+        });
+    }
+}
+
+fn elapsed_us_saturated(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localshield_core::Confidence;
+
+    fn mk_finding(
+        entity: EntityType,
+        start: usize,
+        end: usize,
+        stage: DetectorStage,
+        confidence_bp: u16,
+        rule: &str,
+        normalized: &str,
+    ) -> Finding {
+        Finding {
+            entity_type: entity,
+            span: Span::new(start, end).unwrap(),
+            stage,
+            confidence: Confidence::from_basis_points(confidence_bp).unwrap(),
+            rule_id: RuleId::new(rule.to_owned()).unwrap(),
+            normalized: SensitiveString::new(normalized),
+        }
+    }
+
+    #[test]
+    fn overlap_resolution_deterministic_beats_ner_and_longer_wins() {
+        let ner_longer = mk_finding(
+            EntityType::Organization,
+            0,
+            25,
+            DetectorStage::Ner,
+            9_900,
+            "ner.org",
+            "Kunde DE89370400440532013000",
+        );
+        let det_iban = mk_finding(
+            EntityType::Iban,
+            6,
+            25,
+            DetectorStage::Deterministic,
+            10_000,
+            "dach.iban",
+            "DE89370400440532013000",
+        );
+        let det_db_uri = mk_finding(
+            EntityType::DatabaseUri,
+            30,
+            70,
+            DetectorStage::Deterministic,
+            10_000,
+            "secret.db_uri",
+            "postgres://alice@example.test:pw@host/db",
+        );
+        let det_email_inside_uri = mk_finding(
+            EntityType::Email,
+            41,
+            59,
+            DetectorStage::Deterministic,
+            10_000,
+            "pii.email",
+            "alice@example.test",
+        );
+
+        let resolved = resolve_overlaps(vec![
+            ner_longer,
+            det_email_inside_uri,
+            det_iban.clone(),
+            det_db_uri.clone(),
+        ]);
+        assert_eq!(resolved, vec![det_iban, det_db_uri]);
+    }
+
+    #[test]
+    fn guard_stage_catches_panics_without_leaking_payload() {
+        let err = guard_stage::<(), VaultError, _>(PipelineStage::Detect, || {
+            panic!("secret sk-ant-LEAK-SHOULD-NOT-APPEAR");
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            ShieldError::Panicked {
+                stage: PipelineStage::Detect
+            }
+        );
+        assert_eq!(err.http_status(), 503);
+        assert!(!err.to_string().contains("sk-ant"));
+    }
+
+    #[test]
+    fn guard_stage_with_timeout_aborts_hung_stage_promptly() {
+        let started = Instant::now();
+        let err = guard_stage_with_timeout::<(), DetectorError, _>(
+            PipelineStage::Detect,
+            Duration::from_millis(30),
+            || {
+                thread::sleep(Duration::from_secs(5));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            err,
+            ShieldError::Timeout {
+                stage: PipelineStage::Detect,
+                timeout_ms: 30,
+            }
+        );
+        assert_eq!(err.http_status(), 503);
+    }
+
+    #[test]
+    fn zero_budget_fails_closed_immediately() {
+        let called = std::sync::atomic::AtomicBool::new(false);
+        let err = guard_stage_with_budget::<(), PolicyError, _>(
+            PipelineStage::Policy,
+            Some(Duration::ZERO),
+            || {
+                called.store(true, AtomicOrdering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!called.load(AtomicOrdering::SeqCst));
+        assert_eq!(
+            err,
+            ShieldError::Timeout {
+                stage: PipelineStage::Policy,
+                timeout_ms: 0,
+            }
+        );
+    }
+}

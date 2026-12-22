@@ -1,0 +1,27 @@
+{
+  "model": "claude-sonnet-4-5-20250929",
+  "max_tokens": 1024,
+  "stream": false,
+  "system": "# CLAUDE.md (Synthetic Fixture)\nProjektkontext: Mandant Nordstern Medizintechnik GmbH. Kontakt: Sabine Richter (s.richter@nordstern-med.example). Konto: DE44 5001 0517 5407 3249 31.",
+  "tools": [
+    {
+      "name": "create_sepa_transfer",
+      "description": "Prepares a local SEPA transfer draft.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "recipient": { "type": "string" },
+          "iban": { "type": "string" },
+          "note": { "type": "string" }
+        },
+        "required": ["recipient", "iban"]
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Bitte prüfe die IBAN ES91 2100 0418 4502 0005 1332 für Dr. Hannah Bergmann (buchhaltung@musterwerk.example)."
+    }
+  ]
+}

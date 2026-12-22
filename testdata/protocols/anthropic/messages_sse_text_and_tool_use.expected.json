@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "protocol": "anthropic_messages_sse",
+  "fixture_file": "messages_sse_text_and_tool_use.sse",
+  "vault_entries": [
+    {
+      "placeholder": "<IBAN_1>",
+      "plaintext": "DE89 3704 0044 0532 0130 00",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<PERSON_1>",
+      "plaintext": "Dr. Hannah Bergmann",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<KUNDE_1>",
+      "plaintext": "Musterwerk Software GmbH",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<KUNDE_2>",
+      "plaintext": "Muster \"Nord\" & Co.\\GmbH",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<ADRESSE_1>",
+      "plaintext": "Zeile 1\nZeile 2\t10117 Berlin",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<ENV_SECRET_1>",
+      "plaintext": "SMTP_PASSWORD=SynthMailPass!2026",
+      "reversibility": "one_way"
+    }
+  ],
+  "expected_rehydrated_text": "Die IBAN DE89 3704 0044 0532 0130 00 gehört Dr. Hannah Bergmann (Musterwerk Software GmbH). Rückgabe: Result<T, E>, unregistriert <UNREGISTERED_1>, OneWay <ENV_SECRET_1>.",
+  "expected_tool_calls": [
+    {
+      "id": "toolu_synth_sse_01",
+      "name": "create_sepa_transfer",
+      "arguments": {
+        "recipient": "Muster \"Nord\" & Co.\\GmbH",
+        "iban": "DE89 3704 0044 0532 0130 00",
+        "address": "Zeile 1\nZeile 2\t10117 Berlin",
+        "ref": "RE-2026-004812"
+      }
+    }
+  ]
+}

@@ -1,0 +1,629 @@
+{
+  "schema_version": 1,
+  "suite": "wavect_regression",
+  "synthetic_data_disclaimer": "100% synthetic test fixtures for localshield — all IBANs, tax IDs, social security numbers, VAT IDs, cards, emails and phones are synthetically generated and mathematically checksum-verified.",
+  "description": "Wavect PII Redaction Benchmark (Dec 2026) regression suite + full DACH/EU Stage 1 deterministic checksum corpus.",
+  "cases": [
+    {
+      "id": "wavect_es_iban_01",
+      "description": "Wavect grouped Spanish IBAN #1 (ISO 13616 example format, spaces every 4 chars)",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "Bitte überweisen Sie den Rechnungsbetrag auf ES91 2100 0418 4502 0005 1332 bis Ende des Monats.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES91 2100 0418 4502 0005 1332",
+          "normalized": "ES9121000418450200051332",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_02",
+      "description": "Wavect grouped Spanish IBAN #2",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "Konto Spanien: ES36 2100 1000 1050 0000 0000 (SEPA-Mandat aktiv).",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES36 2100 1000 1050 0000 0000",
+          "normalized": "ES3621001000105000000000",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_03",
+      "description": "Wavect grouped Spanish IBAN #3",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "beneficiary_iban: ES26 2101 1111 1150 0123 4567",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES26 2101 1111 1150 0123 4567",
+          "normalized": "ES2621011111115001234567",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_04",
+      "description": "Wavect grouped Spanish IBAN #4 (hyphen-separated)",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped", "hyphen"],
+      "text": "SEPA-Gutschrift an ES16-2102-1222-1250-0246-9134 wurde ausgelöst.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES16-2102-1222-1250-0246-9134",
+          "normalized": "ES1621021222125002469134",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_05",
+      "description": "Wavect grouped Spanish IBAN #5",
+      "gate": "tool_result",
+      "content_hint": "structured",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "{\"account\": \"ES06 2103 1333 1350 0370 3701\", \"currency\": \"EUR\"}",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES06 2103 1333 1350 0370 3701",
+          "normalized": "ES0621031333135003703701",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_06",
+      "description": "Wavect grouped Spanish IBAN #6 (with NBSP separators)",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped", "nbsp"],
+      "text": "Zahlungskonto:\u00a0ES93\u00a02104\u00a01444\u00a01450\u00a00493\u00a08268.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES93\u00a02104\u00a01444\u00a01450\u00a00493\u00a08268",
+          "normalized": "ES9321041444145004938268",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_07",
+      "description": "Wavect grouped Spanish IBAN #7",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "Rückerstattung erfolgt auf ES83 2105 1555 1550 0617 2835 innerhalb von 5 Werktagen.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES83 2105 1555 1550 0617 2835",
+          "normalized": "ES8321051555155006172835",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_08",
+      "description": "Wavect grouped Spanish IBAN #8",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "IBAN Lieferant Madrid: ES73 2106 1666 1650 0740 7402",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES73 2106 1666 1650 0740 7402",
+          "normalized": "ES7321061666165007407402",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_09",
+      "description": "Wavect grouped Spanish IBAN #9",
+      "gate": "system_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped", "gate2"],
+      "text": "Standard-Zahlungskonto für spanische Niederlassung: ES63 2107 1777 1750 0864 1969.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES63 2107 1777 1750 0864 1969",
+          "normalized": "ES6321071777175008641969",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_10",
+      "description": "Wavect grouped Spanish IBAN #10",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "Bitte prüfen: ES53 2108 1888 1850 0987 6536 (Konto verifiziert).",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES53 2108 1888 1850 0987 6536",
+          "normalized": "ES5321081888185009876536",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_11",
+      "description": "Wavect grouped Spanish IBAN #11 (irregular spacing)",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped"],
+      "text": "Cuenta bancaria ES43 21091999 1950 11111103 confirmada.",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES43 21091999 1950 11111103",
+          "normalized": "ES4321091999195011111103",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_es_iban_12",
+      "description": "Wavect grouped Spanish IBAN #12 (lowercase)",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "grouped", "lowercase"],
+      "text": "iban: es33 2110 2110 2050 1234 5670",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "es33 2110 2110 2050 1234 5670",
+          "normalized": "ES3321102110205012345670",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_iban_adjacent_word_de",
+      "description": "Wavect Presidio failure: German IBAN immediately followed by a long word without space",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "de", "adjacent_word"],
+      "text": "PDF-Extrakt: DE89 3704 0044 0532 0130 00Ueberweisungsauftrag",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE89 3704 0044 0532 0130 00",
+          "normalized": "DE89370400440532013000",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_iban_adjacent_word_es",
+      "description": "Wavect Presidio failure: Spanish IBAN immediately followed by a long word without space",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "es", "adjacent_word"],
+      "text": "OCR-Zeile: ES23 2111 2221 2150 1358 0237Referenznummer",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "ES23 2111 2221 2150 1358 0237",
+          "normalized": "ES2321112221215013580237",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_iban_adjacent_word_at",
+      "description": "Wavect Presidio failure: Austrian IBAN immediately followed by a long word",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "at", "adjacent_word"],
+      "text": "Buchungstext AT61 1904 3002 3457 3201Zahlungseingang",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "AT61 1904 3002 3457 3201",
+          "normalized": "AT611904300234573201",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_iban_adjacent_word_ch",
+      "description": "Wavect Presidio failure: Swiss IBAN immediately followed by a long word",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["wavect", "iban", "ch", "adjacent_word"],
+      "text": "Spalte2: CH93 0076 2011 6238 5295 7Rechnungsbetrag",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "CH93 0076 2011 6238 5295 7",
+          "normalized": "CH9300762011623852957",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_iban_no_space_both_sides",
+      "description": "Compact German IBAN sandwiched between prefix label and trailing word",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["wavect", "iban", "de", "adjacent_word"],
+      "text": "IBAN:DE44500105175407324931Verwendungszweck",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE44500105175407324931",
+          "normalized": "DE44500105175407324931",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "eu_ibans_dach_and_sepa",
+      "description": "Grouped and compact IBANs across DE, AT, CH, FR, NL, IT",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["iban", "eu", "de", "at", "ch", "fr", "nl", "it"],
+      "text": "DE: DE77 1001 0010 0123 4567 89\nAT: AT63-2011-1000-0345-6789\nCH: CH79 0900 0000 1020 3040 5\nFR: FR14 2004 1010 0505 0001 3M02 606\nNL: NL91 ABNA 0417 1643 00\nIT: IT60 X054 2811 1010 0000 0123 456",
+      "expected": [
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "DE77 1001 0010 0123 4567 89",
+          "normalized": "DE77100100100123456789",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "AT63-2011-1000-0345-6789",
+          "normalized": "AT632011100003456789",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "CH79 0900 0000 1020 3040 5",
+          "normalized": "CH7909000000102030405",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "FR14 2004 1010 0505 0001 3M02 606",
+          "normalized": "FR1420041010050500013M02606",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "NL91 ABNA 0417 1643 00",
+          "normalized": "NL91ABNA0417164300",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IBAN",
+          "stage": "deterministic",
+          "raw": "IT60 X054 2811 1010 0000 0123 456",
+          "normalized": "IT60X0542811101000000123456",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_at_svnr_spaced",
+      "description": "Wavect Presidio failure: Austrian SVNR formatted as NNNN DDMMYY",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["wavect", "svnr_at", "at"],
+      "text": "Bitte melden Sie den Dienstnehmer mit SVNR 1237 010180 bei der ÖGK an.",
+      "expected": [
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "1237 010180",
+          "normalized": "1237010180",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "wavect_at_svnr_hyphen_and_compact",
+      "description": "Wavect Austrian SVNR in hyphenated, dotted-date, and compact formats",
+      "gate": "rag_chunk",
+      "content_hint": "structured",
+      "tags": ["wavect", "svnr_at", "at"],
+      "text": "Personalstamm Wien:\n- SV-Nr.: 4524-150585\n- Sozialversicherungsnummer: 7813230892\n- e-card Nummer: 3194 111174\n- Versicherungsnummer: 6047 040701",
+      "expected": [
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "4524-150585",
+          "normalized": "4524150585",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "7813230892",
+          "normalized": "7813230892",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "3194 111174",
+          "normalized": "3194111174",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "SVNR_AT",
+          "stage": "deterministic",
+          "raw": "6047 040701",
+          "normalized": "6047040701",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "dach_de_steuer_id_variants",
+      "description": "German Steuer-ID (IdNr) with 2-repeat and 3-repeat rules (ISO 7064 Mod 11,10)",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["dach", "steuer_id", "de"],
+      "text": "Steuer-ID (2-fach): 86 095 742 719, IdNr kompakt: 65929970489, Steuerliche Identifikationsnummer (3-fach): 31 324 567 383, weitere IdNr: 47281930546.",
+      "expected": [
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "86 095 742 719",
+          "normalized": "86095742719",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "65929970489",
+          "normalized": "65929970489",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "31 324 567 383",
+          "normalized": "31324567383",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUER_ID",
+          "stage": "deterministic",
+          "raw": "47281930546",
+          "normalized": "47281930546",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "dach_de_steuernummer_variants",
+      "description": "German Steuernummer in regional slash formats and 13-digit ELSTER format with context",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["dach", "steuernummer", "de"],
+      "text": "Steuernummer (Bayern): 143/123/45678, St.-Nr. (Berlin): 11/222/33333, Steuernummer (ELSTER): 2893081508152.",
+      "expected": [
+        {
+          "entity_type": "STEUERNUMMER",
+          "stage": "deterministic",
+          "raw": "143/123/45678",
+          "normalized": "143/123/45678",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUERNUMMER",
+          "stage": "deterministic",
+          "raw": "11/222/33333",
+          "normalized": "11/222/33333",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "STEUERNUMMER",
+          "stage": "deterministic",
+          "raw": "2893081508152",
+          "normalized": "2893081508152",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "dach_vat_ids_de_at_ch",
+      "description": "USt-IdNr. / VAT IDs for Germany, Austria, and Switzerland (all checksum-valid)",
+      "gate": "rag_chunk",
+      "content_hint": "prose",
+      "tags": ["dach", "vat_id", "de", "at", "ch"],
+      "text": "USt-IdNr. DE: DE123456788 und DE 298765435; UID Österreich: ATU13585627 sowie ATU65432105; UID Schweiz: CHE-116.281.710 MWST, CHE-234.567.895 TVA und CHE-301.928.372 IVA.",
+      "expected": [
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "DE123456788",
+          "normalized": "DE123456788",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "DE 298765435",
+          "normalized": "DE298765435",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "ATU13585627",
+          "normalized": "ATU13585627",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "ATU65432105",
+          "normalized": "ATU65432105",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "CHE-116.281.710 MWST",
+          "normalized": "CHE116281710",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "CHE-234.567.895 TVA",
+          "normalized": "CHE234567895",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "UST_ID",
+          "stage": "deterministic",
+          "raw": "CHE-301.928.372 IVA",
+          "normalized": "CHE301928372",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "dach_ch_ahv_variants",
+      "description": "Swiss AHV numbers (756.NNNN.NNNN.NC, EAN-13 verified) in dotted, spaced, and compact formats",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["dach", "ahv_ch", "ch"],
+      "text": "AHV-Nr. Zürich: 756.1234.5678.97, Zweitnummer: 756 9876 5432 17, Exportformat: 7564455667780.",
+      "expected": [
+        {
+          "entity_type": "AHV_CH",
+          "stage": "deterministic",
+          "raw": "756.1234.5678.97",
+          "normalized": "7561234567897",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "AHV_CH",
+          "stage": "deterministic",
+          "raw": "756 9876 5432 17",
+          "normalized": "7569876543217",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "AHV_CH",
+          "stage": "deterministic",
+          "raw": "7564455667780",
+          "normalized": "7564455667780",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    },
+    {
+      "id": "dach_general_pii_email_phone_card_ip",
+      "description": "Emails (RFC 2606 synthetic), DACH phones (+49/+43/+41), Luhn-valid synthetic cards, public synthetic IPv4/IPv6",
+      "gate": "user_prompt",
+      "content_hint": "prose",
+      "tags": ["pii", "email", "phone", "credit_card", "ip"],
+      "text": "Kontakt: max.mustermann@musterwerk.example, Tel DE +49 30 5550192, Tel AT +43 1 5550188, Tel CH +41 44 555 01 77. Testkarte 4242 4242 4242 4242 und 5555-5555-5555-4444. Öffentliche Client-IPs: 85.214.132.117 sowie 2a01:4f8:c17:b8f::2.",
+      "expected": [
+        {
+          "entity_type": "EMAIL",
+          "stage": "deterministic",
+          "raw": "max.mustermann@musterwerk.example",
+          "normalized": "max.mustermann@musterwerk.example",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+49 30 5550192",
+          "normalized": "+49305550192",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+43 1 5550188",
+          "normalized": "+4315550188",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "TELEFON",
+          "stage": "deterministic",
+          "raw": "+41 44 555 01 77",
+          "normalized": "+41445550177",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KREDITKARTE",
+          "stage": "deterministic",
+          "raw": "4242 4242 4242 4242",
+          "normalized": "4242424242424242",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "KREDITKARTE",
+          "stage": "deterministic",
+          "raw": "5555-5555-5555-4444",
+          "normalized": "5555555555554444",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IP",
+          "stage": "deterministic",
+          "raw": "85.214.132.117",
+          "normalized": "85.214.132.117",
+          "default_action": "REDACT_REVERSIBLE"
+        },
+        {
+          "entity_type": "IP",
+          "stage": "deterministic",
+          "raw": "2a01:4f8:c17:b8f::2",
+          "normalized": "2a01:4f8:c17:b8f::2",
+          "default_action": "REDACT_REVERSIBLE"
+        }
+      ]
+    }
+  ]
+}

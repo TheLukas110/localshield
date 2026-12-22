@@ -1,0 +1,53 @@
+{
+  "model": "gpt-4.1",
+  "stream": true,
+  "messages": [
+    {
+      "role": "developer",
+      "content": "Du unterstützt ein DACH-Entwicklerteam. Mandantenkontext: Alpenblick Logistik AG, USt-IdNr. DE123456788."
+    },
+    {
+      "role": "system",
+      "content": "Standardkonto für Tests: DE89 3704 0044 0532 0130 00 (Kontakt: buchhaltung@musterwerk.example)."
+    },
+    {
+      "role": "user",
+      "content": "Bitte prüfe den folgenden Log-Ausschnitt für Katrin Obermaier (SVNR 1237 010180):\n2026-12-21T18:00:00Z INFO payout queued for ES91 2100 0418 4502 0005 1332"
+    },
+    {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_synth_01",
+          "type": "function",
+          "function": {
+            "name": "fetch_customer_record",
+            "arguments": "{\"iban\":\"ES91 2100 0418 4502 0005 1332\",\"svnr_at\":\"1237 010180\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_synth_01",
+      "content": "{\"customer\":\"Donauwerk Beratung GmbH\",\"vat_id\":\"ATU13585627\",\"phone\":\"+43 1 5550199\",\"ahv_ch\":\"756.1234.5678.97\"}"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "fetch_customer_record",
+        "description": "Fetches a local customer record by IBAN or SVNR.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "iban": { "type": "string" },
+            "svnr_at": { "type": "string" }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+RECHNUNG Nr. RE-2026-004812 (100% Synthetische Testdatei)
+
+Aussteller: Musterwerk Software GmbH, Friedrichstraße 114a, 10117 Berlin
+Ansprechpartnerin: Dr. Hannah Bergmann (buchhaltung@musterwerk.example, +49 30 5550140)
+USt-IdNr.: DE123456788 | Steuernummer: 11/222/33333
+
+Empfänger: Alpenblick Logistik AG, Hauptplatz 18, 80331 München
+z. Hd. Herrn Lukas Lindner
+
+Gesamtbetrag: 4.998,00 EUR
+IBAN: DE89 3704 0044 0532 0130 00

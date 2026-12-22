@@ -1,0 +1,44 @@
+{
+  "schema_version": 1,
+  "protocol": "openai_chat_completions_sse",
+  "fixture_file": "chat_completions_sse_tool_calls.sse",
+  "vault_entries": [
+    {
+      "placeholder": "<IBAN_1>",
+      "plaintext": "ES91 2100 0418 4502 0005 1332",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<PERSON_1>",
+      "plaintext": "Katrin Obermaier",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<EMAIL_1>",
+      "plaintext": "k.obermaier@donauwerk.example",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<KUNDE_1>",
+      "plaintext": "Donauwerk \"Wien\" \\ Beratung GmbH",
+      "reversibility": "reversible"
+    },
+    {
+      "placeholder": "<ADRESSE_1>",
+      "plaintext": "Mariahilfer Straße 77\n1060 Wien",
+      "reversibility": "reversible"
+    }
+  ],
+  "expected_rehydrated_text": "Konto ES91 2100 0418 4502 0005 1332 (Katrin Obermaier, k.obermaier@donauwerk.example) wird verarbeitet.",
+  "expected_tool_calls": [
+    {
+      "id": "call_synth_sse_01",
+      "name": "create_invoice_note",
+      "arguments": {
+        "company": "Donauwerk \"Wien\" \\ Beratung GmbH",
+        "iban": "ES91 2100 0418 4502 0005 1332",
+        "note": "Mariahilfer Straße 77\n1060 Wien"
+      }
+    }
+  ]
+}
