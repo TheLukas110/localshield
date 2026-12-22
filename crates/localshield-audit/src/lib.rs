@@ -1,11 +1,24 @@
 //! # localshield-audit
 //!
-//! Implements `localshield_core::AuditSink`: append-only JSONL with SHA-256 hash chain
-//! (ADR-006), `audit verify` and JSON/CSV/Markdown export.
+//! Append-only, SHA-256 hash-chained, plaintext-free JSONL audit log (ADR-006)
+//! implementing [`localshield_core::AuditSink`].
 //!
-//! **Status:** scaffold from P0.2 — implementation is work package **P1.5 / P2.4**
-//! (see `HANDOFF.md` §6 / §9). Implement strictly against the traits in
-//! `localshield-core` and the invariants in `HANDOFF.md` §2.
+//! * [`JsonlAuditSink`] verifies the entire chain on open (fail-closed) and
+//!   appends sequenced, hash-chained JSONL records with `sync_data()`.
+//! * [`verify_bytes`], [`verify_file`] and [`read_records`] detect tampering,
+//!   deletion, reordering, duplication and truncation.
+//! * [`filter_records`] and [`export_records`] produce JSON, CSV (formula-safe)
+//!   and Markdown DSGVO Art. 25/32 compliance receipts without plaintext.
 
-// Keeps the workspace link to `localshield-core` checked while this crate is scaffolded.
-use localshield_core as _;
+mod chain;
+mod export;
+mod sha256;
+mod time;
+
+pub use chain::{
+    AuditRecord, GENESIS_HASH, JsonlAuditSink, VerifyReport, compute_entry_hash,
+    is_valid_sha256_hex, read_records, verify_bytes, verify_file,
+};
+pub use export::{AuditFilter, ExportFormat, export_records, filter_records};
+pub use sha256::salted_hash_prefix;
+pub use time::format_utc_ms;

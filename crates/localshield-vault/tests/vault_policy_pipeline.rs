@@ -977,3 +977,205 @@ fn concurrent_vault_stress_test_is_deterministic_and_bijective() {
     let indices: HashSet<u32> = global_ph_to_val.keys().map(|ph| ph.index().get()).collect();
     assert_eq!(indices, (1..=100).collect());
 }
+
+#[test]
+fn gate2_longer_pii_span_never_swallows_overlapping_secret_across_detectors() {
+    let secret_detector: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.secret",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            SYNTH_FAKE_KEY,
+            SYNTH_FAKE_KEY,
+            EntityType::ApiKey,
+            "secret.anthropic_api_key",
+        )],
+    });
+    let longer_wrapper = "user+sk-ant-api03-FAKE0TEST0KEY0000000000@example.test";
+    let pii_detector: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.longer_pii",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            longer_wrapper,
+            longer_wrapper,
+            EntityType::Email,
+            "pii.email",
+        )],
+    });
+
+    let vault = Arc::new(InMemoryVault::new());
+    let policy = Arc::new(RulePolicyEngine::default());
+    let audit = Arc::new(RecordingAudit::default());
+    let pipeline =
+        FailClosedPipeline::new(vec![pii_detector, secret_detector], policy, vault.clone())
+            .unwrap()
+            .with_audit(audit.clone());
+
+    let session = sid("session-overlap-secret");
+    let err = pipeline
+        .process(&PipelineRequest::new(
+            &session,
+            ScanInput::new(longer_wrapper, Gate::UserPrompt),
+        ))
+        .unwrap_err();
+    assert_eq!(err.http_status(), 422);
+    assert_eq!(err.code(), "localshield_blocked");
+    assert_eq!(vault.session_entry_count(&session).unwrap(), 0);
+    let events = audit.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, AuditAction::Blocked);
+}
+
+#[test]
+fn gate2_allow_or_redact_container_never_swallows_nested_block_redact_or_partial_secret() {
+    // 1. An allowlisted outer container span (`Action::Allow`) must NEVER swallow
+    //    an inner `Action::RedactReversible` PII finding or `Action::Block` secret.
+    let container = "Partner <allow@example.test> DE89 3704 0044 0532 0130 00";
+    let outer_det: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.outer_org",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(container, container, EntityType::Organization, "dict.org")],
+    });
+    let inner_det: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.inner_iban",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            SYNTH_IBAN_GROUPED,
+            SYNTH_IBAN_PLAIN,
+            EntityType::Iban,
+            "dach.iban",
+        )],
+    });
+    let policy_allow_outer = Arc::new(
+        RulePolicyEngine::new(
+            PolicyConfig::default().with_allowlist_value(EntityType::Organization, container),
+        )
+        .unwrap(),
+    );
+    let pipeline = FailClosedPipeline::new(
+        vec![outer_det, inner_det],
+        policy_allow_outer,
+        Arc::new(InMemoryVault::new()),
+    )
+    .unwrap();
+    let s1 = sid("session-allow-container");
+    let out = pipeline
+        .process(&PipelineRequest::new(
+            &s1,
+            ScanInput::new(container, Gate::UserPrompt),
+        ))
+        .unwrap();
+    assert!(
+        !out.redacted_text.contains(SYNTH_IBAN_GROUPED),
+        "allowlisted outer container leaked inner IBAN: {}",
+        out.redacted_text
+    );
+    assert!(out.redacted_text.contains("<IBAN_1>"));
+
+    // 2. A longer `Secret` configured as `Action::RedactOneWay` must NEVER swallow
+    //    an inner `Secret` configured as `Action::Block`.
+    let wrapped_secret = format!("ENV_TOKEN=\"{SYNTH_FAKE_KEY}\"");
+    let env_det: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.env",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            Box::leak(wrapped_secret.clone().into_boxed_str()),
+            Box::leak(wrapped_secret.clone().into_boxed_str()),
+            EntityType::EnvSecret,
+            "secret.env",
+        )],
+    });
+    let key_det: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.apikey",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            SYNTH_FAKE_KEY,
+            SYNTH_FAKE_KEY,
+            EntityType::ApiKey,
+            "secret.key",
+        )],
+    });
+    let policy_oneway_env = Arc::new(
+        RulePolicyEngine::new(
+            PolicyConfig::default().with_entity_action(EntityType::EnvSecret, Action::RedactOneWay),
+        )
+        .unwrap(),
+    );
+    let vault2 = Arc::new(InMemoryVault::new());
+    let pipe2 =
+        FailClosedPipeline::new(vec![env_det, key_det], policy_oneway_env, vault2.clone()).unwrap();
+    let s2 = sid("session-oneway-vs-block");
+    let err = pipe2
+        .process(&PipelineRequest::new(
+            &s2,
+            ScanInput::new(&wrapped_secret, Gate::ToolResult),
+        ))
+        .unwrap_err();
+    assert_eq!(err.http_status(), 422);
+    assert_eq!(err.code(), "localshield_blocked");
+    assert_eq!(vault2.session_entry_count(&s2).unwrap(), 0);
+
+    // 3. Partially overlapping secrets (neither span contains the other) under RedactOneWay
+    //    must fail closed (`503`) rather than dropping one secret and leaking its uncovered tail.
+    struct PartialOverlapSecrets;
+    impl Detector for PartialOverlapSecrets {
+        fn id(&self) -> &str {
+            "stub.partial_secret_a"
+        }
+        fn stage(&self) -> DetectorStage {
+            DetectorStage::Deterministic
+        }
+        fn detect(&self, _input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+            Ok(vec![Finding {
+                entity_type: EntityType::ApiKey,
+                span: Span::new(0, 20).unwrap(),
+                stage: DetectorStage::Deterministic,
+                confidence: Confidence::CERTAIN,
+                rule_id: RuleId::new("secret.a").unwrap(),
+                normalized: SensitiveString::new("SECRET_PART_A_012345"),
+            }])
+        }
+    }
+    struct PartialOverlapSecretsB;
+    impl Detector for PartialOverlapSecretsB {
+        fn id(&self) -> &str {
+            "stub.partial_secret_b"
+        }
+        fn stage(&self) -> DetectorStage {
+            DetectorStage::Deterministic
+        }
+        fn detect(&self, _input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+            Ok(vec![Finding {
+                entity_type: EntityType::HighEntropySecret,
+                span: Span::new(10, 32).unwrap(),
+                stage: DetectorStage::Deterministic,
+                confidence: Confidence::CERTAIN,
+                rule_id: RuleId::new("secret.b").unwrap(),
+                normalized: SensitiveString::new("T_A_012345_TAIL_LEAKED"),
+            }])
+        }
+    }
+    let policy_all_oneway = Arc::new(
+        RulePolicyEngine::new(PolicyConfig {
+            default_secret_action: Action::RedactOneWay,
+            ..PolicyConfig::default()
+        })
+        .unwrap(),
+    );
+    let pipe3 = FailClosedPipeline::new(
+        vec![
+            Arc::new(PartialOverlapSecrets),
+            Arc::new(PartialOverlapSecretsB),
+        ],
+        policy_all_oneway,
+        Arc::new(InMemoryVault::new()),
+    )
+    .unwrap();
+    let s3 = sid("session-partial-secret-overlap");
+    let err3 = pipe3
+        .process(&PipelineRequest::new(
+            &s3,
+            ScanInput::new("SECRET_PART_A_012345_TAIL_LEAKED", Gate::RagChunk),
+        ))
+        .unwrap_err();
+    assert_eq!(err3.http_status(), 503);
+}

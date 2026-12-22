@@ -20,7 +20,7 @@ use localshield_core::{
     Action, AuditAction, AuditError, AuditEvent, AuditFinding, AuditSink, Detector, DetectorError,
     DetectorStage, EntityCategory, EntityType, EventId, Finding, Gate, PipelineStage, Placeholder,
     PolicyEngine, PolicyError, Registration, RehydrationTarget, RuleId, ScanInput, SensitiveString,
-    SessionId, SessionVault, ShieldError, Span, VaultError, validate_findings,
+    SessionId, SessionVault, ShieldError, Span, VaultEntry, VaultError, validate_findings,
 };
 use serde::{Deserialize, Serialize};
 
@@ -218,10 +218,10 @@ fn stage_internal_error(stage: PipelineStage, reason: &'static str) -> ShieldErr
 ///
 /// Precedence order when two spans overlap:
 /// 1. Higher [`DetectorStage::precedence`] (`Deterministic` > `Dictionary` > `Ner`).
-/// 2. Longer span (`Span::byte_len`).
-/// 3. Higher [`localshield_core::Confidence`].
-/// 4. Earlier start offset (`Span::start`).
-/// 5. `EntityCategory::Secret` before `EntityCategory::Pii`.
+/// 2. `EntityCategory::Secret` before `EntityCategory::Pii`.
+/// 3. Longer span (`Span::byte_len`).
+/// 4. Higher [`localshield_core::Confidence`].
+/// 5. Earlier start offset (`Span::start`).
 /// 6. Lexicographic `EntityType` and `RuleId` (total deterministic tie-breaker).
 ///
 /// Returns non-overlapping winners sorted by `span.start()` ascending.
@@ -251,12 +251,12 @@ fn compare_priority(a: &Finding, b: &Finding) -> Ordering {
     b.stage
         .precedence()
         .cmp(&a.stage.precedence())
-        .then_with(|| b.span.byte_len().cmp(&a.span.byte_len()))
-        .then_with(|| b.confidence.cmp(&a.confidence))
-        .then_with(|| a.span.start().cmp(&b.span.start()))
         .then_with(|| {
             category_rank(b.entity_type.category()).cmp(&category_rank(a.entity_type.category()))
         })
+        .then_with(|| b.span.byte_len().cmp(&a.span.byte_len()))
+        .then_with(|| b.confidence.cmp(&a.confidence))
+        .then_with(|| a.span.start().cmp(&b.span.start()))
         .then_with(|| a.entity_type.cmp(&b.entity_type))
         .then_with(|| a.rule_id.cmp(&b.rule_id))
 }
@@ -445,19 +445,20 @@ impl FailClosedPipeline {
         &self.policy
     }
 
-    /// Runs all pipeline stages in strict fail-closed order for `request`.
-    pub fn process(&self, request: &PipelineRequest<'_>) -> Result<PipelineOutcome, ShieldError> {
+    /// Inspects `request` across all configured detectors and the policy engine without
+    /// mutating [`SessionVault`] or recording `Allowed`/`Redacted` audit events.
+    ///
+    /// If any finding resolves to [`Action::Block`], records the `Blocked` audit event
+    /// (fail-closed if audit fails) and returns [`ShieldError::Blocked`].
+    pub fn inspect(
+        &self,
+        request: &PipelineRequest<'_>,
+    ) -> Result<Vec<(Finding, Action)>, ShieldError> {
         let started = Instant::now();
         let text = request.input.text;
         let gate = request.input.gate;
 
-        // 1. Reserve literal placeholder-shaped tokens from the original input (ADR-003).
-        let literals = find_placeholders(text);
-        for (_, literal) in literals {
-            self.run_vault_reserve(request.session_id, literal)?;
-        }
-
-        // 2. Run every detector + contract validation (fail-closed on any error/panic/timeout).
+        // 1. Run every detector + contract validation (fail-closed on any error/panic/timeout).
         let mut all_findings = Vec::new();
         let shared_text: Option<Arc<str>> = if self.hard_timeouts && self.budgets.detect.is_some() {
             Some(Arc::from(text))
@@ -469,30 +470,29 @@ impl FailClosedPipeline {
             all_findings.extend(found);
         }
 
-        // 3. Deterministic overlap resolution.
-        let resolved = resolve_overlaps(all_findings);
-        for pair in resolved.windows(2) {
-            if pair[0].span.end() > pair[1].span.start() {
-                return Err(ShieldError::Malformed {
-                    stage: PipelineStage::Detect,
-                    reason: Cow::Borrowed("overlapping spans remained after overlap resolution"),
-                });
+        // 2. Policy evaluation BEFORE overlap pruning so:
+        //    - no `Action::Allow` container can hide a nested PII/Secret finding, and
+        //    - no `Action::Redact*` container can downgrade an overlapping `Action::Block` finding.
+        let mut blocking_candidates = Vec::new();
+        let mut redact_candidates = Vec::with_capacity(all_findings.len());
+        for finding in all_findings {
+            let action = self.run_policy(&finding, gate)?;
+            match action {
+                Action::Block => blocking_candidates.push(finding),
+                Action::Allow => {}
+                Action::RedactReversible | Action::RedactOneWay => {
+                    redact_candidates.push((finding, action));
+                }
             }
         }
 
-        // 4. Policy evaluation for every resolved finding.
-        let mut decided = Vec::with_capacity(resolved.len());
-        for finding in resolved {
-            let action = self.run_policy(&finding, gate)?;
-            decided.push((finding, action));
-        }
-
-        // 5. Block check BEFORE touching vault entries for this request.
-        let mut blocking_entities: Vec<EntityType> = Vec::new();
-        let mut blocking_rules: Vec<RuleId> = Vec::new();
-        let mut blocking_audit: Vec<AuditFinding> = Vec::new();
-        for (finding, action) in &decided {
-            if *action == Action::Block {
+        // 3. Block check BEFORE touching vault entries for this request.
+        if !blocking_candidates.is_empty() {
+            let resolved_blocks = resolve_overlaps(blocking_candidates);
+            let mut blocking_entities: Vec<EntityType> = Vec::new();
+            let mut blocking_rules: Vec<RuleId> = Vec::new();
+            let mut blocking_audit: Vec<AuditFinding> = Vec::new();
+            for finding in resolved_blocks {
                 if !blocking_entities.contains(&finding.entity_type) {
                     blocking_entities.push(finding.entity_type.clone());
                 }
@@ -501,13 +501,11 @@ impl FailClosedPipeline {
                 }
                 push_audit_finding(
                     &mut blocking_audit,
-                    finding.entity_type.clone(),
+                    finding.entity_type,
                     finding.stage,
                     None,
                 );
             }
-        }
-        if !blocking_entities.is_empty() {
             let latency_us = elapsed_us_saturated(started);
             self.record_audit(request, AuditAction::Blocked, blocking_audit, latency_us)?;
             return Err(ShieldError::Blocked {
@@ -517,7 +515,145 @@ impl FailClosedPipeline {
             });
         }
 
-        // 6. Redact & register in SessionVault (in ascending span order).
+        // 4. Deterministic overlap resolution across actionable redaction findings.
+        //    Partially overlapping uncontained secrets fail closed (503) so an uncovered
+        //    secret tail can never leak in plaintext, and strictest reversibility wins.
+        redact_candidates.sort_by(|(a_f, a_act), (b_f, b_act)| {
+            compare_priority(a_f, b_f).then(b_act.cmp(a_act))
+        });
+        let mut decided: Vec<(Finding, Action)> = Vec::with_capacity(redact_candidates.len());
+        for (candidate, action) in redact_candidates {
+            let mut overlapped = false;
+            for (existing, existing_action) in &mut decided {
+                if existing.span.overlaps(&candidate.span) {
+                    overlapped = true;
+                    let is_secret_or_oneway = candidate.entity_type.category()
+                        == EntityCategory::Secret
+                        || action == Action::RedactOneWay;
+                    if is_secret_or_oneway && !existing.span.contains(&candidate.span) {
+                        return Err(DetectorError::Failed {
+                            detector: "pipeline".to_owned(),
+                            reason: Cow::Borrowed(
+                                "partially overlapping secret spans across detectors",
+                            ),
+                        }
+                        .into());
+                    }
+                    if action == Action::RedactOneWay
+                        && *existing_action == Action::RedactReversible
+                    {
+                        *existing_action = Action::RedactOneWay;
+                    }
+                }
+            }
+            if !overlapped {
+                decided.push((candidate, action));
+            }
+        }
+        decided.sort_by_key(|(f, _)| (f.span.start(), f.span.end()));
+        for pair in decided.windows(2) {
+            if pair[0].0.span.end() > pair[1].0.span.start() {
+                return Err(ShieldError::Malformed {
+                    stage: PipelineStage::Detect,
+                    reason: Cow::Borrowed("overlapping spans remained after overlap resolution"),
+                });
+            }
+        }
+
+        Ok(decided)
+    }
+
+    /// Redacts `request` assuming literal placeholders have already been reserved across
+    /// the enclosing document, recording an [`AuditAction::Redacted`] event only when
+    /// at least one redaction occurred (returning `Ok(None)` for clean fields).
+    pub fn redact_if_needed(
+        &self,
+        request: &PipelineRequest<'_>,
+    ) -> Result<Option<SensitiveString>, ShieldError> {
+        let started = Instant::now();
+        let text = request.input.text;
+        let decided = self.inspect(request)?;
+        if decided.is_empty() {
+            return Ok(None);
+        }
+
+        let mut redacted_text = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        let mut audit_findings = Vec::new();
+        let mut any_redacted = false;
+
+        for (finding, action) in decided {
+            let Some(reversibility) = action.reversibility() else {
+                continue;
+            };
+            any_redacted = true;
+            let surface = finding.span.slice(text).ok_or(ShieldError::Malformed {
+                stage: PipelineStage::Detect,
+                reason: Cow::Borrowed("finding span is not valid for input text"),
+            })?;
+            let placeholder = self.run_vault_placeholder(
+                request.session_id,
+                &finding.entity_type,
+                finding.normalized.expose(),
+                surface,
+                reversibility,
+            )?;
+            let prefix = text
+                .get(cursor..finding.span.start())
+                .ok_or(ShieldError::Malformed {
+                    stage: PipelineStage::Detect,
+                    reason: Cow::Borrowed("non-monotonic finding spans during redaction"),
+                })?;
+            redacted_text.push_str(prefix);
+            redacted_text.push_str(&placeholder.to_string());
+            cursor = finding.span.end();
+
+            push_audit_finding(
+                &mut audit_findings,
+                finding.entity_type,
+                finding.stage,
+                Some(placeholder),
+            );
+        }
+
+        if !any_redacted {
+            return Ok(None);
+        }
+
+        let tail = text.get(cursor..).ok_or(ShieldError::Malformed {
+            stage: PipelineStage::Detect,
+            reason: Cow::Borrowed("cursor out of bounds at end of redaction"),
+        })?;
+        redacted_text.push_str(tail);
+
+        let latency_us = elapsed_us_saturated(started);
+        self.record_audit(request, AuditAction::Redacted, audit_findings, latency_us)?;
+        Ok(Some(SensitiveString::from(redacted_text)))
+    }
+
+    /// Records a single [`AuditAction::Allowed`] event (fail-closed if audit fails).
+    pub fn record_allowed(
+        &self,
+        request: &PipelineRequest<'_>,
+        latency_us: u64,
+    ) -> Result<(), ShieldError> {
+        self.record_audit(request, AuditAction::Allowed, Vec::new(), latency_us)
+    }
+
+    /// Runs all pipeline stages in strict fail-closed order for `request`.
+    pub fn process(&self, request: &PipelineRequest<'_>) -> Result<PipelineOutcome, ShieldError> {
+        let started = Instant::now();
+        let text = request.input.text;
+        let decided = self.inspect(request)?;
+
+        // Reserve literal placeholder-shaped tokens from the original input (ADR-003)
+        // only after `inspect` proved the request is not blocked.
+        let literals = find_placeholders(text);
+        for (_, literal) in literals {
+            self.run_vault_reserve(request.session_id, literal)?;
+        }
+
+        // Redact & register in SessionVault (in ascending span order).
         let mut redacted_text = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut redactions = Vec::new();
@@ -577,7 +713,7 @@ impl FailClosedPipeline {
         };
         let latency_us = elapsed_us_saturated(started);
 
-        // 7. Record audit event (fail-closed if audit fails).
+        // Record audit event (fail-closed if audit fails).
         self.record_audit(request, action, audit_findings.clone(), latency_us)?;
 
         Ok(PipelineOutcome {
@@ -589,16 +725,44 @@ impl FailClosedPipeline {
         })
     }
 
-    /// Fail-closed wrapper around [`SessionVault::resolve`] on the response rehydration path.
-    ///
-    /// Returns `Ok(Some(plaintext))` only if `placeholder` was issued by this vault in
-    /// `session` AND its effective [`localshield_core::Reversibility`] permits `target`.
-    pub fn resolve_placeholder(
+    /// Registers a single contextual finding in [`SessionVault`] and records an
+    /// [`AuditAction::Redacted`] event in strict fail-closed order.
+    pub fn redact_whole_value(
+        &self,
+        request: &PipelineRequest<'_>,
+        entity_type: EntityType,
+        stage: DetectorStage,
+        reversibility: localshield_core::Reversibility,
+    ) -> Result<Placeholder, ShieldError> {
+        let started = Instant::now();
+        let value = request.input.text;
+        let placeholder = self.run_vault_placeholder(
+            request.session_id,
+            &entity_type,
+            value,
+            value,
+            reversibility,
+        )?;
+        let findings = vec![AuditFinding {
+            entity_type,
+            detector_stage: stage,
+            count: 1,
+            placeholder_id: Some(placeholder.clone()),
+            sha256_prefix_salted: None,
+        }];
+        let latency_us = elapsed_us_saturated(started);
+        self.record_audit(request, AuditAction::Redacted, findings, latency_us)?;
+        Ok(placeholder)
+    }
+
+    /// Fail-closed wrapper around [`SessionVault::resolve`] returning the full [`VaultEntry`]
+    /// when `placeholder` was issued in `session` and permits `target`.
+    pub fn resolve_placeholder_entry(
         &self,
         session: &SessionId,
         placeholder: &Placeholder,
         target: RehydrationTarget,
-    ) -> Result<Option<SensitiveString>, ShieldError> {
+    ) -> Result<Option<VaultEntry>, ShieldError> {
         let entry = if self.hard_timeouts {
             if let Some(timeout) = self.budgets.rehydrate {
                 let vault = Arc::clone(&self.vault);
@@ -618,7 +782,35 @@ impl FailClosedPipeline {
             })?
         };
 
-        Ok(entry.and_then(|e| e.reversibility.permits(target).then_some(e.original)))
+        Ok(entry.filter(|e| e.reversibility.permits(target)))
+    }
+
+    /// Fail-closed wrapper around [`SessionVault::resolve`] on the response rehydration path.
+    ///
+    /// Returns `Ok(Some(plaintext))` only if `placeholder` was issued by this vault in
+    /// `session` AND its effective [`localshield_core::Reversibility`] permits `target`.
+    pub fn resolve_placeholder(
+        &self,
+        session: &SessionId,
+        placeholder: &Placeholder,
+        target: RehydrationTarget,
+    ) -> Result<Option<SensitiveString>, ShieldError> {
+        Ok(self
+            .resolve_placeholder_entry(session, placeholder, target)?
+            .map(|e| e.original))
+    }
+
+    /// Records a plaintext-free [`AuditAction::Rehydrated`] event (fail-closed if audit fails).
+    pub fn record_rehydrated(
+        &self,
+        request: &PipelineRequest<'_>,
+        findings: Vec<AuditFinding>,
+        latency_us: u64,
+    ) -> Result<(), ShieldError> {
+        if findings.is_empty() {
+            return Ok(());
+        }
+        self.record_audit(request, AuditAction::Rehydrated, findings, latency_us)
     }
 
     fn run_detector(

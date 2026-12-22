@@ -12,7 +12,18 @@ name = "localshield"
 path = "src/main.rs"
 
 [dependencies]
+localshield-audit = { path = "../localshield-audit" }
 localshield-core.workspace = true
+localshield-detector = { path = "../localshield-detector" }
+localshield-proxy = { path = "../localshield-proxy" }
+localshield-vault = { path = "../localshield-vault" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 
 [lints]
 workspace = true

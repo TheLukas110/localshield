@@ -1,0 +1,136 @@
+//! `localshield` command-line interface library.
+//!
+//! Subcommands implemented in work package **P1.5**:
+//! * `start` — loopback-only HTTP privacy proxy (`127.0.0.1`) with live plaintext-free audit summary.
+//! * `scan` — offline dry-run audit of files or directories.
+//! * `audit` — `show`, `verify` and `export` (JSON/CSV/Markdown) of hash-chained JSONL logs.
+//! * `doctor` — offline check of client environment configuration, local listener and audit log.
+
+pub mod args;
+pub mod audit_cmd;
+pub mod doctor;
+pub mod scan;
+pub mod start;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use localshield_core::{AuditAction, Gate};
+use localshield_vault::PolicyPreset;
+
+use crate::args::{Command, parse_args};
+
+/// Runs the `localshield` CLI with the provided argv iterator.
+pub fn run<I, S>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let tail = if raw.is_empty() { &[] } else { &raw[1..] };
+
+    match parse_args(tail) {
+        Ok(Command::Help(text)) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("localshield {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Start(opts)) => start::execute(opts),
+        Ok(Command::Scan(opts)) => scan::execute(opts),
+        Ok(Command::Audit(opts)) => audit_cmd::execute(opts),
+        Ok(Command::Doctor(opts)) => doctor::execute(opts),
+        Ok(Command::McpWrap) => {
+            eprintln!(
+                "localshield: `mcp-wrap` is not implemented yet (planned for P2.1, see HANDOFF.md §9)"
+            );
+            ExitCode::from(2)
+        }
+        Err(msg) => {
+            eprintln!("localshield: {msg}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Resolves the default audit log file path without creating any directories.
+///
+/// Precedence:
+/// 1. `LOCALSHIELD_AUDIT_LOG`
+/// 2. `XDG_DATA_HOME/localshield/audit.jsonl`
+/// 3. `LOCALAPPDATA/localshield/audit.jsonl`
+/// 4. `HOME/.local/share/localshield/audit.jsonl`
+/// 5. `./.localshield-audit.jsonl`
+pub fn default_audit_log_path() -> PathBuf {
+    if let Some(path) = non_empty_env("LOCALSHIELD_AUDIT_LOG") {
+        return PathBuf::from(path);
+    }
+    if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("localshield").join("audit.jsonl");
+    }
+    if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
+        return PathBuf::from(local_app_data)
+            .join("localshield")
+            .join("audit.jsonl");
+    }
+    if let Some(home) = non_empty_env("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("localshield")
+            .join("audit.jsonl");
+    }
+    PathBuf::from(".localshield-audit.jsonl")
+}
+
+fn non_empty_env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// Parses a built-in [`PolicyPreset`] name.
+pub fn parse_preset(raw: &str) -> Result<PolicyPreset, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "dev-strict" => Ok(PolicyPreset::DevStrict),
+        "dach-kmu-dsgvo" => Ok(PolicyPreset::DachKmuDsgvo),
+        "kanzlei-203-stgb" => Ok(PolicyPreset::Kanzlei203Stgb),
+        _ => Err("invalid preset (expected dev-strict, dach-kmu-dsgvo or kanzlei-203-stgb)".into()),
+    }
+}
+
+/// Parses a [`Gate`] name (`user_prompt`, `system_prompt`, `rag_chunk`, `mcp_tool_args`, `tool_result`).
+pub fn parse_gate(raw: &str) -> Result<Gate, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "user_prompt" | "user-prompt" | "user" => Ok(Gate::UserPrompt),
+        "system_prompt" | "system-prompt" | "system" => Ok(Gate::SystemPrompt),
+        "rag_chunk" | "rag-chunk" | "rag" => Ok(Gate::RagChunk),
+        "mcp_tool_args" | "mcp-tool-args" | "tool_args" => Ok(Gate::McpToolArgs),
+        "tool_result" | "tool-result" => Ok(Gate::ToolResult),
+        _ => Err(
+            "invalid gate (expected user_prompt, system_prompt, rag_chunk, mcp_tool_args or tool_result)"
+                .into(),
+        ),
+    }
+}
+
+/// Parses an [`AuditAction`] name (`redacted`, `blocked`, `rehydrated`, `allowed`).
+pub fn parse_action(raw: &str) -> Result<AuditAction, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "redacted" => Ok(AuditAction::Redacted),
+        "blocked" => Ok(AuditAction::Blocked),
+        "rehydrated" => Ok(AuditAction::Rehydrated),
+        "allowed" => Ok(AuditAction::Allowed),
+        _ => Err("invalid action (expected redacted, blocked, rehydrated or allowed)".into()),
+    }
+}
+
+/// Returns current Unix epoch time in milliseconds, or `0` if the system clock precedes the epoch.
+pub(crate) fn now_utc_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}

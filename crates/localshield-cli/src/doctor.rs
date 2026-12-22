@@ -1,0 +1,362 @@
+//! `localshield doctor` — offline diagnostic check of client environment, local listener and audit log.
+//!
+//! Zero Plaintext Guarantee (Invariant 4):
+//! * API keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) are reported strictly as `set` / `unset`.
+//! * Proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`) are reported by variable name only;
+//!   their URL values (which may contain credentials) are never printed.
+
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use localshield_audit::verify_file;
+use serde::Serialize;
+
+use crate::args::{DoctorOptions, OutputFormat};
+use crate::default_audit_log_path;
+
+/// Status of a single diagnostic check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    /// Check passed.
+    Ok,
+    /// Informational note.
+    Info,
+    /// Non-fatal configuration warning.
+    Warn,
+    /// Critical misconfiguration or integrity failure.
+    Fail,
+}
+
+impl CheckStatus {
+    const fn label(self) -> &'static str {
+        match self {
+            CheckStatus::Ok => "OK",
+            CheckStatus::Info => "INFO",
+            CheckStatus::Warn => "WARN",
+            CheckStatus::Fail => "FAIL",
+        }
+    }
+}
+
+/// One diagnostic item in the `doctor` report.
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckItem {
+    /// Stable check identifier.
+    pub name: String,
+    /// Outcome status.
+    pub status: CheckStatus,
+    /// Plaintext-free explanation.
+    pub message: String,
+}
+
+/// Complete `doctor` diagnostic report.
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    /// Overall pass/fail (`false` if any check has status `fail`).
+    pub ok: bool,
+    /// Ordered diagnostic checks.
+    pub checks: Vec<CheckItem>,
+    /// Copy-pasteable client setup snippets.
+    pub setup_hints: Vec<String>,
+}
+
+/// Runs all offline `doctor` checks against the current environment.
+pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
+    let mut checks = Vec::new();
+
+    check_base_url(
+        &mut checks,
+        "ANTHROPIC_BASE_URL",
+        opts.port,
+        false,
+        &format!("export ANTHROPIC_BASE_URL=http://127.0.0.1:{}", opts.port),
+    );
+    check_key_presence(&mut checks, "ANTHROPIC_API_KEY");
+
+    check_base_url(
+        &mut checks,
+        "OPENAI_BASE_URL",
+        opts.port,
+        true,
+        &format!("export OPENAI_BASE_URL=http://127.0.0.1:{}/v1", opts.port),
+    );
+    check_key_presence(&mut checks, "OPENAI_API_KEY");
+
+    check_proxy_env(&mut checks);
+
+    if !opts.no_probe {
+        check_local_listener(&mut checks, opts.port);
+    }
+
+    let audit_path = opts
+        .audit_log
+        .clone()
+        .unwrap_or_else(default_audit_log_path);
+    check_audit_log(&mut checks, &audit_path);
+
+    let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
+    let port = opts.port;
+    let setup_hints = vec![
+        format!("Claude Code : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}"),
+        format!("Codex/OpenAI: export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1"),
+        "Proxy Bypass: export NO_PROXY=127.0.0.1,localhost".to_owned(),
+    ];
+    DoctorReport {
+        ok,
+        checks,
+        setup_hints,
+    }
+}
+
+fn check_base_url(
+    checks: &mut Vec<CheckItem>,
+    var_name: &str,
+    port: u16,
+    expect_v1: bool,
+    hint: &str,
+) {
+    let Ok(val) = std::env::var(var_name) else {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Warn,
+            message: format!("unset (recommended: `{hint}`)"),
+        });
+        return;
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Warn,
+            message: format!("empty (recommended: `{hint}`)"),
+        });
+        return;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("0.0.0.0") {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Fail,
+            message: "points to 0.0.0.0 (violates Invariant 1: use 127.0.0.1)".to_owned(),
+        });
+        return;
+    }
+
+    let expected_v4 = format!("http://127.0.0.1:{port}");
+    let expected_v4_v1 = format!("http://127.0.0.1:{port}/v1");
+    let expected_lh = format!("http://localhost:{port}");
+    let expected_lh_v1 = format!("http://localhost:{port}/v1");
+    let trimmed_no_slash = lower.trim_end_matches('/');
+
+    let exact_ok = if expect_v1 {
+        trimmed_no_slash == expected_v4_v1 || trimmed_no_slash == expected_v4
+    } else {
+        trimmed_no_slash == expected_v4
+    };
+    if exact_ok {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Ok,
+            message: format!("configured for loopback proxy ({trimmed})"),
+        });
+    } else if trimmed_no_slash == expected_lh || trimmed_no_slash == expected_lh_v1 {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Warn,
+            message: format!("uses `localhost`; prefer `127.0.0.1` (`{hint}`)"),
+        });
+    } else if lower.starts_with("http://127.0.0.1:") {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "points to a different loopback port than {port} (recommended: `{hint}`)"
+            ),
+        });
+    } else {
+        checks.push(CheckItem {
+            name: var_name.to_owned(),
+            status: CheckStatus::Fail,
+            message: format!(
+                "does not point to local 127.0.0.1:{port} proxy (recommended: `{hint}`)"
+            ),
+        });
+    }
+}
+
+fn check_key_presence(checks: &mut Vec<CheckItem>, var_name: &str) {
+    let is_set = std::env::var(var_name)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    checks.push(CheckItem {
+        name: var_name.to_owned(),
+        status: CheckStatus::Info,
+        message: if is_set {
+            "set (value redacted)".to_owned()
+        } else {
+            "unset".to_owned()
+        },
+    });
+}
+
+fn check_proxy_env(checks: &mut Vec<CheckItem>) {
+    let proxy_vars = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ];
+    let set_vars: Vec<&str> = proxy_vars
+        .iter()
+        .copied()
+        .filter(|name| {
+            std::env::var(name)
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+        .collect();
+
+    if set_vars.is_empty() {
+        checks.push(CheckItem {
+            name: "proxy_env".to_owned(),
+            status: CheckStatus::Ok,
+            message: "no global HTTP/HTTPS/ALL_PROXY variables set".to_owned(),
+        });
+        return;
+    }
+
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let bypasses_loopback = no_proxy.split(',').map(str::trim).any(|entry| {
+        entry == "127.0.0.1" || entry.eq_ignore_ascii_case("localhost") || entry == "*"
+    });
+
+    if bypasses_loopback {
+        checks.push(CheckItem {
+            name: "proxy_env".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "proxy env var(s) set ({}) and NO_PROXY bypasses 127.0.0.1 (values redacted)",
+                set_vars.join(", ")
+            ),
+        });
+    } else {
+        checks.push(CheckItem {
+            name: "proxy_env".to_owned(),
+            status: CheckStatus::Warn,
+            message: format!(
+                "proxy env var(s) set ({}) without `127.0.0.1` in NO_PROXY (values redacted)",
+                set_vars.join(", ")
+            ),
+        });
+    }
+}
+
+fn check_local_listener(checks: &mut Vec<CheckItem>, port: u16) {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    match TcpStream::connect_timeout(&addr, Duration::from_millis(100)) {
+        Ok(_) => checks.push(CheckItem {
+            name: "local_listener".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!("proxy reachable on 127.0.0.1:{port}"),
+        }),
+        Err(_) => checks.push(CheckItem {
+            name: "local_listener".to_owned(),
+            status: CheckStatus::Info,
+            message: format!("no listener active on 127.0.0.1:{port} (start with `localshield start --port {port}`)"),
+        }),
+    }
+}
+
+fn check_audit_log(checks: &mut Vec<CheckItem>, path: &Path) {
+    if path.is_dir() {
+        checks.push(CheckItem {
+            name: "audit_log".to_owned(),
+            status: CheckStatus::Fail,
+            message: format!("audit log path `{}` is a directory", path.display()),
+        });
+        return;
+    }
+    if path.exists() {
+        match verify_file(path) {
+            Ok(report) => checks.push(CheckItem {
+                name: "audit_log".to_owned(),
+                status: CheckStatus::Ok,
+                message: format!(
+                    "hash chain verified ({} record(s)) at {}",
+                    report.record_count,
+                    path.display()
+                ),
+            }),
+            Err(err) => checks.push(CheckItem {
+                name: "audit_log".to_owned(),
+                status: CheckStatus::Fail,
+                message: format!("hash chain check failed at {}: {err}", path.display()),
+            }),
+        }
+    } else if let Some(parent) = path.parent() {
+        let writable = parent.as_os_str().is_empty() || parent.exists();
+        checks.push(CheckItem {
+            name: "audit_log".to_owned(),
+            status: CheckStatus::Info,
+            message: if writable {
+                format!("not created yet ({})", path.display())
+            } else {
+                format!(
+                    "parent directory will be created on start ({})",
+                    path.display()
+                )
+            },
+        });
+    } else {
+        checks.push(CheckItem {
+            name: "audit_log".to_owned(),
+            status: CheckStatus::Info,
+            message: format!("not created yet ({})", path.display()),
+        });
+    }
+}
+
+fn render_text(report: &DoctorReport) -> String {
+    let mut out = String::from("localshield doctor\n");
+    for item in &report.checks {
+        out.push_str(&format!(
+            "  [{:<4}] {:<20} {}\n",
+            item.status.label(),
+            item.name,
+            item.message
+        ));
+    }
+    out.push_str("\nSetup hints:\n");
+    for hint in &report.setup_hints {
+        out.push_str(&format!("  {hint}\n"));
+    }
+    out
+}
+
+/// Executes `localshield doctor`. Returns exit code `0` if no check failed, `1` otherwise.
+pub fn execute(opts: DoctorOptions) -> ExitCode {
+    let report = run_doctor(&opts);
+    match opts.format {
+        OutputFormat::Text => print!("{}", render_text(&report)),
+        OutputFormat::Json => match serde_json::to_string_pretty(&report) {
+            Ok(json) => println!("{json}"),
+            Err(_) => {
+                eprintln!("localshield: failed to serialize doctor report");
+                return ExitCode::from(2);
+            }
+        },
+    }
+    if report.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}

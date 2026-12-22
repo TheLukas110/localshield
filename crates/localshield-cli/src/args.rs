@@ -1,0 +1,462 @@
+//! Zero-dependency CLI argument parser for `localshield`.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use localshield_audit::{AuditFilter, ExportFormat};
+use localshield_core::Gate;
+use localshield_vault::PolicyPreset;
+
+use crate::{parse_action, parse_gate, parse_preset};
+
+/// Default loopback port for `localshield start` and `localshield doctor`.
+pub const DEFAULT_PORT: u16 = 8080;
+/// Default loopback bind address (Invariant 1: loopback-only).
+pub const DEFAULT_BIND: &str = "127.0.0.1";
+/// Default Anthropic Messages API origin.
+pub const DEFAULT_ANTHROPIC_UPSTREAM: &str = "https://api.anthropic.com";
+/// Default OpenAI API origin.
+pub const DEFAULT_OPENAI_UPSTREAM: &str = "https://api.openai.com";
+/// Default session identifier for single-session proxy instances.
+pub const DEFAULT_SESSION_ID: &str = "localshield";
+/// Default per-file size limit for `localshield scan` (4 MiB).
+pub const DEFAULT_MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Output format for `scan` and `doctor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// Human-readable terminal output.
+    Text,
+    /// Structured JSON output.
+    Json,
+}
+
+impl OutputFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "text" => Ok(OutputFormat::Text),
+            "json" => Ok(OutputFormat::Json),
+            _ => Err("invalid format (expected text or json)".into()),
+        }
+    }
+}
+
+/// Options for `localshield start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartOptions {
+    /// Loopback TCP port (0 selects an ephemeral port).
+    pub port: u16,
+    /// Bind address (must be `127.0.0.1`).
+    pub bind: String,
+    /// Fixed Anthropic API origin.
+    pub anthropic_upstream: String,
+    /// Fixed OpenAI API origin.
+    pub openai_upstream: String,
+    /// Built-in policy preset.
+    pub preset: PolicyPreset,
+    /// Optional explicit audit log path.
+    pub audit_log: Option<PathBuf>,
+    /// Vault session id.
+    pub session_id: String,
+    /// Suppress per-event live summary lines on stderr.
+    pub quiet: bool,
+}
+
+impl Default for StartOptions {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            bind: DEFAULT_BIND.to_owned(),
+            anthropic_upstream: DEFAULT_ANTHROPIC_UPSTREAM.to_owned(),
+            openai_upstream: DEFAULT_OPENAI_UPSTREAM.to_owned(),
+            preset: PolicyPreset::DevStrict,
+            audit_log: None,
+            session_id: DEFAULT_SESSION_ID.to_owned(),
+            quiet: false,
+        }
+    }
+}
+
+/// Options for `localshield scan <path>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanOptions {
+    /// Target file or directory.
+    pub path: PathBuf,
+    /// Built-in policy preset.
+    pub preset: PolicyPreset,
+    /// Output format (`text` or `json`).
+    pub format: OutputFormat,
+    /// Optional explicit gate override for all scanned files.
+    pub gate: Option<Gate>,
+    /// Optional audit log to append scan metadata events to.
+    pub audit_log: Option<PathBuf>,
+    /// Maximum readable bytes per file (fail-closed above limit).
+    pub max_file_bytes: usize,
+}
+
+/// Sub-action for `localshield audit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuditSubcommand {
+    /// Show verified audit records.
+    Show {
+        /// Optional audit log path.
+        log: Option<PathBuf>,
+        /// Filter criteria.
+        filter: AuditFilter,
+    },
+    /// Verify the SHA-256 hash chain of the audit log.
+    Verify {
+        /// Optional audit log path.
+        log: Option<PathBuf>,
+    },
+    /// Export verified audit records as JSON, CSV or Markdown receipt.
+    Export {
+        /// Optional audit log path.
+        log: Option<PathBuf>,
+        /// Filter criteria.
+        filter: AuditFilter,
+        /// Output receipt format.
+        format: ExportFormat,
+        /// Optional output file (stdout when `None`).
+        output: Option<PathBuf>,
+    },
+}
+
+/// Options for `localshield doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorOptions {
+    /// Expected local proxy port on `127.0.0.1`.
+    pub port: u16,
+    /// Optional explicit audit log path.
+    pub audit_log: Option<PathBuf>,
+    /// Output format (`text` or `json`).
+    pub format: OutputFormat,
+    /// Skip the local loopback TCP listener probe.
+    pub no_probe: bool,
+}
+
+impl Default for DoctorOptions {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            audit_log: None,
+            format: OutputFormat::Text,
+            no_probe: false,
+        }
+    }
+}
+
+/// Parsed top-level CLI command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Print help text.
+    Help(String),
+    /// Print version string.
+    Version,
+    /// Start the loopback HTTP privacy proxy.
+    Start(StartOptions),
+    /// Dry-run audit of files or directories.
+    Scan(ScanOptions),
+    /// Show, verify or export hash-chained audit logs.
+    Audit(AuditSubcommand),
+    /// Check client environment configuration.
+    Doctor(DoctorOptions),
+    /// Reserved for P2.1 (`mcp-wrap`).
+    McpWrap,
+}
+
+/// Formats top-level CLI help text.
+pub fn main_help() -> String {
+    format!(
+        "localshield {}\n\
+         Local, reversible PII & secret firewall proxy for coding agents.\n\n\
+         USAGE:\n\
+             localshield <COMMAND> [OPTIONS]\n\n\
+         COMMANDS:\n\
+             start      Start the loopback proxy (127.0.0.1)\n\
+             scan       Dry-run audit of files or repositories\n\
+             audit      Show, verify and export audit receipts\n\
+             doctor     Check client environment configuration\n\
+             mcp-wrap   Wrap a stdio MCP server [P2.1]\n\n\
+         OPTIONS:\n\
+             -h, --help       Print help\n\
+             -V, --version    Print version\n",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn start_help() -> String {
+    format!(
+        "USAGE:\n    localshield start [OPTIONS]\n\n\
+         OPTIONS:\n\
+             --port <PORT>                 Loopback port (default: {DEFAULT_PORT})\n\
+             --bind <ADDR>                 Bind address, loopback-only (default: {DEFAULT_BIND})\n\
+             --anthropic-upstream <URL>    Anthropic API origin (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
+             --openai-upstream <URL>       OpenAI API origin (default: {DEFAULT_OPENAI_UPSTREAM})\n\
+             --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
+             --audit-log <PATH>            Hash-chained JSONL audit log path\n\
+             --session <ID>                Vault session identifier (default: {DEFAULT_SESSION_ID})\n\
+             --quiet                       Suppress live per-event stderr summaries\n\
+             -h, --help                    Print help\n"
+    )
+}
+
+fn scan_help() -> String {
+    format!(
+        "USAGE:\n    localshield scan <PATH> [OPTIONS]\n\n\
+         OPTIONS:\n\
+             --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
+             --format <FORMAT>             text | json (default: text)\n\
+             --gate <GATE>                 Override data gate for all files\n\
+             --audit-log <PATH>            Append scan events to hash-chained audit log\n\
+             --max-file-bytes <BYTES>      Max file size in bytes (default: {DEFAULT_MAX_FILE_BYTES})\n\
+             -h, --help                    Print help\n"
+    )
+}
+
+fn audit_help() -> String {
+    "USAGE:\n    localshield audit [show|verify|export] [OPTIONS]\n\n\
+     OPTIONS:\n\
+         --log <PATH>                  Audit log path (alias: --audit-log)\n\
+         --gate <GATE>                 Filter by gate\n\
+         --action <ACTION>             Filter by action (redacted|blocked|rehydrated|allowed)\n\
+         --session <ID>                Filter by session id\n\
+         --limit <N>                   Show/export only the latest N matching records\n\
+         --format <FORMAT>             Export format: json | csv | markdown (default: json)\n\
+         --output <PATH>               Write export to file instead of stdout\n\
+         -h, --help                    Print help\n"
+        .to_owned()
+}
+
+fn doctor_help() -> String {
+    format!(
+        "USAGE:\n    localshield doctor [OPTIONS]\n\n\
+         OPTIONS:\n\
+             --port <PORT>                 Expected local proxy port (default: {DEFAULT_PORT})\n\
+             --audit-log <PATH>            Audit log path (alias: --log)\n\
+             --format <FORMAT>             text | json (default: text)\n\
+             --no-probe                    Skip local 127.0.0.1 TCP probe\n\
+             -h, --help                    Print help\n"
+    )
+}
+
+/// Parses CLI arguments (excluding `argv[0]`).
+pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
+    let Some(first) = args.first() else {
+        return Ok(Command::Help(main_help()));
+    };
+    let cmd = first
+        .to_str()
+        .ok_or_else(|| "invalid UTF-8 command argument".to_owned())?;
+    let rest = &args[1..];
+    match cmd {
+        "-h" | "--help" | "help" => Ok(Command::Help(main_help())),
+        "-V" | "--version" => Ok(Command::Version),
+        "start" => parse_start(rest),
+        "scan" => parse_scan(rest),
+        "audit" => parse_audit(rest),
+        "doctor" => parse_doctor(rest),
+        "mcp-wrap" => Ok(Command::McpWrap),
+        _ => Err("unknown command (try `localshield --help`)".into()),
+    }
+}
+
+fn parse_start(args: &[OsString]) -> Result<Command, String> {
+    let mut opts = StartOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(start_help())),
+            "--quiet" => {
+                opts.quiet = true;
+                i += 1;
+            }
+            "--port" => {
+                let val = next_str(args, &mut i, "--port")?;
+                opts.port = val
+                    .parse::<u16>()
+                    .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
+            }
+            "--bind" => opts.bind = next_str(args, &mut i, "--bind")?.to_owned(),
+            "--anthropic-upstream" => {
+                opts.anthropic_upstream = next_str(args, &mut i, "--anthropic-upstream")?.to_owned()
+            }
+            "--openai-upstream" => {
+                opts.openai_upstream = next_str(args, &mut i, "--openai-upstream")?.to_owned()
+            }
+            "--preset" => opts.preset = parse_preset(next_str(args, &mut i, "--preset")?)?,
+            "--audit-log" => {
+                opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?))
+            }
+            "--session" => opts.session_id = next_str(args, &mut i, "--session")?.to_owned(),
+            _ => return Err("unknown option for `start` (try `localshield start --help`)".into()),
+        }
+    }
+    Ok(Command::Start(opts))
+}
+
+fn parse_scan(args: &[OsString]) -> Result<Command, String> {
+    let mut path: Option<PathBuf> = None;
+    let mut preset = PolicyPreset::DevStrict;
+    let mut format = OutputFormat::Text;
+    let mut gate = None;
+    let mut audit_log = None;
+    let mut max_file_bytes = DEFAULT_MAX_FILE_BYTES;
+    let mut i = 0;
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(scan_help())),
+            "--preset" => preset = parse_preset(next_str(args, &mut i, "--preset")?)?,
+            "--format" => format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
+            "--gate" => gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
+            "--audit-log" => audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?)),
+            "--max-file-bytes" => {
+                let val = next_str(args, &mut i, "--max-file-bytes")?;
+                max_file_bytes = val.parse::<usize>().map_err(|_| {
+                    "invalid value for --max-file-bytes (expected positive integer)".to_owned()
+                })?;
+                if max_file_bytes == 0 {
+                    return Err("--max-file-bytes must be greater than 0".into());
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err("unknown option for `scan` (try `localshield scan --help`)".into());
+            }
+            _ => {
+                if path.is_some() {
+                    return Err("`scan` accepts a single <PATH> argument".into());
+                }
+                path = Some(PathBuf::from(&args[i]));
+                i += 1;
+            }
+        }
+    }
+    let Some(path) = path else {
+        return Err("`scan` requires a <PATH> argument (try `localshield scan --help`)".into());
+    };
+    Ok(Command::Scan(ScanOptions {
+        path,
+        preset,
+        format,
+        gate,
+        audit_log,
+        max_file_bytes,
+    }))
+}
+
+fn parse_audit(args: &[OsString]) -> Result<Command, String> {
+    let mut i = 0;
+    let action_name = match args.first().and_then(|a| a.to_str()) {
+        Some("-h" | "--help") => return Ok(Command::Help(audit_help())),
+        Some("show") => {
+            i = 1;
+            "show"
+        }
+        Some("verify") => {
+            i = 1;
+            "verify"
+        }
+        Some("export") => {
+            i = 1;
+            "export"
+        }
+        Some(other) if !other.starts_with('-') => {
+            return Err("unknown `audit` subcommand (expected show, verify or export)".into());
+        }
+        _ => "show",
+    };
+
+    let mut log = None;
+    let mut filter = AuditFilter::default();
+    let mut format = ExportFormat::Json;
+    let mut output = None;
+
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(audit_help())),
+            "--log" | "--audit-log" => log = Some(PathBuf::from(next_os(args, &mut i, flag)?)),
+            "--gate" => filter.gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
+            "--action" => filter.action = Some(parse_action(next_str(args, &mut i, "--action")?)?),
+            "--session" => {
+                filter.session_id = Some(next_str(args, &mut i, "--session")?.to_owned())
+            }
+            "--limit" => {
+                let val = next_str(args, &mut i, "--limit")?;
+                filter.limit = Some(
+                    val.parse::<usize>()
+                        .map_err(|_| "invalid value for --limit (expected integer)".to_owned())?,
+                );
+            }
+            "--format" => {
+                format = next_str(args, &mut i, "--format")?
+                    .parse::<ExportFormat>()
+                    .map_err(|_| {
+                        "invalid value for --format (expected json, csv or markdown)".to_owned()
+                    })?;
+            }
+            "--output" => output = Some(PathBuf::from(next_os(args, &mut i, "--output")?)),
+            _ => return Err("unknown option for `audit` (try `localshield audit --help`)".into()),
+        }
+    }
+
+    let sub = match action_name {
+        "verify" => AuditSubcommand::Verify { log },
+        "export" => AuditSubcommand::Export {
+            log,
+            filter,
+            format,
+            output,
+        },
+        _ => AuditSubcommand::Show { log, filter },
+    };
+    Ok(Command::Audit(sub))
+}
+
+fn parse_doctor(args: &[OsString]) -> Result<Command, String> {
+    let mut opts = DoctorOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(doctor_help())),
+            "--no-probe" => {
+                opts.no_probe = true;
+                i += 1;
+            }
+            "--port" => {
+                let val = next_str(args, &mut i, "--port")?;
+                opts.port = val
+                    .parse::<u16>()
+                    .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
+            }
+            "--audit-log" | "--log" => {
+                opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, flag)?))
+            }
+            "--format" => opts.format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
+            _ => {
+                return Err("unknown option for `doctor` (try `localshield doctor --help`)".into());
+            }
+        }
+    }
+    Ok(Command::Doctor(opts))
+}
+
+fn os_str(arg: &OsString) -> Result<&str, String> {
+    arg.to_str()
+        .ok_or_else(|| "invalid UTF-8 CLI argument".to_owned())
+}
+
+fn next_os<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a OsString, String> {
+    let value = args
+        .get(*idx + 1)
+        .ok_or_else(|| format!("missing value for {flag}"))?;
+    *idx += 2;
+    Ok(value)
+}
+
+fn next_str<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
+    os_str(next_os(args, idx, flag)?)
+}
