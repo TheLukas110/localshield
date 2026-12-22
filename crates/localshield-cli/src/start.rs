@@ -9,11 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use localshield_audit::{JsonlAuditSink, format_utc_ms};
 use localshield_core::{AuditAction, AuditError, AuditEvent, AuditSink, SessionId};
-use localshield_detector::Stage1Detector;
 use localshield_proxy::{Proxy, Server};
-use localshield_vault::{FailClosedPipeline, InMemoryVault, RulePolicyEngine};
+use localshield_vault::{FailClosedPipeline, InMemoryVault, PolicyPreset};
 
 use crate::args::StartOptions;
+use crate::config::NerCliOverrides;
 use crate::default_audit_log_path;
 
 /// Live plaintext-free event counters emitted while the proxy runs.
@@ -64,7 +64,6 @@ impl fmt::Debug for LiveAuditSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveAuditSink")
             .field("quiet", &self.quiet)
-            .field("audit_path", &self.inner.path())
             .finish_non_exhaustive()
     }
 }
@@ -123,16 +122,30 @@ impl AuditSink for LiveAuditSink {
 }
 
 /// Bound proxy ready to serve, returned by [`start_bound`].
-#[derive(Debug)]
 pub struct BoundProxy {
     /// Actual bound loopback socket address (including ephemeral port if requested).
     pub addr: SocketAddr,
+    /// Effective policy preset.
+    pub preset: PolicyPreset,
+    /// Whether Stage 2 CPU ONNX NER is active.
+    pub ner_enabled: bool,
     /// Server handle.
     pub server: Server,
     /// Live plaintext-free counters.
     pub counters: Arc<LiveCounters>,
     /// Audit log path in use.
     pub audit_path: PathBuf,
+    audit_label: String,
+}
+
+impl fmt::Debug for BoundProxy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BoundProxy")
+            .field("addr", &self.addr)
+            .field("preset", &self.preset)
+            .field("ner_enabled", &self.ner_enabled)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Validates `--bind`, enforcing Invariant 1 (`127.0.0.1` loopback-only).
@@ -152,7 +165,21 @@ pub fn validate_bind_addr(raw: &str) -> Result<Ipv4Addr, String> {
 
 /// Opens the hash-chained audit log, constructs the fail-closed pipeline and binds the proxy.
 pub async fn start_bound(opts: &StartOptions) -> Result<BoundProxy, String> {
+    start_bound_with_ner(opts, &NerCliOverrides::default()).await
+}
+
+/// Opens the hash-chained audit log, constructs the fail-closed pipeline (applying Stage 2 NER
+/// CLI overrides) and binds the proxy.
+pub async fn start_bound_with_ner(
+    opts: &StartOptions,
+    ner_cli: &NerCliOverrides,
+) -> Result<BoundProxy, String> {
     validate_bind_addr(&opts.bind)?;
+
+    let cwd = std::env::current_dir().map_err(|_| "cannot resolve working directory")?;
+    let loaded = crate::config::load_with_ner(&cwd, opts.preset, ner_cli)?;
+    let preset = loaded.preset;
+    let ner_enabled = loaded.ner_enabled();
 
     let session_id = SessionId::new(opts.session_id.clone())
         .map_err(|e| format!("invalid --session id: {e}"))?;
@@ -161,19 +188,18 @@ pub async fn start_bound(opts: &StartOptions) -> Result<BoundProxy, String> {
         .audit_log
         .clone()
         .unwrap_or_else(default_audit_log_path);
+    let audit_label = loaded.path_label(&audit_path)?;
+    let (detectors, policy) = loaded.detectors();
     let jsonl =
         Arc::new(JsonlAuditSink::open(&audit_path).map_err(|e| format!("audit log error: {e}"))?);
     let counters = Arc::new(LiveCounters::default());
     let live_sink: Arc<dyn AuditSink> =
         Arc::new(LiveAuditSink::new(jsonl, Arc::clone(&counters), opts.quiet));
 
-    let pipeline = FailClosedPipeline::new(
-        vec![Arc::new(Stage1Detector::default())],
-        Arc::new(RulePolicyEngine::from_preset(opts.preset)),
-        Arc::new(InMemoryVault::new()),
-    )
-    .map_err(|e| format!("failed to initialize pipeline: {e}"))?
-    .with_audit(live_sink);
+    let pipeline =
+        FailClosedPipeline::new(detectors, Arc::new(policy), Arc::new(InMemoryVault::new()))
+            .map_err(|e| format!("failed to initialize pipeline: {e}"))?
+            .with_audit(live_sink);
 
     let proxy = Proxy::with_pipeline(
         &opts.anthropic_upstream,
@@ -193,14 +219,22 @@ pub async fn start_bound(opts: &StartOptions) -> Result<BoundProxy, String> {
 
     Ok(BoundProxy {
         addr,
+        preset,
+        ner_enabled,
         server,
         counters,
         audit_path,
+        audit_label,
     })
 }
 
 /// Executes `localshield start` synchronously using a Tokio runtime.
 pub fn execute(opts: StartOptions) -> ExitCode {
+    execute_with_ner(opts, NerCliOverrides::default())
+}
+
+/// Executes `localshield start` synchronously with Stage 2 NER CLI overrides.
+pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -213,7 +247,7 @@ pub fn execute(opts: StartOptions) -> ExitCode {
     };
 
     runtime.block_on(async move {
-        let bound = match start_bound(&opts).await {
+        let bound = match start_bound_with_ner(&opts, &ner_cli).await {
             Ok(b) => b,
             Err(msg) => {
                 eprintln!("localshield: {msg}");
@@ -227,8 +261,16 @@ pub fn execute(opts: StartOptions) -> ExitCode {
                 env!("CARGO_PKG_VERSION"),
                 bound.addr
             );
-            eprintln!("  preset    : {:?}", opts.preset);
-            eprintln!("  audit log : {}", bound.audit_path.display());
+            eprintln!("  preset    : {:?}", bound.preset);
+            eprintln!(
+                "  stage2 ner: {}",
+                if bound.ner_enabled {
+                    "enabled (CPU ONNX)"
+                } else {
+                    "disabled (ultra-low-latency Stage-1-only)"
+                }
+            );
+            eprintln!("  audit log : {}", bound.audit_label);
             eprintln!("  Claude    : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
             eprintln!("  OpenAI    : export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
         }

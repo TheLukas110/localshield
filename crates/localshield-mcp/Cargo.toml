@@ -10,8 +10,20 @@ publish.workspace = true
 [dependencies]
 localshield-core.workspace = true
 
+localshield-proxy = { path = "../localshield-proxy" }
+localshield-vault = { path = "../localshield-vault" }
+localshield-streaming = { path = "../localshield-streaming" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "0.3", default-features = false }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time", "process", "io-util", "io-std", "sync"] }
+zeroize.workspace = true
+getrandom = "0.2"
+
 [dev-dependencies]
-serde_json.workspace = true
+localshield-detector = { path = "../localshield-detector" }
 
 [lints]
 workspace = true

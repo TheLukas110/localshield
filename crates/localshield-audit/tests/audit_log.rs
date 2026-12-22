@@ -11,7 +11,7 @@ use std::thread;
 
 use localshield_audit::{
     AuditFilter, AuditRecord, ExportFormat, GENESIS_HASH, JsonlAuditSink, compute_entry_hash,
-    export_records, filter_records, read_records, verify_bytes, verify_file,
+    export_records, filter_records, read_records, read_verified_records, verify_bytes, verify_file,
 };
 use localshield_core::{
     AuditAction, AuditError, AuditEvent, AuditFinding, AuditSink, DetectorStage, EntityType,
@@ -294,8 +294,9 @@ fn export_formats_filtering_and_formula_safety() {
         30_000,
     ))
     .unwrap();
-    let report = verify_file(&path).unwrap();
-    let records = read_records(&path).unwrap();
+    let (report, records) = read_verified_records(&path).unwrap();
+    assert_eq!(report, verify_file(&path).unwrap());
+    assert_eq!(records, read_records(&path).unwrap());
 
     // Filtering
     let filtered = filter_records(
@@ -347,6 +348,30 @@ fn export_formats_filtering_and_formula_safety() {
     assert!(md.contains("Auftragsverarbeitungsvertrag"));
     assert!(md.contains(&report.head_hash));
     assert!(md.contains("`system_prompt`"));
+
+    // HTML receipt uses the full source chain head, even for filtered records.
+    let html_format: ExportFormat = "html".parse().unwrap();
+    assert_eq!(html_format.as_str(), "html");
+    let html = export_records(&records, html_format, Some(&report.head_hash)).unwrap();
+    assert!(html.starts_with("<!DOCTYPE html>"));
+    assert!(html.contains("Art. 25 &amp; Art. 32 DSGVO"));
+    assert!(html.contains("Auftragsverarbeitungsvertrag"));
+    assert!(html.contains("&lt;IBAN_1&gt;"));
+    assert!(!html.contains("<IBAN_1>"));
+    assert!(html.contains(&report.head_hash));
+    assert!(html.contains("system_prompt"));
+    assert!(!html.contains("<script"));
+
+    let html = export_records(&filtered, html_format, Some(&report.head_hash)).unwrap();
+    assert!(html.contains(&report.head_hash));
+    assert!(html.contains(&filtered[0].entry_hash));
+    assert!(!html.contains(&records[0].entry_hash));
+    assert!(html.contains("tool_result"));
+    assert!(!html.contains("system_prompt"));
+
+    let empty = export_records(&[], html_format, Some(GENESIS_HASH)).unwrap();
+    assert!(empty.contains(GENESIS_HASH));
+    assert!(empty.contains("</html>"));
 
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }

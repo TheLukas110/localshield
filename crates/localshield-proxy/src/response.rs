@@ -146,6 +146,25 @@ pub(crate) fn rewrite(
 }
 
 impl Session {
+    /// Restore only the selected object in a previously inspected local tool request.
+    pub fn restore_arguments(
+        &self,
+        input: &str,
+        arguments: &Node<'_>,
+        host: &str,
+    ) -> Result<SensitiveString> {
+        let started = Instant::now();
+        let mut edits = Edits::new(input);
+        let mut resolved = Vec::new();
+        self.tool_object(arguments, &mut edits, &mut resolved)?;
+        let output = edits.apply()?;
+        if !resolved.is_empty() {
+            self.verify_restored(output.expose(), host)?;
+        }
+        record_rehydrated_batch(self, host, resolved, started.elapsed().as_micros() as u64)?;
+        Ok(output)
+    }
+
     fn parts(
         &self,
         parts: &[Node<'_>],

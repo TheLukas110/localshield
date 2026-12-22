@@ -2,6 +2,11 @@
 //! errors and enforce timeouts at the task boundary (see [`Detector`]).
 
 mod contacts;
+mod dictionary;
+pub mod ner;
+
+pub use dictionary::DictionaryDetector;
+pub use ner::{BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, Stage2NerDetector};
 mod identifiers;
 mod secrets;
 

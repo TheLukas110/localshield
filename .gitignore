@@ -15,6 +15,7 @@
 
 # Local runtime artefacts (must never be committed; may contain session metadata)
 .localshield/
+.localshield.toml
 *.audit.jsonl
 *.audit.sqlite
 *.audit.sqlite-wal

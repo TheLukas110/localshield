@@ -93,6 +93,7 @@ pub enum PolicyPreset {
     DachKmuDsgvo,
     /// German professional secrecy preset (§ 203 StGB): blocks all secrets and payment
     /// cards, pseudonymizes all DACH/EU PII, keeps every NER finding regardless of score.
+    #[serde(rename = "kanzlei-203-stgb", alias = "kanzlei203-stgb")]
     Kanzlei203Stgb,
 }
 
@@ -130,7 +131,8 @@ fn default_pii_action() -> Action {
 ///
 /// Allowlists (`allowlist_values`, `allowlist_private_ips`, `allowlist_tech_terms`,
 /// `min_ner_confidence_bp`) are checked afterwards with strict scope guards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PolicyConfig {
     /// Default action for `EntityCategory::Secret`. Default: `BLOCK`.
     #[serde(default = "default_secret_action")]
@@ -168,6 +170,12 @@ pub struct PolicyConfig {
     /// findings. Findings strictly below this threshold resolve to `Action::Allow`.
     #[serde(default)]
     pub min_ner_confidence_bp: Option<u16>,
+}
+
+impl std::fmt::Debug for PolicyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyConfig").finish_non_exhaustive()
+    }
 }
 
 impl Default for PolicyConfig {
@@ -286,10 +294,16 @@ impl PolicyConfig {
 }
 
 /// Deterministic, fail-closed implementation of [`PolicyEngine`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RulePolicyEngine {
     config: PolicyConfig,
     tech_terms_lower: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for RulePolicyEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RulePolicyEngine").finish_non_exhaustive()
+    }
 }
 
 impl RulePolicyEngine {

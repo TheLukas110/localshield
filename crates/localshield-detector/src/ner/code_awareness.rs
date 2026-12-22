@@ -1,0 +1,959 @@
+//! Multi-layer Code-Awareness filter for Stage 2 NER (`HANDOFF.md` §4.3 Stufe 2, §6 P2.2).
+//!
+//! Combines four orthogonal guards to eliminate false positives on source code and
+//! technical prose without creating a blind spot for real customer/person PII inside
+//! code comments or string literals:
+//! 1. **Region analysis:** distinguishes natural prose, Markdown inline code, raw code
+//!    syntax (inside fenced blocks or `ContentHint::Code`), and comments/string literals.
+//! 2. **Programming identifier & syntax rejection:** rejects `snake_case`, `camelCase`
+//!    identifiers, module paths (`::`), generics (`Result<T, E>`), call sites (`Foo(`),
+//!    file paths, URLs/emails, and existing ADR-003 `<TYPE_N>` placeholders.
+//! 3. **Developer & tech-ecosystem allowlist:** prevents frameworks, databases, runtimes
+//!    and AI/cloud tool names (`React`, `PostgreSQL`, `Anthropic`, `GitHub`, `Claude Code`,
+//!    …) from being misclassified as `<PERSON_N>` or `<KUNDE_N>`.
+//! 4. **Context-dependent confidence thresholds:** requires a stricter neural confidence
+//!    score for findings originating inside code regions.
+
+use std::collections::BTreeSet;
+
+use localshield_core::placeholder::find_placeholders;
+use localshield_core::{Confidence, ContentHint, EntityType, Span};
+
+/// Classification of a byte region in the input text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionKind {
+    /// Natural-language prose or structured data values.
+    Prose,
+    /// Markdown inline backtick span (`` `...` ``).
+    InlineCode,
+    /// Raw programming syntax outside comments and string literals.
+    CodeSyntax,
+    /// Comment or string literal inside source code.
+    CodeStringOrComment,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ByteRange {
+    start: usize,
+    end: usize,
+    kind: RegionKind,
+}
+
+/// Precomputed region map and placeholder spans for one scanned input.
+#[derive(Debug)]
+pub struct CodeContext {
+    regions: Vec<ByteRange>,
+    placeholder_spans: Vec<Span>,
+}
+
+impl CodeContext {
+    /// Analyzes `text` under `hint` in a single linear pass.
+    pub fn analyze(text: &str, hint: ContentHint) -> Self {
+        let placeholder_spans = find_placeholders(text)
+            .into_iter()
+            .map(|(sp, _)| sp)
+            .collect();
+
+        let regions = match hint {
+            ContentHint::Code => analyze_raw_code(text, 0, text.len()),
+            ContentHint::Prose | ContentHint::Unknown | ContentHint::Structured => {
+                analyze_markdown_and_unmarked_code(text, hint)
+            }
+        };
+
+        Self {
+            regions,
+            placeholder_spans,
+        }
+    }
+
+    /// Returns the strictest [`RegionKind`] overlapping `[start, end)`.
+    pub fn region_for(&self, start: usize, end: usize) -> RegionKind {
+        let mut strictest = RegionKind::Prose;
+        let idx = self.regions.partition_point(|r| r.end <= start);
+        for r in &self.regions[idx..] {
+            if r.start >= end {
+                break;
+            }
+            strictest = stricter_region(strictest, r.kind);
+            if strictest == RegionKind::CodeSyntax {
+                break;
+            }
+        }
+        strictest
+    }
+
+    /// Returns `true` if `[start, end)` overlaps any ADR-003 `<TYPE_N>` placeholder.
+    pub fn overlaps_placeholder(&self, span: Span) -> bool {
+        let index = self
+            .placeholder_spans
+            .partition_point(|p| p.end() <= span.start());
+        self.placeholder_spans
+            .get(index)
+            .is_some_and(|p| p.overlaps(&span))
+    }
+}
+
+const fn region_rank(k: RegionKind) -> u8 {
+    match k {
+        RegionKind::Prose => 0,
+        RegionKind::CodeStringOrComment => 1,
+        RegionKind::InlineCode => 2,
+        RegionKind::CodeSyntax => 3,
+    }
+}
+
+const fn stricter_region(a: RegionKind, b: RegionKind) -> RegionKind {
+    if region_rank(b) > region_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Lexes raw source code `[base..end)` into `CodeSyntax` vs `CodeStringOrComment`.
+fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> {
+    let bytes = &full_text.as_bytes()[base..end];
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut syntax_start = 0usize;
+    let mut i = 0usize;
+
+    let push_range = |out: &mut Vec<ByteRange>, s: usize, e: usize, kind: RegionKind| {
+        if e > s {
+            out.push(ByteRange {
+                start: base + s,
+                end: base + e,
+                kind,
+            });
+        }
+    };
+
+    while i < len {
+        // Line comment `//...`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            push_range(&mut out, syntax_start, i, RegionKind::CodeSyntax);
+            let c_start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_range(&mut out, c_start, i, RegionKind::CodeStringOrComment);
+            syntax_start = i;
+            continue;
+        }
+        // Block comment `/* ... */`
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            push_range(&mut out, syntax_start, i, RegionKind::CodeSyntax);
+            let c_start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            push_range(&mut out, c_start, i, RegionKind::CodeStringOrComment);
+            syntax_start = i;
+            continue;
+        }
+        // Multiline strings in Python, JS/TS and Rust raw literals.
+        let quote = bytes[i];
+        let delimiter = if matches!(quote, b'\'' | b'"') && bytes[i..].starts_with(&[quote; 3]) {
+            Some((3, &bytes[i..i + 3]))
+        } else if quote == b'`' {
+            Some((1, &bytes[i..i + 1]))
+        } else if quote == b'r' {
+            let hashes = bytes[i + 1..]
+                .iter()
+                .take(255)
+                .take_while(|&&b| b == b'#')
+                .count();
+            let open = i + hashes + 1;
+            if bytes.get(open) == Some(&b'"') {
+                let mut close = open + 1;
+                while close < len
+                    && (bytes[close] != b'"'
+                        || !bytes[close + 1..].starts_with(&bytes[i + 1..open]))
+                {
+                    close += 1;
+                }
+                push_range(&mut out, syntax_start, open + 1, RegionKind::CodeSyntax);
+                push_range(&mut out, open + 1, close, RegionKind::CodeStringOrComment);
+                syntax_start = close;
+                i = (close + 1 + hashes).min(len);
+                continue;
+            }
+            None
+        } else {
+            None
+        };
+        if let Some((width, close)) = delimiter {
+            push_range(&mut out, syntax_start, i + width, RegionKind::CodeSyntax);
+            i += width;
+            let content = i;
+            while i < len && !bytes[i..].starts_with(close) {
+                i = (i + if bytes[i] == b'\\' { 2 } else { 1 }).min(len);
+            }
+            push_range(&mut out, content, i, RegionKind::CodeStringOrComment);
+            syntax_start = i;
+            i = (i + width).min(len);
+            continue;
+        }
+        // Python, shell and TOML comments can follow code on the same line.
+        if bytes[i] == b'#'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && !matches!(bytes.get(i + 1), Some(b'[' | b'!'))
+        {
+            push_range(&mut out, syntax_start, i, RegionKind::CodeSyntax);
+            let start = i;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            push_range(&mut out, start, i, RegionKind::CodeStringOrComment);
+            syntax_start = i;
+            continue;
+        }
+        // Double-quoted string literal `"..."`
+        if bytes[i] == b'"' {
+            push_range(&mut out, syntax_start, i, RegionKind::CodeSyntax);
+            i += 1;
+            let s_start = i;
+            while i < len && bytes[i] != b'"' && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            push_range(&mut out, s_start, i, RegionKind::CodeStringOrComment);
+            if i < len && bytes[i] == b'"' {
+                push_range(&mut out, i, i + 1, RegionKind::CodeSyntax);
+                i += 1;
+            }
+            syntax_start = i;
+            continue;
+        }
+        // Single-quoted string literal `'...'` (avoid Rust lifetimes `'a` by checking closing quote)
+        if bytes[i] == b'\'' {
+            let mut close = i + 1;
+            let mut found_close = false;
+            while close < len && bytes[close] != b'\n' {
+                if bytes[close] == b'\\' && close + 1 < len {
+                    close += 2;
+                    continue;
+                }
+                if bytes[close] == b'\'' {
+                    found_close = close > i + 2;
+                    break;
+                }
+                close += 1;
+            }
+            if found_close {
+                push_range(&mut out, syntax_start, i + 1, RegionKind::CodeSyntax);
+                push_range(&mut out, i + 1, close, RegionKind::CodeStringOrComment);
+                push_range(&mut out, close, close + 1, RegionKind::CodeSyntax);
+                i = close + 1;
+                syntax_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    push_range(&mut out, syntax_start, len, RegionKind::CodeSyntax);
+    out
+}
+
+fn analyze_markdown_and_unmarked_code(text: &str, hint: ContentHint) -> Vec<ByteRange> {
+    if hint == ContentHint::Structured {
+        // JSON / CSV / structured logs are data payloads, not source code ASTs.
+        return vec![ByteRange {
+            start: 0,
+            end: text.len(),
+            kind: RegionKind::Prose,
+        }];
+    }
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < len {
+        // Check for Markdown fenced code block at start of line (` ``` ` or ` ~~~ `)
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start {
+            let mut ws = i;
+            while ws < len && (bytes[ws] == b' ' || bytes[ws] == b'\t') {
+                ws += 1;
+            }
+            if ws + 3 <= len
+                && ((bytes[ws] == b'`' && bytes[ws + 1] == b'`' && bytes[ws + 2] == b'`')
+                    || (bytes[ws] == b'~' && bytes[ws + 1] == b'~' && bytes[ws + 2] == b'~'))
+            {
+                let fence_ch = bytes[ws];
+                let mut fence_len = 3usize;
+                while ws + fence_len < len && bytes[ws + fence_len] == fence_ch {
+                    fence_len += 1;
+                }
+                // Advance past info-string line
+                let mut body_start = ws + fence_len;
+                while body_start < len && bytes[body_start] != b'\n' {
+                    body_start += 1;
+                }
+                let language = text[ws + fence_len..body_start]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or_default();
+                if body_start < len {
+                    body_start += 1;
+                }
+                out.push(ByteRange {
+                    start: i,
+                    end: body_start,
+                    kind: RegionKind::CodeSyntax,
+                });
+
+                // Find closing fence
+                let mut scan = body_start;
+                let mut body_end = len;
+                let mut after_fence = len;
+                while scan < len {
+                    let line_st = scan;
+                    let mut lws = line_st;
+                    while lws < len && (bytes[lws] == b' ' || bytes[lws] == b'\t') {
+                        lws += 1;
+                    }
+                    let mut run = 0usize;
+                    while lws + run < len && bytes[lws + run] == fence_ch {
+                        run += 1;
+                    }
+                    let mut line_end = lws + run;
+                    while line_end < len && bytes[line_end] != b'\n' {
+                        line_end += 1;
+                    }
+                    let rest_blank = bytes[lws + run..line_end]
+                        .iter()
+                        .all(|&b| b == b' ' || b == b'\t' || b == b'\r');
+                    if run >= fence_len && rest_blank {
+                        body_end = line_st;
+                        after_fence = if line_end < len { line_end + 1 } else { len };
+                        break;
+                    }
+                    scan = if line_end < len { line_end + 1 } else { len };
+                }
+
+                if body_end > body_start {
+                    // Unlabelled fences often contain pasted logs or documents.
+                    if matches!(
+                        language,
+                        "" | "text"
+                            | "txt"
+                            | "plaintext"
+                            | "log"
+                            | "csv"
+                            | "json"
+                            | "jsonl"
+                            | "md"
+                            | "markdown"
+                            | "yaml"
+                    ) {
+                        out.push(ByteRange {
+                            start: body_start,
+                            end: body_end,
+                            kind: RegionKind::Prose,
+                        });
+                    } else {
+                        out.extend(analyze_raw_code(text, body_start, body_end));
+                    }
+                }
+                if after_fence > body_end {
+                    out.push(ByteRange {
+                        start: body_end,
+                        end: after_fence,
+                        kind: RegionKind::CodeSyntax,
+                    });
+                }
+                i = after_fence;
+                continue;
+            }
+        }
+
+        // Process a normal prose line (detecting unfenced code lines & inline backticks)
+        let line_start = i;
+        while i < len && bytes[i] != b'\n' {
+            i += 1;
+        }
+        let line_end = if i < len {
+            i += 1;
+            i
+        } else {
+            len
+        };
+        let line_str = &text[line_start..line_end];
+
+        if looks_like_unfenced_code_line(line_str) {
+            out.extend(analyze_raw_code(text, line_start, line_end));
+        } else {
+            scan_inline_backticks(text, line_start, line_end, &mut out);
+        }
+    }
+
+    out
+}
+
+fn looks_like_unfenced_code_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const CODE_PREFIXES: &[&str] = &[
+        "use ",
+        "pub fn ",
+        "fn ",
+        "async fn ",
+        "pub struct ",
+        "struct ",
+        "pub enum ",
+        "enum ",
+        "impl ",
+        "impl<",
+        "let ",
+        "let mut ",
+        "const ",
+        "static ",
+        "mod ",
+        "pub mod ",
+        "import ",
+        "from ",
+        "export default ",
+        "export const ",
+        "export function ",
+        "function ",
+        "interface ",
+        "def ",
+        "class ",
+        "package ",
+        "#include ",
+        "#[derive(",
+        "#[cfg(",
+    ];
+    if CODE_PREFIXES.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    trimmed.ends_with(");") || trimmed.ends_with("};")
+}
+
+fn scan_inline_backticks(text: &str, start: usize, end: usize, out: &mut Vec<ByteRange>) {
+    let bytes = &text.as_bytes()[start..end];
+    let len = bytes.len();
+    let mut prose_start = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'`' {
+            let tick_start = i;
+            let mut ticks = 1usize;
+            while i + ticks < len && bytes[i + ticks] == b'`' {
+                ticks += 1;
+            }
+            let content_start = i + ticks;
+            let mut scan = content_start;
+            let mut close_pos = None;
+            while scan < len {
+                if bytes[scan] == b'`' {
+                    let mut cticks = 1usize;
+                    while scan + cticks < len && bytes[scan + cticks] == b'`' {
+                        cticks += 1;
+                    }
+                    if cticks == ticks {
+                        close_pos = Some(scan + cticks);
+                        break;
+                    }
+                    scan += cticks;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(after_close) = close_pos {
+                if tick_start > prose_start {
+                    out.push(ByteRange {
+                        start: start + prose_start,
+                        end: start + tick_start,
+                        kind: RegionKind::Prose,
+                    });
+                }
+                out.push(ByteRange {
+                    start: start + tick_start,
+                    end: start + after_close,
+                    kind: RegionKind::InlineCode,
+                });
+                i = after_close;
+                prose_start = i;
+                continue;
+            }
+            i += ticks;
+        } else {
+            i += 1;
+        }
+    }
+
+    if len > prose_start {
+        out.push(ByteRange {
+            start: start + prose_start,
+            end: start + len,
+            kind: RegionKind::Prose,
+        });
+    }
+}
+
+/// Default developer & tech-ecosystem allowlist (lowercase) for Stage 2 NER.
+const BUILTIN_TECH_ALLOWLIST: &[&str] = &[
+    "amazon web services",
+    "angular",
+    "anthropic",
+    "antigravity",
+    "apache",
+    "apache kafka",
+    "apple",
+    "apple silicon",
+    "arch linux",
+    "aws",
+    "axum",
+    "azure",
+    "babelscape",
+    "bsig",
+    "cargo",
+    "claude",
+    "claude code",
+    "cloudflare",
+    "codex",
+    "cursor",
+    "debian",
+    "deepmind",
+    "distilbert",
+    "docker",
+    "dsgvo",
+    "elster",
+    "fedora",
+    "firebase",
+    "futures",
+    "gdpr",
+    "gemini",
+    "github",
+    "github actions",
+    "gitlab",
+    "gliner",
+    "golang",
+    "google antigravity",
+    "google cloud",
+    "grafana",
+    "graphql",
+    "grpc",
+    "huggingface",
+    "hyper",
+    "iban",
+    "intel",
+    "intel core",
+    "javascript",
+    "json",
+    "jwt",
+    "kafka",
+    "kubernetes",
+    "langchain",
+    "langdock",
+    "linux",
+    "llama",
+    "localshield",
+    "logicc",
+    "macos",
+    "microsoft",
+    "microsoft presidio",
+    "minilm",
+    "mistral",
+    "mit",
+    "mongodb",
+    "mozilla",
+    "mwst",
+    "mysql",
+    "next.js",
+    "nginx",
+    "nodejs",
+    "node.js",
+    "onnx",
+    "onnx runtime",
+    "openai",
+    "openai codex",
+    "opencode",
+    "openssh",
+    "openssl",
+    "postgres",
+    "postgresql",
+    "presidio",
+    "privaite",
+    "prometheus",
+    "python",
+    "pytorch",
+    "react",
+    "react native",
+    "redis",
+    "reqwest",
+    "rust",
+    "rustdoc",
+    "rustfmt",
+    "rustls",
+    "sepa",
+    "serde",
+    "serde_json",
+    "slack",
+    "sqlite",
+    "stripe",
+    "supabase",
+    "svelte",
+    "systemd",
+    "tailwind",
+    "tailwind css",
+    "tauri",
+    "tauri v2",
+    "tensorflow",
+    "terraform",
+    "textwash",
+    "textwash pro",
+    "thiserror",
+    "tokio",
+    "toml",
+    "tower",
+    "tracing",
+    "typescript",
+    "ubuntu",
+    "vercel",
+    "visual studio code",
+    "vite",
+    "vue",
+    "wavect",
+    "webpack",
+    "windows",
+    "yaml",
+    "zeroize",
+];
+
+/// Returns the default lowercase tech-ecosystem allowlist set.
+pub fn default_ner_tech_allowlist() -> BTreeSet<String> {
+    BUILTIN_TECH_ALLOWLIST
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Evaluates whether a candidate Stage 2 NER span passes all Code-Awareness guards.
+#[allow(clippy::too_many_arguments)]
+pub fn is_valid_ner_candidate(
+    full_text: &str,
+    span: Span,
+    entity_type: &EntityType,
+    confidence: Confidence,
+    ctx: &CodeContext,
+    tech_allowlist_lower: &BTreeSet<String>,
+    min_prose_confidence: Confidence,
+    min_code_confidence: Confidence,
+) -> bool {
+    if ctx.overlaps_placeholder(span) {
+        return false;
+    }
+
+    let Some(surface) = span.slice(full_text) else {
+        return false;
+    };
+    let trimmed = surface.trim();
+    if trimmed.len() < 3 {
+        return false;
+    }
+
+    // 1. Region & confidence threshold check
+    let region = ctx.region_for(span.start(), span.end());
+    match region {
+        RegionKind::CodeSyntax => return false,
+        RegionKind::InlineCode | RegionKind::CodeStringOrComment => {
+            if confidence < min_code_confidence {
+                return false;
+            }
+        }
+        RegionKind::Prose => {
+            if confidence < min_prose_confidence {
+                return false;
+            }
+        }
+    }
+
+    // 2. Reject spans containing code/URI/identifier punctuation
+    if trimmed.contains('_')
+        || trimmed.contains("->")
+        || trimmed.contains("=>")
+        || trimmed.contains("://")
+        || trimmed.contains('@')
+        || trimmed.contains('<')
+        || trimmed.contains('>')
+        || trimmed.contains('(')
+        || trimmed.contains(')')
+        || trimmed.contains('[')
+        || trimmed.contains(']')
+        || trimmed.contains('{')
+        || trimmed.contains('}')
+        || trimmed.contains(';')
+        || trimmed.contains('=')
+        || trimmed.contains('$')
+        || trimmed.contains('\\')
+        || trimmed.contains('`')
+    {
+        return false;
+    }
+
+    // 3. Reject spans directly attached to code syntax in surrounding text
+    let prev_byte = span
+        .start()
+        .checked_sub(1)
+        .and_then(|i| full_text.as_bytes().get(i).copied());
+    let next_byte = full_text.as_bytes().get(span.end()).copied();
+    if matches!(prev_byte, Some(b'_' | b'/' | b'\\' | b'$' | b'@' | b'#')) {
+        return false;
+    }
+    if prev_byte == Some(b'.') {
+        // Method/field access `foo.Bar` (no whitespace after dot)
+        return false;
+    }
+    if prev_byte == Some(b':')
+        && span
+            .start()
+            .checked_sub(2)
+            .and_then(|i| full_text.as_bytes().get(i).copied())
+            == Some(b':')
+    {
+        return false;
+    }
+    if matches!(next_byte, Some(b'_' | b'(' | b'<' | b'[' | b'/')) {
+        return false;
+    }
+    if next_byte == Some(b':') && full_text.as_bytes().get(span.end() + 1).copied() == Some(b':') {
+        return false;
+    }
+
+    // 4. Canonical whitespace-normalized text & tech allowlist check
+    let canonical = localshield_core::SensitiveString::new(collapse_whitespace(trimmed));
+    let canonical = canonical.expose();
+    let lower = localshield_core::SensitiveString::new(canonical.to_lowercase());
+    if tech_allowlist_lower.contains(lower.expose()) {
+        return false;
+    }
+
+    let words: Vec<&str> = canonical.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return false;
+    }
+
+    // If every word in the span is individually a known tech allowlist term (e.g. "Rust Tokio"),
+    // reject unless it ends with a legal company suffix.
+    if !has_legal_company_suffix(&words)
+        && words.iter().all(|w| {
+            tech_allowlist_lower.contains(
+                localshield_core::SensitiveString::new(w.trim_matches('.').to_lowercase()).expose(),
+            )
+        })
+    {
+        return false;
+    }
+
+    // Reject ALL-CAPS multi-word document headers (e.g. "RECHNUNG NR", "DIENSTLEISTUNGSVERTRAG")
+    let alpha_chars: Vec<char> = canonical.chars().filter(|c| c.is_alphabetic()).collect();
+    if alpha_chars.is_empty() {
+        return false;
+    }
+    let all_upper = alpha_chars.iter().all(|c| c.is_uppercase());
+    if all_upper && !has_legal_company_suffix(&words) {
+        return false;
+    }
+
+    // 5. Entity-specific structural & identifier checks
+    match entity_type {
+        EntityType::Person => {
+            // Must not contain digits (person names don't contain numbers like "RE-2026-004812")
+            if canonical.chars().any(|c| c.is_ascii_digit()) {
+                return false;
+            }
+            // Reject internal camelCase tokens like `Stage1Detector` or `RulePolicyEngine`
+            if words.iter().any(|w| is_camel_case_identifier(w)) {
+                return false;
+            }
+            if words.len() < 2 {
+                // Single-word person surname is only valid in prose directly after an explicit salutation
+                if region != RegionKind::Prose
+                    || !preceded_by_personal_salutation(full_text, span.start())
+                {
+                    return false;
+                }
+            }
+            // First token must start with an uppercase letter
+            if !starts_with_uppercase(words[0]) {
+                return false;
+            }
+            // Reject common German non-person header prefixes if accidentally included
+            if is_non_entity_german_label(words[0]) {
+                return false;
+            }
+            true
+        }
+        EntityType::Organization => {
+            if words.len() < 2 {
+                return false;
+            }
+            if !starts_with_uppercase(words[0]) {
+                return false;
+            }
+            true
+        }
+        EntityType::Location => {
+            // `<ADRESSE_N>` represents a street/postal address (requires >= 2 tokens and a digit or street marker)
+            if words.len() < 2 {
+                return false;
+            }
+            canonical.chars().any(|c| c.is_ascii_digit())
+        }
+        _ => true,
+    }
+}
+
+/// Collapses runs of whitespace into a single ASCII space `' '`.
+pub fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = false;
+    for ch in s.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
+fn starts_with_uppercase(word: &str) -> bool {
+    word.chars().next().is_some_and(char::is_uppercase)
+}
+
+fn is_camel_case_identifier(word: &str) -> bool {
+    // Allow hyphenated names (`Wagenknecht-Hofmann`), `O'Connor`, `McDonald`, `MacArthur`
+    if word.contains('-') || word.contains('\'') || word.contains('’') {
+        return false;
+    }
+    if let Some(rest) = word.strip_prefix("Mc").or_else(|| word.strip_prefix("Mac")) {
+        if rest.chars().next().is_some_and(char::is_uppercase)
+            && rest.chars().skip(1).all(|c| !c.is_uppercase())
+        {
+            return false;
+        }
+    }
+    let mut seen_lower = false;
+    for ch in word.chars() {
+        if ch.is_lowercase() {
+            seen_lower = true;
+        } else if ch.is_uppercase() && seen_lower {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_legal_company_suffix(words: &[&str]) -> bool {
+    let Some(&last_raw) = words.last() else {
+        return false;
+    };
+    let last = last_raw.trim_matches('.');
+    matches!(
+        last,
+        "GmbH"
+            | "AG"
+            | "KG"
+            | "OHG"
+            | "PartG"
+            | "mbB"
+            | "UG"
+            | "SE"
+            | "KGaA"
+            | "GbR"
+            | "eG"
+            | "K"
+            | "V"
+            | "Inc"
+            | "Ltd"
+            | "LLC"
+            | "LLP"
+            | "Corp"
+            | "PLC"
+            | "L"
+            | "A"
+            | "AB"
+            | "Oy"
+            | "SARL"
+            | "Stiftung"
+    )
+}
+
+fn preceded_by_personal_salutation(full_text: &str, span_start: usize) -> bool {
+    let prefix = full_text[..span_start].trim_end();
+    const SALUTATIONS: &[&str] = &[
+        "Herr", "Herrn", "Frau", "Mr.", "Mr", "Mrs.", "Mrs", "Ms.", "Ms",
+    ];
+    for sal in SALUTATIONS {
+        if let Some(before) = prefix.strip_suffix(sal) {
+            if before.is_empty()
+                || before
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_alphanumeric())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn is_non_entity_german_label(first_word: &str) -> bool {
+    let clean = first_word.trim_matches(|c: char| !c.is_alphabetic());
+    matches!(
+        clean,
+        "Rechnung"
+            | "Vertrag"
+            | "Dienstleistungsvertrag"
+            | "Ticket"
+            | "Doppelte"
+            | "Beschreibung"
+            | "Aussteller"
+            | "Empfänger"
+            | "Ansprechpartner"
+            | "Ansprechpartnerin"
+            | "Kunde"
+            | "Kundin"
+            | "Mandant"
+            | "Firma"
+            | "Kontakt"
+            | "Projektleitung"
+            | "Freiberuflicher"
+            | "Berater"
+            | "Bitte"
+            | "Verwende"
+            | "Prüfe"
+            | "Gefunden"
+            | "Rückgabe"
+            | "Ungültige"
+            | "Leistungszeitraum"
+            | "Nettobetrag"
+            | "Gesamtbetrag"
+            | "Gesamtpreis"
+            | "Steuernummer"
+            | "Abrechnungskonto"
+            | "Projektkontext"
+    )
+}

@@ -751,7 +751,7 @@ async fn benchmark_coding_agent_sessions_claude_code_and_codex() {
         port: 0,
         anthropic_upstream: mock_origin.clone(),
         openai_upstream: mock_origin.clone(),
-        preset: PolicyPreset::DevStrict,
+        preset: Some(PolicyPreset::DevStrict),
         audit_log: Some(audit_log.clone()),
         session_id: "p16-smoke-session".into(),
         quiet: true,

@@ -7,6 +7,7 @@ use localshield_audit::{AuditFilter, ExportFormat};
 use localshield_core::Gate;
 use localshield_vault::PolicyPreset;
 
+use crate::config::NerCliOverrides;
 use crate::{parse_action, parse_gate, parse_preset};
 
 /// Default loopback port for `localshield start` and `localshield doctor`.
@@ -52,8 +53,8 @@ pub struct StartOptions {
     pub anthropic_upstream: String,
     /// Fixed OpenAI API origin.
     pub openai_upstream: String,
-    /// Built-in policy preset.
-    pub preset: PolicyPreset,
+    /// Explicit preset override; `None` uses the configured preset or dev-strict.
+    pub preset: Option<PolicyPreset>,
     /// Optional explicit audit log path.
     pub audit_log: Option<PathBuf>,
     /// Vault session id.
@@ -69,7 +70,7 @@ impl Default for StartOptions {
             bind: DEFAULT_BIND.to_owned(),
             anthropic_upstream: DEFAULT_ANTHROPIC_UPSTREAM.to_owned(),
             openai_upstream: DEFAULT_OPENAI_UPSTREAM.to_owned(),
-            preset: PolicyPreset::DevStrict,
+            preset: None,
             audit_log: None,
             session_id: DEFAULT_SESSION_ID.to_owned(),
             quiet: false,
@@ -82,8 +83,8 @@ impl Default for StartOptions {
 pub struct ScanOptions {
     /// Target file or directory.
     pub path: PathBuf,
-    /// Built-in policy preset.
-    pub preset: PolicyPreset,
+    /// Explicit preset override; `None` uses the configured preset or dev-strict.
+    pub preset: Option<PolicyPreset>,
     /// Output format (`text` or `json`).
     pub format: OutputFormat,
     /// Optional explicit gate override for all scanned files.
@@ -92,6 +93,8 @@ pub struct ScanOptions {
     pub audit_log: Option<PathBuf>,
     /// Maximum readable bytes per file (fail-closed above limit).
     pub max_file_bytes: usize,
+    /// Optional CLI overrides for Stage 2 CPU ONNX NER.
+    pub ner: NerCliOverrides,
 }
 
 /// Sub-action for `localshield audit`.
@@ -154,15 +157,15 @@ pub enum Command {
     /// Print version string.
     Version,
     /// Start the loopback HTTP privacy proxy.
-    Start(StartOptions),
+    Start(StartOptions, NerCliOverrides),
     /// Dry-run audit of files or directories.
     Scan(ScanOptions),
     /// Show, verify or export hash-chained audit logs.
     Audit(AuditSubcommand),
     /// Check client environment configuration.
     Doctor(DoctorOptions),
-    /// Reserved for P2.1 (`mcp-wrap`).
-    McpWrap,
+    /// Run a local wrapper or a fixed-upstream MCP proxy.
+    Mcp(crate::mcp::Options),
 }
 
 /// Formats top-level CLI help text.
@@ -177,7 +180,8 @@ pub fn main_help() -> String {
              scan       Dry-run audit of files or repositories\n\
              audit      Show, verify and export audit receipts\n\
              doctor     Check client environment configuration\n\
-             mcp-wrap   Wrap a stdio MCP server [P2.1]\n\n\
+             mcp-wrap   Wrap a local stdio MCP server\n\
+             mcp-proxy  Proxy a Streamable HTTP MCP server\n\n\
          OPTIONS:\n\
              -h, --help       Print help\n\
              -V, --version    Print version\n",
@@ -194,6 +198,12 @@ fn start_help() -> String {
              --anthropic-upstream <URL>    Anthropic API origin (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
              --openai-upstream <URL>       OpenAI API origin (default: {DEFAULT_OPENAI_UPSTREAM})\n\
              --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
+             --no-ner                      Disable Stage 2 CPU ONNX NER (ultra-low-latency mode)\n\
+             --ner                         Force-enable Stage 2 CPU ONNX NER\n\
+             --ner-model <PATH>            Custom local ONNX NER model (requires tokenizer + sha256)\n\
+             --ner-tokenizer <PATH>        WordPiece tokenizer.json for --ner-model\n\
+             --ner-sha256 <SHA256>         Expected 64-char hex SHA-256 of --ner-model\n\
+             Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
              --audit-log <PATH>            Hash-chained JSONL audit log path\n\
              --session <ID>                Vault session identifier (default: {DEFAULT_SESSION_ID})\n\
              --quiet                       Suppress live per-event stderr summaries\n\
@@ -206,6 +216,12 @@ fn scan_help() -> String {
         "USAGE:\n    localshield scan <PATH> [OPTIONS]\n\n\
          OPTIONS:\n\
              --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
+             --no-ner                      Disable Stage 2 CPU ONNX NER (ultra-low-latency mode)\n\
+             --ner                         Force-enable Stage 2 CPU ONNX NER\n\
+             --ner-model <PATH>            Custom local ONNX NER model (requires tokenizer + sha256)\n\
+             --ner-tokenizer <PATH>        WordPiece tokenizer.json for --ner-model\n\
+             --ner-sha256 <SHA256>         Expected 64-char hex SHA-256 of --ner-model\n\
+             Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
              --format <FORMAT>             text | json (default: text)\n\
              --gate <GATE>                 Override data gate for all files\n\
              --audit-log <PATH>            Append scan events to hash-chained audit log\n\
@@ -222,7 +238,7 @@ fn audit_help() -> String {
          --action <ACTION>             Filter by action (redacted|blocked|rehydrated|allowed)\n\
          --session <ID>                Filter by session id\n\
          --limit <N>                   Show/export only the latest N matching records\n\
-         --format <FORMAT>             Export format: json | csv | markdown (default: json)\n\
+         --format <FORMAT>             Export format: json | csv | markdown | html (default: json)\n\
          --output <PATH>               Write export to file instead of stdout\n\
          -h, --help                    Print help\n"
         .to_owned()
@@ -256,16 +272,59 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
         "scan" => parse_scan(rest),
         "audit" => parse_audit(rest),
         "doctor" => parse_doctor(rest),
-        "mcp-wrap" => Ok(Command::McpWrap),
+        "mcp-wrap" | "mcp-proxy" => parse_mcp(rest, cmd == "mcp-proxy"),
         _ => Err("unknown command (try `localshield --help`)".into()),
+    }
+}
+
+fn try_parse_ner_flag(
+    flag: &str,
+    args: &[OsString],
+    idx: &mut usize,
+    ner: &mut NerCliOverrides,
+) -> Result<bool, String> {
+    match flag {
+        "--no-ner" => {
+            if ner.enabled == Some(true) {
+                return Err("cannot combine --ner and --no-ner".into());
+            }
+            ner.enabled = Some(false);
+            *idx += 1;
+            Ok(true)
+        }
+        "--ner" => {
+            if ner.enabled == Some(false) {
+                return Err("cannot combine --ner and --no-ner".into());
+            }
+            ner.enabled = Some(true);
+            *idx += 1;
+            Ok(true)
+        }
+        "--ner-model" => {
+            ner.model_path = Some(PathBuf::from(next_os(args, idx, "--ner-model")?));
+            Ok(true)
+        }
+        "--ner-tokenizer" => {
+            ner.tokenizer_path = Some(PathBuf::from(next_os(args, idx, "--ner-tokenizer")?));
+            Ok(true)
+        }
+        "--ner-sha256" => {
+            ner.expected_sha256 = Some(next_str(args, idx, "--ner-sha256")?.to_owned());
+            Ok(true)
+        }
+        _ => Ok(false),
     }
 }
 
 fn parse_start(args: &[OsString]) -> Result<Command, String> {
     let mut opts = StartOptions::default();
+    let mut ner = NerCliOverrides::default();
     let mut i = 0;
     while i < args.len() {
         let flag = os_str(&args[i])?;
+        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(Command::Help(start_help())),
             "--quiet" => {
@@ -285,7 +344,7 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
             "--openai-upstream" => {
                 opts.openai_upstream = next_str(args, &mut i, "--openai-upstream")?.to_owned()
             }
-            "--preset" => opts.preset = parse_preset(next_str(args, &mut i, "--preset")?)?,
+            "--preset" => opts.preset = Some(parse_preset(next_str(args, &mut i, "--preset")?)?),
             "--audit-log" => {
                 opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?))
             }
@@ -293,22 +352,27 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
             _ => return Err("unknown option for `start` (try `localshield start --help`)".into()),
         }
     }
-    Ok(Command::Start(opts))
+    crate::config::validate_ner_cli(&ner)?;
+    Ok(Command::Start(opts, ner))
 }
 
 fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut path: Option<PathBuf> = None;
-    let mut preset = PolicyPreset::DevStrict;
+    let mut preset = None;
     let mut format = OutputFormat::Text;
     let mut gate = None;
     let mut audit_log = None;
     let mut max_file_bytes = DEFAULT_MAX_FILE_BYTES;
+    let mut ner = NerCliOverrides::default();
     let mut i = 0;
     while i < args.len() {
         let flag = os_str(&args[i])?;
+        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+            continue;
+        }
         match flag {
             "-h" | "--help" => return Ok(Command::Help(scan_help())),
-            "--preset" => preset = parse_preset(next_str(args, &mut i, "--preset")?)?,
+            "--preset" => preset = Some(parse_preset(next_str(args, &mut i, "--preset")?)?),
             "--format" => format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
             "--gate" => gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
             "--audit-log" => audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?)),
@@ -333,6 +397,7 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
             }
         }
     }
+    crate::config::validate_ner_cli(&ner)?;
     let Some(path) = path else {
         return Err("`scan` requires a <PATH> argument (try `localshield scan --help`)".into());
     };
@@ -343,6 +408,7 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
         gate,
         audit_log,
         max_file_bytes,
+        ner,
     }))
 }
 
@@ -394,7 +460,8 @@ fn parse_audit(args: &[OsString]) -> Result<Command, String> {
                 format = next_str(args, &mut i, "--format")?
                     .parse::<ExportFormat>()
                     .map_err(|_| {
-                        "invalid value for --format (expected json, csv or markdown)".to_owned()
+                        "invalid value for --format (expected json, csv, markdown or html)"
+                            .to_owned()
                     })?;
             }
             "--output" => output = Some(PathBuf::from(next_os(args, &mut i, "--output")?)),
@@ -459,4 +526,77 @@ fn next_os<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a 
 
 fn next_str<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a str, String> {
     os_str(next_os(args, idx, flag)?)
+}
+
+const MCP_HELP: &str = "MCP-Proxy / MCP privacy proxy
+  localshield mcp-wrap [OPTIONS] -- <command> [args...]
+  localshield mcp-proxy [OPTIONS] --upstream <URL> [--port 8081]
+
+  --preset dev-strict|dach-kmu-dsgvo|kanzlei-203-stgb
+  --no-ner             Stufe-2 CPU-NER abschalten / disable Stage 2 CPU ONNX NER
+  --ner                Stufe-2 CPU-NER aktivieren / force-enable Stage 2 CPU ONNX NER
+  --ner-model <PATH>   Eigenes lokales ONNX-Modell / custom local ONNX model
+  --ner-tokenizer <PATH> WordPiece tokenizer.json
+  --ner-sha256 <SHA256>  Erwarteter SHA-256-Hash / expected 64-char hex SHA-256
+  --audit-log <PATH>   Eigene Datei pro Prozess / separate file per process
+  --quiet              Keine Statusausgaben / suppress status output
+  HTTP                 127.0.0.1:<port>/mcp
+";
+
+fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
+    use crate::mcp::{Mode, Options};
+    let mut preset = None;
+    let mut audit_log = None;
+    let mut quiet = false;
+    let mut upstream = None;
+    let mut port = 8081;
+    let mut ner = NerCliOverrides::default();
+    let mut i = 0;
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+            continue;
+        }
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(MCP_HELP.into())),
+            "--quiet" => {
+                quiet = true;
+                i += 1;
+            }
+            "--preset" => preset = Some(parse_preset(next_str(args, &mut i, flag)?)?),
+            "--audit-log" => audit_log = Some(next_os(args, &mut i, flag)?.into()),
+            "--port" if http => {
+                port = next_str(args, &mut i, flag)?
+                    .parse()
+                    .map_err(|_| "invalid MCP port")?
+            }
+            "--upstream" if http && upstream.is_none() => {
+                upstream = Some(next_str(args, &mut i, flag)?.to_owned())
+            }
+            "--" if !http && args.get(i + 1).is_some_and(|p| !p.is_empty()) => {
+                crate::config::validate_ner_cli(&ner)?;
+                return Ok(Command::Mcp(Options {
+                    preset,
+                    audit_log,
+                    quiet,
+                    ner,
+                    mode: Mode::Stdio(args[i + 1..].to_vec()),
+                }));
+            }
+            _ => return Err("invalid MCP options (try --help)".into()),
+        }
+    }
+    crate::config::validate_ner_cli(&ner)?;
+    let upstream = upstream.ok_or(if http {
+        "expected --upstream <URL>"
+    } else {
+        "expected -- <command> [args...]"
+    })?;
+    Ok(Command::Mcp(Options {
+        preset,
+        audit_log,
+        quiet,
+        ner,
+        mode: Mode::Http { upstream, port },
+    }))
 }

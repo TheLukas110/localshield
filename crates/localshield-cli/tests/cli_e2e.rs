@@ -221,7 +221,7 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
         bind: "127.0.0.1".to_owned(),
         anthropic_upstream: mock_origin.clone(),
         openai_upstream: mock_origin,
-        preset: PolicyPreset::DevStrict,
+        preset: Some(PolicyPreset::DevStrict),
         audit_log: Some(audit_log.clone()),
         session_id: "e2e-session".to_owned(),
         quiet: true,
@@ -274,7 +274,7 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
 
     // Gate 2 Check: raw audit.jsonl on disk must contain ZERO plaintext from any request!
     let raw_audit_on_disk = fs::read_to_string(&audit_log).unwrap();
-    for forbidden in [
+    let forbidden_values = [
         "DE123456788",
         "DE89 3704 0044 0532 0130 00",
         "DE89370400440532013000",
@@ -295,7 +295,8 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
         "SynthEnvPass42!",
         "pg.internal.example",
         "sk_live_51FakeLocalShieldSynthTest00000001",
-    ] {
+    ];
+    for forbidden in forbidden_values {
         assert!(
             !raw_audit_on_disk.contains(forbidden),
             "raw audit.jsonl leaked plaintext `{forbidden}`"
@@ -323,7 +324,7 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
     assert!(show_text.contains("blocked"));
     assert!(!show_text.contains("DE89 3704 0044 0532 0130 00"));
 
-    for fmt in ["json", "csv", "markdown"] {
+    for fmt in ["json", "csv", "markdown", "html"] {
         let exp = Command::new(BIN)
             .args([
                 "audit",
@@ -337,37 +338,54 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
             .unwrap();
         assert_eq!(exp.status.code(), Some(0), "format={fmt}");
         let text = String::from_utf8(exp.stdout).unwrap();
+        for forbidden in forbidden_values {
+            assert!(!text.contains(forbidden), "{fmt} leaked plaintext");
+        }
         assert!(!text.contains("DE89 3704 0044 0532 0130 00"));
         assert!(!text.contains("sk-ant-"));
         if fmt == "markdown" {
             assert!(text.contains("Art. 25 & Art. 32 DSGVO"));
         }
+        if fmt == "html" {
+            assert!(text.starts_with("<!DOCTYPE html>"));
+            assert!(text.contains("Art. 25 &amp; Art. 32 DSGVO"));
+            assert!(text.contains("&lt;IBAN_1&gt;"));
+        }
     }
 
     // Export to `--output` file must restrict permissions to 0o600 on Unix (matching audit.jsonl).
-    let receipt_path = dir.join("receipt.json");
-    let exp_file = Command::new(BIN)
-        .args([
-            "audit",
-            "export",
-            "--log",
-            audit_log.to_str().unwrap(),
-            "--format",
-            "json",
-            "--output",
-            receipt_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(exp_file.status.code(), Some(0));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(&receipt_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(
-            mode, 0o600,
-            "exported receipt must be owner-only 0o600, got {mode:#o}"
-        );
+    for fmt in ["json", "csv", "markdown", "html"] {
+        let receipt_path = dir.join(format!("receipt.{fmt}"));
+        let exp_file = Command::new(BIN)
+            .args([
+                "audit",
+                "export",
+                "--log",
+                audit_log.to_str().unwrap(),
+                "--format",
+                fmt,
+                "--output",
+                receipt_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(exp_file.status.code(), Some(0));
+        assert!(exp_file.stdout.is_empty());
+        let text = fs::read_to_string(&receipt_path).unwrap();
+        for forbidden in forbidden_values {
+            assert!(!text.contains(forbidden), "{fmt} file leaked plaintext");
+        }
+        assert!(!text.contains("DE89 3704 0044 0532 0130 00"));
+        assert!(!text.contains("sk-ant-"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&receipt_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "exported receipt must be owner-only 0o600, got {mode:#o}"
+            );
+        }
     }
 
     // 4. Tamper 1 byte -> verify, show and export MUST all fail closed
@@ -384,6 +402,29 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
             Some(1),
             "audit {sub} must fail on tamper"
         );
+    }
+
+    // Every format must verify even records excluded by the export filter.
+    for fmt in ["json", "csv", "markdown", "html"] {
+        let output = dir.join(format!("tampered.{fmt}"));
+        let fail = Command::new(BIN)
+            .args([
+                "audit",
+                "export",
+                "--log",
+                audit_log.to_str().unwrap(),
+                "--action",
+                "redacted",
+                "--format",
+                fmt,
+                "--output",
+                output.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(fail.status.code(), Some(1), "format={fmt}");
+        assert!(fail.stdout.is_empty());
+        assert!(!output.exists());
     }
 
     let _ = fs::remove_dir_all(&dir);

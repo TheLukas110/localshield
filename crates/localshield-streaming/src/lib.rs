@@ -22,7 +22,7 @@ use localshield_core::{
 };
 
 use delta::Deltas;
-use sse::Framer;
+pub use sse::Framer;
 
 /// The protocol selected by the HTTP route. Never infer it from untrusted data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

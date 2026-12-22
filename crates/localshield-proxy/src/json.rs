@@ -13,11 +13,18 @@ use crate::{LIMIT, Result, malformed};
 
 type Members<'a> = Vec<(SensitiveString, Node<'a>)>;
 
-pub(crate) enum Node<'a> {
+/// A strict, duplicate-free JSON tree retaining original token spans.
+pub enum Node<'a> {
     Object(Members<'a>),
     Array(Vec<Node<'a>>),
     Text(&'a str, SensitiveString),
     Literal(&'a str),
+}
+
+impl fmt::Debug for Node<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JsonNode(<redacted>)")
+    }
 }
 
 // serde_json::Value would silently collapse duplicate fields.

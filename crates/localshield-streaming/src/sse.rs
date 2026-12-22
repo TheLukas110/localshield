@@ -5,9 +5,17 @@ use super::{Result, malformed};
 const MAX_FRAME: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
-pub(super) struct Framer {
+pub struct Framer {
     bytes: Vec<u8>,
     line_start: usize,
+}
+
+impl std::fmt::Debug for Framer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Framer")
+            .field("buffered", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl Framer {

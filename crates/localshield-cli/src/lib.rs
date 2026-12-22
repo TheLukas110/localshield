@@ -8,7 +8,9 @@
 
 pub mod args;
 pub mod audit_cmd;
+pub mod config;
 pub mod doctor;
+pub mod mcp;
 pub mod scan;
 pub mod start;
 
@@ -40,16 +42,11 @@ where
             println!("localshield {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Ok(Command::Start(opts)) => start::execute(opts),
+        Ok(Command::Start(opts, ner)) => start::execute_with_ner(opts, ner),
         Ok(Command::Scan(opts)) => scan::execute(opts),
         Ok(Command::Audit(opts)) => audit_cmd::execute(opts),
         Ok(Command::Doctor(opts)) => doctor::execute(opts),
-        Ok(Command::McpWrap) => {
-            eprintln!(
-                "localshield: `mcp-wrap` is not implemented yet (planned for P2.1, see HANDOFF.md §9)"
-            );
-            ExitCode::from(2)
-        }
+        Ok(Command::Mcp(opts)) => mcp::execute(opts),
         Err(msg) => {
             eprintln!("localshield: {msg}");
             ExitCode::from(2)

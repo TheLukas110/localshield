@@ -3,7 +3,9 @@
 use std::fs;
 use std::process::ExitCode;
 
-use localshield_audit::{export_records, filter_records, format_utc_ms, read_records, verify_file};
+use localshield_audit::{
+    export_records, filter_records, format_utc_ms, read_records, read_verified_records, verify_file,
+};
 use localshield_core::AuditAction;
 
 use crate::args::AuditSubcommand;
@@ -97,17 +99,10 @@ pub fn execute(sub: AuditSubcommand) -> ExitCode {
             output,
         } => {
             let path = log.unwrap_or_else(default_audit_log_path);
-            let report = match verify_file(&path) {
+            let (report, records) = match read_verified_records(&path) {
                 Ok(r) => r,
                 Err(err) => {
                     eprintln!("localshield: audit verify FAILED before export: {err}");
-                    return ExitCode::from(1);
-                }
-            };
-            let records = match read_records(&path) {
-                Ok(r) => r,
-                Err(err) => {
-                    eprintln!("localshield: audit log invalid or unreadable: {err}");
                     return ExitCode::from(1);
                 }
             };

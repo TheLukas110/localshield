@@ -8,11 +8,11 @@ use std::time::Instant;
 
 use localshield_audit::JsonlAuditSink;
 use localshield_core::{
-    Action, AuditAction, AuditEvent, AuditFinding, AuditSink, Detector, EntityType, EventId, Gate,
-    PipelineStage, PolicyEngine, ScanInput, SessionId, ShieldError, validate_findings,
+    Action, AuditAction, AuditEvent, AuditFinding, AuditSink, ContentHint, DetectorStage,
+    EntityType, EventId, Gate, PipelineStage, PolicyEngine, ScanInput, SessionId, ShieldError,
+    Span, validate_findings,
 };
-use localshield_detector::Stage1Detector;
-use localshield_vault::{RulePolicyEngine, guard_stage, resolve_overlaps};
+use localshield_vault::guard_stage;
 use serde::Serialize;
 
 use crate::args::{OutputFormat, ScanOptions};
@@ -78,23 +78,46 @@ pub fn classify_file_gate(path: &Path) -> Gate {
     Gate::RagChunk
 }
 
+/// Classifies a file's content hint based on its filename or extension.
+pub fn classify_file_hint(path: &Path) -> ContentHint {
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "makefile" | "dockerfile" | "vagrantfile" | "justfile"
+        ) {
+            return ContentHint::Code;
+        }
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(
+            "rs" | "py" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go" | "java" | "kt"
+            | "kts" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "cs" | "rb" | "php" | "swift"
+            | "scala" | "zig" | "lua" | "pl" | "sh" | "bash" | "zsh" | "fish" | "ps1" | "sql"
+            | "graphql" | "gql" | "proto" | "cmake" | "mk",
+        ) => ContentHint::Code,
+        Some("md" | "markdown" | "txt" | "rst" | "adoc") => ContentHint::Prose,
+        Some("json" | "jsonl" | "ndjson" | "csv" | "tsv") => ContentHint::Structured,
+        _ => ContentHint::Unknown,
+    }
+}
+
 fn collect_targets(root: &Path) -> Result<Vec<PathBuf>, String> {
     let meta = fs::symlink_metadata(root)
-        .map_err(|e| format!("cannot access scan target `{}`: {e}", root.display()))?;
+        .map_err(|e| format!("cannot access scan target: {}", e.kind()))?;
     if meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing to follow symlink scan target `{}`",
-            root.display()
-        ));
+        return Err("refusing to follow symlink scan target".into());
     }
     if meta.is_file() {
         return Ok(vec![root.to_path_buf()]);
     }
     if !meta.is_dir() {
-        return Err(format!(
-            "scan target `{}` is neither a regular file nor a directory",
-            root.display()
-        ));
+        return Err("scan target is neither a regular file nor a directory".into());
     }
 
     let mut files = Vec::new();
@@ -105,15 +128,15 @@ fn collect_targets(root: &Path) -> Result<Vec<PathBuf>, String> {
 
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let mut entries: Vec<fs::DirEntry> = fs::read_dir(dir)
-        .map_err(|e| format!("failed to read directory `{}`: {e}", dir.display()))?
+        .map_err(|e| format!("failed to read directory: {}", e.kind()))?
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("failed to enumerate directory `{}`: {e}", dir.display()))?;
+        .map_err(|e| format!("failed to enumerate directory: {}", e.kind()))?;
     entries.sort_by_key(|e| e.file_name());
 
     for entry in entries {
         let ft = entry
             .file_type()
-            .map_err(|e| format!("failed to inspect `{}`: {e}", entry.path().display()))?;
+            .map_err(|e| format!("failed to inspect directory entry: {}", e.kind()))?;
         if ft.is_symlink() {
             continue;
         }
@@ -134,8 +157,26 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
 /// Runs the dry-run scan and returns a plaintext-free [`ScanReport`].
 pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let targets = collect_targets(&opts.path)?;
-    let detector = Stage1Detector::default();
-    let policy = RulePolicyEngine::from_preset(opts.preset);
+    let target = opts
+        .path
+        .canonicalize()
+        .map_err(|_| "cannot resolve scan target")?;
+    let project_dir = if target.is_dir() {
+        target.as_path()
+    } else {
+        target
+            .parent()
+            .ok_or("cannot resolve scan project directory")?
+    };
+    let loaded = crate::config::load_with_ner(project_dir, opts.preset, &opts.ner)?;
+    let targets = targets
+        .into_iter()
+        .map(|path| {
+            let label = loaded.path_label(&path)?;
+            Ok((path, label))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let (detectors, policy) = loaded.detectors();
     let audit = match &opts.audit_log {
         Some(path) => {
             Some(JsonlAuditSink::open(path).map_err(|e| format!("failed to open audit log: {e}"))?)
@@ -158,8 +199,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
     let mut event_seq: u64 = 0;
 
-    for file_path in targets {
-        let display = file_path.display().to_string();
+    for (file_path, display) in targets {
         let meta =
             fs::metadata(&file_path).map_err(|e| format!("failed to inspect `{display}`: {e}"))?;
         let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
@@ -193,15 +233,45 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
 
         report.files_scanned += 1;
         let gate = opts.gate.unwrap_or_else(|| classify_file_gate(&file_path));
+        let hint = classify_file_hint(&file_path);
         let started = Instant::now();
 
-        let scan_input = ScanInput::new(text, gate);
+        let scan_input = ScanInput::new(text, gate).with_hint(hint);
         let found = guard_stage(PipelineStage::Detect, || -> Result<_, ShieldError> {
-            let detected = detector.detect(&scan_input)?;
-            validate_findings(&detector, &scan_input, &detected)?;
-            Ok(resolve_overlaps(detected))
+            let mut found = Vec::new();
+            for detector in &detectors {
+                let detected = detector.detect(&scan_input)?;
+                validate_findings(detector.as_ref(), &scan_input, &detected)?;
+                found.extend(detected);
+            }
+            Ok(found)
         })
         .map_err(|e| format!("fail-closed detector error scanning `{display}`: {e}"))?;
+
+        let mut actionable = Vec::with_capacity(found.len());
+        let mut higher_spans: Vec<(Span, Action)> = Vec::new();
+        for finding in found {
+            let action = guard_stage(PipelineStage::Policy, || policy.decide(&finding, gate))
+                .map_err(|e| format!("fail-closed policy error scanning `{display}`: {e}"))?;
+            if action == Action::Allow {
+                continue;
+            }
+            if finding.stage != DetectorStage::Ner {
+                higher_spans.push((finding.span, action));
+            }
+            actionable.push((finding, action));
+        }
+
+        // Suppress redundant NER redactions only. A stricter rule (especially
+        // BLOCK) and any uncovered bytes must remain visible in the dry run.
+        actionable.retain(|(finding, action)| {
+            finding.stage != DetectorStage::Ner
+                || *action == Action::Block
+                || !higher_spans
+                    .iter()
+                    .any(|(higher, other)| higher.contains(&finding.span) && other >= action)
+        });
+        actionable.sort_by_key(|(finding, _)| (finding.span.start(), finding.span.end()));
 
         let mut line_starts = vec![0usize];
         for (idx, b) in text.bytes().enumerate() {
@@ -214,12 +284,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         let mut file_has_redact = false;
         let mut audit_findings: Vec<AuditFinding> = Vec::new();
 
-        for finding in found {
-            let action = guard_stage(PipelineStage::Policy, || policy.decide(&finding, gate))
-                .map_err(|e| format!("fail-closed policy error scanning `{display}`: {e}"))?;
-            if action == Action::Allow {
-                continue;
-            }
+        for (finding, action) in actionable {
             match action {
                 Action::Block => {
                     file_has_block = true;
@@ -229,7 +294,7 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     file_has_redact = true;
                     report.redacted_count += 1;
                 }
-                Action::Allow => {}
+                Action::Allow => continue,
             }
             report.total_findings += 1;
             *report

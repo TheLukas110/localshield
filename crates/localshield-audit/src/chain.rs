@@ -1,8 +1,9 @@
 //! Append-only, SHA-256 hash-chained JSONL audit log (ADR-006).
 //!
-//! Every written record is chained to the previous record's digest so tampering,
-//! deletion, reordering, duplication or truncation is detected fail-closed by
-//! [`verify_bytes`], [`verify_file`] and [`JsonlAuditSink::open`].
+//! Every written record is chained to the previous record's digest so broken
+//! links, gaps, reordering, duplication and partial records fail verification.
+//! Detecting removal of complete tail records or a recomputed chain requires a
+//! previously trusted head hash (e.g. from a receipt).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -212,20 +213,23 @@ pub fn verify_bytes(bytes: &[u8]) -> Result<(VerifyReport, Vec<AuditRecord>), Au
 
 /// Reads and verifies the complete hash chain of `path`.
 pub fn verify_file(path: &Path) -> Result<VerifyReport, AuditError> {
-    let bytes = fs::read(path).map_err(|_| AuditError::Io {
-        reason: Cow::Borrowed("failed to read audit log file"),
-    })?;
-    let (report, _) = verify_bytes(&bytes)?;
+    let (report, _) = read_verified_records(path)?;
     Ok(report)
 }
 
 /// Reads, verifies and returns all records from `path`.
 pub fn read_records(path: &Path) -> Result<Vec<AuditRecord>, AuditError> {
+    let (_, records) = read_verified_records(path)?;
+    Ok(records)
+}
+
+/// Reads the log once and returns the verified chain report and its records.
+/// This keeps the head hash consistent with the records during concurrent appends.
+pub fn read_verified_records(path: &Path) -> Result<(VerifyReport, Vec<AuditRecord>), AuditError> {
     let bytes = fs::read(path).map_err(|_| AuditError::Io {
         reason: Cow::Borrowed("failed to read audit log file"),
     })?;
-    let (_, records) = verify_bytes(&bytes)?;
-    Ok(records)
+    verify_bytes(&bytes)
 }
 
 struct SinkState {

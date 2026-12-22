@@ -226,6 +226,36 @@ async fn anthropic_all_gates_exact_bytes_audit_and_cache_stability() {
 }
 
 #[tokio::test]
+async fn default_proxy_protects_contextual_pii_without_cli_configuration() {
+    let mock = Mock::new(
+        "application/json",
+        r#"{"type":"message","role":"assistant","content":[{"type":"text","text":"<PERSON_1>"}]}"#,
+    )
+    .await;
+    let origin = mock.proxy().await;
+    let body = r#"{"model":"fixture","max_tokens":20,"system":"Dr. Hannah Bergmann","messages":[{"role":"user","content":"Musterwerk Software GmbH"}]}"#;
+    let response = post(&origin, MESSAGES, body).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        mock.take().body,
+        replaced(
+            body,
+            &[
+                ("Dr. Hannah Bergmann", "<PERSON_1>"),
+                ("Musterwerk Software GmbH", "<KUNDE_1>"),
+            ],
+        )
+    );
+    assert!(
+        response
+            .text()
+            .await
+            .unwrap()
+            .contains("Dr. Hannah Bergmann")
+    );
+}
+
+#[tokio::test]
 async fn string_system_and_separate_provider_origins() {
     let anthropic = Mock::new("application/json", r#"{"content":[]}"#).await;
     let openai = Mock::new("application/json", r#"{"output":[]}"#).await;
@@ -242,6 +272,9 @@ async fn string_system_and_separate_provider_origins() {
         replaced(
             SYSTEM,
             &[
+                ("Nordstern Medizintechnik GmbH", "<KUNDE_1>"),
+                ("Sabine Richter", "<PERSON_1>"),
+                ("Dr. Hannah Bergmann", "<PERSON_2>"),
                 ("s.richter@nordstern-med.example", "<EMAIL_1>"),
                 ("DE44 5001 0517 5407 3249 31", "<IBAN_1>"),
                 ("ES91 2100 0418 4502 0005 1332", "<IBAN_2>"),
@@ -275,6 +308,9 @@ async fn openai_exact_requests_and_nested_response_arguments() {
             CHAT,
             CHAT_REQ,
             &[
+                ("Alpenblick Logistik AG", "<KUNDE_1>"),
+                ("Katrin Obermaier", "<PERSON_1>"),
+                ("Donauwerk Beratung GmbH", "<KUNDE_2>"),
                 ("DE123456788", "<UST_ID_1>"),
                 (IBAN, "<IBAN_1>"),
                 ("buchhaltung@musterwerk.example", "<EMAIL_1>"),
@@ -290,6 +326,8 @@ async fn openai_exact_requests_and_nested_response_arguments() {
             RESPONSES,
             RESP_REQ,
             &[
+                ("Helvetia Cloud Systems AG", "<KUNDE_1>"),
+                ("Tobias Keller", "<PERSON_1>"),
                 ("CHE-116.281.710 MWST", "<UST_ID_1>"),
                 ("CH93 0076 2011 6238 5295 7", "<IBAN_1>"),
                 ("86 095 742 719", "<STEUER_ID_1>"),

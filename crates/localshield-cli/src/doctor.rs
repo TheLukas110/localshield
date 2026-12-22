@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use localshield_audit::verify_file;
+use localshield_detector::{BUNDLED_NER_MODEL_SHA256, Stage2NerDetector};
 use serde::Serialize;
 
 use crate::args::{DoctorOptions, OutputFormat};
@@ -96,6 +97,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         .clone()
         .unwrap_or_else(default_audit_log_path);
     check_audit_log(&mut checks, &audit_path);
+    check_stage2_ner(&mut checks);
 
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     let port = opts.port;
@@ -321,6 +323,24 @@ fn check_audit_log(checks: &mut Vec<CheckItem>, path: &Path) {
             status: CheckStatus::Info,
             message: format!("not created yet ({})", path.display()),
         });
+    }
+}
+
+fn check_stage2_ner(checks: &mut Vec<CheckItem>) {
+    match Stage2NerDetector::bundled() {
+        Ok(_) => checks.push(CheckItem {
+            name: "stage2_ner".to_owned(),
+            status: CheckStatus::Ok,
+            message: format!(
+                "bundled CPU ONNX NER verified (sha256: {}…)",
+                &BUNDLED_NER_MODEL_SHA256[..12]
+            ),
+        }),
+        Err(err) => checks.push(CheckItem {
+            name: "stage2_ner".to_owned(),
+            status: CheckStatus::Fail,
+            message: format!("bundled ONNX NER check failed: {err}"),
+        }),
     }
 }
 

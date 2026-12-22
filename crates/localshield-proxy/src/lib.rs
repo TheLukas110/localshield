@@ -11,6 +11,8 @@ mod json;
 mod request;
 mod response;
 
+pub use json::Node as JsonNode;
+
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use axum::{Router, routing::post};
 use localshield_core::{PipelineStage, SessionId, ShieldError};
-use localshield_detector::Stage1Detector;
+use localshield_detector::{Stage1Detector, Stage2NerDetector};
 use localshield_vault::{FailClosedPipeline, InMemoryVault, RulePolicyEngine};
 use reqwest::{Client, Url};
 use tokio::net::TcpListener;
@@ -34,10 +36,28 @@ fn malformed() -> ShieldError {
     }
 }
 
-struct Session {
-    pipeline: FailClosedPipeline,
+/// Shared JSON inspection and tool argument restoration for protocol adapters.
+pub struct Session {
+    pipeline: Arc<FailClosedPipeline>,
     id: SessionId,
     mutation_lock: Mutex<()>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Session").finish_non_exhaustive()
+    }
+}
+
+impl Session {
+    /// Each distinct vault session must have exactly one mutation lock.
+    pub fn new(id: SessionId, pipeline: Arc<FailClosedPipeline>) -> Self {
+        Self {
+            id,
+            pipeline,
+            mutation_lock: Mutex::new(()),
+        }
+    }
 }
 
 /// Fixed provider origins and one instance-scoped vault session.
@@ -78,10 +98,14 @@ fn origin(value: &str) -> io::Result<Url> {
 }
 
 impl Proxy {
-    /// Stage 1, DevStrict, a fresh RAM vault and no persistent audit sink.
+    /// Stage 1 and bundled CPU NER, DevStrict, a fresh RAM vault and no persistent audit sink.
+    /// Model validation must succeed before a listener can be opened.
     pub fn new(anthropic: &str, openai: &str) -> io::Result<Self> {
         let pipeline = FailClosedPipeline::new(
-            vec![Arc::new(Stage1Detector::default())],
+            vec![
+                Arc::new(Stage1Detector::default()),
+                Arc::new(Stage2NerDetector::bundled().map_err(io::Error::other)?),
+            ],
             Arc::new(RulePolicyEngine::default()),
             Arc::new(InMemoryVault::new()),
         )
@@ -108,11 +132,7 @@ impl Proxy {
                 .read_timeout(Duration::from_secs(120))
                 .build()
                 .map_err(|_| io::Error::other("HTTP client unavailable"))?,
-            session: Arc::new(Session {
-                pipeline,
-                id,
-                mutation_lock: Mutex::new(()),
-            }),
+            session: Arc::new(Session::new(id, Arc::new(pipeline))),
         })
     }
 

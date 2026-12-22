@@ -23,13 +23,17 @@ enum Scope {
     Function,
     Arguments,
     Data(Gate),
+    Payload(Gate),
+    Embedded(Gate),
 }
 
 impl Scope {
     fn gate(self) -> Gate {
         match self {
             Self::Root(_) | Self::Message(_) => Gate::UserPrompt,
-            Self::Content(gate) | Self::Data(gate) => gate,
+            Self::Content(gate) | Self::Data(gate) | Self::Payload(gate) | Self::Embedded(gate) => {
+                gate
+            }
             Self::DocumentSource => Gate::RagChunk,
             Self::Call | Self::Function | Self::Arguments => Gate::McpToolArgs,
         }
@@ -183,6 +187,13 @@ impl Scope {
             (_, "documents" | "files" | "attachments") if matches!(self, Self::Root(_)) => {
                 Self::Data(RagChunk)
             }
+            (Self::Payload(UserPrompt), "systemPrompt" | "system" | "instructions") => {
+                Self::Payload(SystemPrompt)
+            }
+            (Self::Payload(UserPrompt), "resources" | "resource" | "documents" | "files") => {
+                Self::Payload(RagChunk)
+            }
+            (Self::Payload(_) | Self::Embedded(_), _) => self,
             _ => Self::Data(self.gate()),
         })
     }
@@ -224,7 +235,6 @@ pub(crate) fn rewrite(
     host: &str,
     input: &str,
 ) -> Result<(SensitiveString, bool)> {
-    let started = Instant::now();
     let root = Node::parse(input)?;
     match protocol {
         Protocol::Responses => content(root.require("input")?)?,
@@ -235,6 +245,59 @@ pub(crate) fn rewrite(
         Some(Node::Literal("true")) => true,
         _ => return Err(malformed()),
     };
+    Ok((
+        protect(session, &root, Scope::Root(protocol), host, input)?,
+        stream,
+    ))
+}
+
+impl Session {
+    // Restoration can create a secret in context, e.g. a password assignment.
+    // Re-check the final document without allocating placeholders or recording
+    // false redactions for values explicitly permitted in local arguments.
+    pub(super) fn verify_restored(&self, input: &str, host: &str) -> Result<()> {
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| malformed())?
+            .as_millis() as u64;
+        Pass {
+            session: self,
+            host,
+            timestamp,
+            phase: Phase::Verify,
+            dirty_tokens: &mut HashSet::new(),
+            redacted_any: &mut false,
+        }
+        .walk(
+            &Node::parse(input)?,
+            Scope::Payload(Gate::McpToolArgs),
+            &mut Edits::new(input),
+        )
+    }
+
+    /// Inspect an entire protocol message, including escaped JSON/JSONL and credentials.
+    pub fn protect_json(&self, input: &str, gate: Gate, host: &str) -> Result<SensitiveString> {
+        if input.len() > crate::LIMIT {
+            return Err(malformed());
+        }
+        protect(
+            self,
+            &Node::parse(input)?,
+            Scope::Payload(gate),
+            host,
+            input,
+        )
+    }
+}
+
+fn protect(
+    session: &Session,
+    root: &Node<'_>,
+    scope: Scope,
+    host: &str,
+    input: &str,
+) -> Result<SensitiveString> {
+    let started = Instant::now();
     let mut edits = Edits::new(input);
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -255,7 +318,7 @@ pub(crate) fn rewrite(
             dirty_tokens: &mut dirty_tokens,
             redacted_any: &mut redacted_any,
         };
-        preflight.walk(&root, Scope::Root(protocol), &mut edits)?;
+        preflight.walk(root, scope, &mut edits)?;
     }
 
     // 2 & 3. Serialize `(Reserve -> Redact)` per session so concurrent requests on
@@ -275,22 +338,23 @@ pub(crate) fn rewrite(
             dirty_tokens: &mut dirty_tokens,
             redacted_any: &mut redacted_any,
         };
-        pass.walk(&root, Scope::Root(protocol), &mut edits)?;
+        pass.walk(root, scope, &mut edits)?;
     }
 
     let output = edits.apply()?;
     if !redacted_any {
         let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let req = PipelineRequest::new(&session.id, ScanInput::new("", Gate::UserPrompt))
+        let req = PipelineRequest::new(&session.id, ScanInput::new("", scope.gate()))
             .with_audit_metadata(None, timestamp, None, Some(host));
         session.pipeline.record_allowed(&req, latency_us)?;
     }
-    Ok((output, stream))
+    Ok(output)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Preflight,
+    Verify,
     Reserve,
     Redact,
 }
@@ -424,8 +488,16 @@ impl Pass<'_> {
     fn scan(&mut self, raw_token: &str, text: &str, gate: Gate) -> Result<Option<SensitiveString>> {
         let Session { pipeline, .. } = self.session;
         match self.phase {
-            Phase::Preflight => {
+            Phase::Preflight | Phase::Verify => {
                 let decided = pipeline.inspect(&self.pipeline_request(text, gate))?;
+                if self.phase == Phase::Verify
+                    && decided.iter().any(|(finding, action)| {
+                        finding.entity_type.category() == EntityCategory::Secret
+                            || *action == localshield_core::Action::RedactOneWay
+                    })
+                {
+                    return Err(malformed());
+                }
                 if !decided.is_empty() {
                     self.dirty_tokens.insert(token_key(raw_token));
                 }
@@ -453,7 +525,7 @@ impl Pass<'_> {
     // during Preflight without polluting the vault or logging a false Redacted event.
     fn structural(&self, text: &str, gate: Gate) -> Result<()> {
         match self.phase {
-            Phase::Preflight => {
+            Phase::Preflight | Phase::Verify => {
                 let decided = self
                     .session
                     .pipeline
@@ -490,7 +562,12 @@ impl Pass<'_> {
                     let key = key.expose();
                     let child = scope.child(key, value)?;
                     self.structural(key, child.gate())?;
-                    if matches!(scope, Scope::Data(Gate::McpToolArgs | Gate::ToolResult)) {
+                    if matches!(
+                        scope,
+                        Scope::Data(Gate::McpToolArgs | Gate::ToolResult)
+                            | Scope::Payload(_)
+                            | Scope::Embedded(_)
+                    ) {
                         if let Some(redacted) = self.credential(key, value, child.gate())? {
                             edits.replace(value, redacted.expose())?;
                             continue;
@@ -521,7 +598,12 @@ impl Pass<'_> {
                     if self.phase == Phase::Redact {
                         edits.replace(node, nested.apply()?.expose())?;
                     }
-                } else if matches!(scope, Scope::Content(Gate::ToolResult)) {
+                } else if matches!(scope, Scope::Content(Gate::ToolResult) | Scope::Payload(_)) {
+                    let inner_scope = if matches!(scope, Scope::Payload(_)) {
+                        Scope::Embedded(scope.gate())
+                    } else {
+                        Scope::Data(scope.gate())
+                    };
                     if self.phase == Phase::Redact
                         && !self.dirty_tokens.contains(&token_key(raw_token))
                     {
@@ -531,7 +613,7 @@ impl Pass<'_> {
                         ToolTextKind::SingleJson(inner) => {
                             let before_dirty = self.dirty_tokens.len();
                             let mut nested = Edits::new(value);
-                            self.walk(&inner, Scope::Data(scope.gate()), &mut nested)?;
+                            self.walk(&inner, inner_scope, &mut nested)?;
                             if self.phase == Phase::Preflight
                                 && self.dirty_tokens.len() > before_dirty
                             {
@@ -551,7 +633,7 @@ impl Pass<'_> {
                             let mut pos = 0usize;
                             for (range, line_slice, line_node) in lines {
                                 let mut nested = Edits::new(line_slice);
-                                self.walk(&line_node, Scope::Data(scope.gate()), &mut nested)?;
+                                self.walk(&line_node, inner_scope, &mut nested)?;
                                 if self.phase == Phase::Redact {
                                     out.push_str(
                                         value.get(pos..range.start).ok_or_else(malformed)?,
@@ -577,6 +659,11 @@ impl Pass<'_> {
                             }
                         }
                     }
+                } else if matches!(scope, Scope::Embedded(_))
+                    && !matches!(classify_tool_result_text(value)?, ToolTextKind::PlainText)
+                {
+                    // More layers of encoded documents would bypass inspection.
+                    return Err(malformed());
                 } else if let Some(safe) = self.scan(raw_token, value, scope.gate())? {
                     edits.replace(node, safe.expose())?;
                 }
@@ -622,6 +709,13 @@ impl Pass<'_> {
                 .flatten()
         });
 
+        if self.phase == Phase::Verify {
+            return if contextual_secret.is_some() {
+                Err(malformed())
+            } else {
+                Ok(None)
+            };
+        }
         if self.phase == Phase::Preflight {
             if contextual_secret.is_some() {
                 self.dirty_tokens.insert(token_key(raw_token));

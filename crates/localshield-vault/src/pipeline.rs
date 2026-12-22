@@ -516,8 +516,8 @@ impl FailClosedPipeline {
         }
 
         // 4. Deterministic overlap resolution across actionable redaction findings.
-        //    Partially overlapping uncontained secrets fail closed (503) so an uncovered
-        //    secret tail can never leak in plaintext, and strictest reversibility wins.
+        //    Partially covered secrets, dictionary values and NER spans fail closed
+        //    (503), and strictest reversibility wins.
         redact_candidates.sort_by(|(a_f, a_act), (b_f, b_act)| {
             compare_priority(a_f, b_f).then(b_act.cmp(a_act))
         });
@@ -527,14 +527,18 @@ impl FailClosedPipeline {
             for (existing, existing_action) in &mut decided {
                 if existing.span.overlaps(&candidate.span) {
                     overlapped = true;
-                    let is_secret_or_oneway = candidate.entity_type.category()
+                    let requires_full_coverage = candidate.entity_type.category()
                         == EntityCategory::Secret
+                        || matches!(
+                            candidate.stage,
+                            DetectorStage::Dictionary | DetectorStage::Ner
+                        )
                         || action == Action::RedactOneWay;
-                    if is_secret_or_oneway && !existing.span.contains(&candidate.span) {
+                    if requires_full_coverage && !existing.span.contains(&candidate.span) {
                         return Err(DetectorError::Failed {
                             detector: "pipeline".to_owned(),
                             reason: Cow::Borrowed(
-                                "partially overlapping secret spans across detectors",
+                                "partially overlapping protected spans across detectors",
                             ),
                         }
                         .into());

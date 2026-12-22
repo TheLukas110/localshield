@@ -1,8 +1,8 @@
-//! Filtering and compliance receipt export (JSON, CSV, Markdown).
+//! Filtering and compliance receipt export (JSON, CSV, Markdown, HTML).
 //!
 //! Exports never contain plaintext secrets or PII — only the metadata stored in
 //! [`AuditRecord`]. CSV cells neutralize spreadsheet formula injection, and
-//! Markdown cells escape table delimiters and newlines.
+//! Markdown cells escape table delimiters and newlines; HTML escapes text nodes.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -24,6 +24,8 @@ pub enum ExportFormat {
     Csv,
     /// Human-readable DSGVO Art. 25/32 audit receipt in Markdown (DE/EN).
     Markdown,
+    /// Self-contained DSGVO Art. 25/32 audit receipt in HTML (DE/EN).
+    Html,
 }
 
 impl ExportFormat {
@@ -33,6 +35,7 @@ impl ExportFormat {
             ExportFormat::Json => "json",
             ExportFormat::Csv => "csv",
             ExportFormat::Markdown => "markdown",
+            ExportFormat::Html => "html",
         }
     }
 }
@@ -45,8 +48,11 @@ impl FromStr for ExportFormat {
             "json" => Ok(ExportFormat::Json),
             "csv" => Ok(ExportFormat::Csv),
             "markdown" | "md" => Ok(ExportFormat::Markdown),
+            "html" => Ok(ExportFormat::Html),
             _ => Err(AuditError::Serialization {
-                reason: Cow::Borrowed("unsupported export format (expected json, csv or markdown)"),
+                reason: Cow::Borrowed(
+                    "unsupported export format (expected json, csv, markdown or html)",
+                ),
             }),
         }
     }
@@ -167,6 +173,8 @@ struct JsonReceipt<'a> {
 }
 
 /// Exports `records` in the requested [`ExportFormat`].
+/// The caller supplies verified metadata and the head of the original chain,
+/// which may contain additional records excluded by an export filter.
 pub fn export_records(
     records: &[AuditRecord],
     format: ExportFormat,
@@ -176,6 +184,7 @@ pub fn export_records(
         ExportFormat::Json => export_json(records, chain_head_hash),
         ExportFormat::Csv => Ok(export_csv(records)),
         ExportFormat::Markdown => Ok(export_markdown(records, chain_head_hash)),
+        ExportFormat::Html => Ok(export_html(records, chain_head_hash)),
     }
 }
 
@@ -314,6 +323,97 @@ fn export_markdown(records: &[AuditRecord], chain_head_hash: Option<&str>) -> St
         );
     }
     out
+}
+
+fn export_html(records: &[AuditRecord], chain_head_hash: Option<&str>) -> String {
+    let summary = ExportSummary::from_records(records);
+    let mut out = String::from(
+        "<!DOCTYPE html>\n<html lang=\"de\">\n<head>\n\
+         <meta charset=\"utf-8\">\n\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+         <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\">\n\
+         <title>localshield Audit-Quittung / Compliance Receipt</title>\n\
+         <style>body{font-family:system-ui,sans-serif;max-width:76rem;margin:2rem auto;padding:0 1rem}\
+         table{border-collapse:collapse;width:100%;margin-bottom:1.5rem}\
+         th,td{border:1px solid #999;padding:.4rem;text-align:left;overflow-wrap:anywhere}\
+         th{background:#eee}code{overflow-wrap:anywhere}</style>\n\
+         </head>\n<body>\n<h1>localshield Audit-Quittung / Compliance Receipt</h1>\n",
+    );
+    let _ = writeln!(out, "<p>{}</p>", html_escape(LEGAL_NOTICE_DE));
+    let _ = writeln!(out, "<p lang=\"en\">{}</p>", html_escape(LEGAL_NOTICE_EN));
+    let _ = writeln!(
+        out,
+        "<p>Exportierte Einträge / Exported records: {}</p>",
+        records.len()
+    );
+    if let Some(head) = chain_head_hash {
+        let _ = writeln!(
+            out,
+            "<p>Quellkette / Source chain head (SHA-256): <code>{}</code></p>",
+            html_escape(head)
+        );
+        out.push_str("<p>Der Hash bezieht sich auf das gesamte Quellprotokoll vor der Filterung. / The hash refers to the complete source log before filtering.</p>\n");
+    }
+    out.push_str("<h2>Zusammenfassung / Summary</h2>\n");
+    for (label, counts) in [
+        ("Aktion / Action", &summary.by_action),
+        ("Daten-Tor / Gate", &summary.by_gate),
+        ("Entitätstyp / Entity type", &summary.by_entity_type),
+    ] {
+        let _ = writeln!(
+            out,
+            "<table><thead><tr><th>{label}</th><th>Anzahl / Count</th></tr></thead><tbody>"
+        );
+        for (name, count) in counts {
+            let _ = writeln!(
+                out,
+                "<tr><td>{}</td><td>{count}</td></tr>",
+                html_escape(name)
+            );
+        }
+        out.push_str("</tbody></table>\n");
+    }
+    out.push_str("<h2>Ereignisse / Events</h2>\n<table><thead><tr><th>#</th><th>Zeit / Time (UTC)</th><th>Tor / Gate</th><th>Aktion / Action</th><th>Funde / Findings</th><th>Latenz / Latency (µs)</th><th>SHA-256</th></tr></thead><tbody>\n");
+    for rec in records {
+        let ev = &rec.event;
+        let findings = ev
+            .findings
+            .iter()
+            .map(|f| match &f.placeholder_id {
+                Some(ph) => format!("{}({}) {ph}", f.entity_type.tag(), f.count),
+                None => format!("{}({})", f.entity_type.tag(), f.count),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            rec.seq,
+            html_escape(&format_utc_ms(ev.timestamp_utc_ms)),
+            html_escape(ev.gate.as_str()),
+            action_str(ev.action),
+            html_escape(&findings),
+            ev.latency_us,
+            html_escape(&rec.entry_hash),
+        );
+    }
+    out.push_str("</tbody></table>\n</body>\n</html>\n");
+    out
+}
+
+fn html_escape(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 const fn action_str(action: AuditAction) -> &'static str {
