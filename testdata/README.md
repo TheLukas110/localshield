@@ -11,6 +11,7 @@ Dieser Gold-Testkorpus bildet die verbindliche Offline-Verifikations- und Benchm
 
 | Pfad | Inhalt | Ziel-Crates / Pakete |
 |---|---|---|
+| [code-safety](code-safety/README.md) | Quellcode, sensible Gegenproben und Protokolltests. Offline CLI, detector and protocol checks with synthetic controls. | `localshield-detector`, `localshield-cli` |
 | `testdata/dach-corpus/wavect_regression.json` | **Wavect-Regressionssuite (Dez. 2026)**: 12 gruppierte spanische IBANs, 10 weitere EU-IBANs (DE/AT/CH/FR/NL/IT), adjazente Wörter direkt nach/vor IBANs, AT-SVNR (Mod 11), DE Steuer-ID (ISO 7064), DE Steuernummer, USt-IdNr. (DE/AT/CH), CH-AHV (EAN-13), Kreditkarten (Luhn), DACH-Telefon, E-Mail, öffentliche IPs | `localshield-detector` (P1.1, P1.6) |
 | `testdata/dach-corpus/business_docs.json` | Synthetische deutsche & DACH-Geschäftsdokumente: Rechnungen, Verträge, Support-Tickets, `CLAUDE.md`-System-Prompt (Tor 2), Kanzlei-Notiz (§ 203 StGB), SQL-/CRM-Tool-Result (Tor 5) — annotiert für Stufe 1 (`deterministic`) und Stufe 2 (`ner`) | `localshield-detector` (P1.1, P1.6, P2.2) |
 | `testdata/dach-corpus/secrets.json` | Synthetische Entwickler-Secrets: Cloud-/API-Keys (Anthropic, OpenAI, AWS, GCP, Stripe, GitHub, GitLab, Slack, HuggingFace), dekodierbare Fake-JWTs, PEM-/SSH-Private-Keys, DB-URIs, Basic-Auth-URLs, `.env`-Blöcke, High-Entropy-Secrets mit Kontext, Produktions-Logs | `localshield-detector`, `localshield-proxy` (P1.1–P1.6) |

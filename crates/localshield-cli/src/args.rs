@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use localshield_audit::{AuditFilter, ExportFormat};
-use localshield_core::Gate;
+use localshield_core::{ContentHint, Gate};
 use localshield_vault::PolicyPreset;
 
 use crate::config::NerCliOverrides;
@@ -78,7 +78,7 @@ impl Default for StartOptions {
     }
 }
 
-/// Options for `localshield scan <path>`.
+/// Options for `localshield scan <path>` or `localshield scan -`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanOptions {
     /// Target file or directory.
@@ -89,6 +89,8 @@ pub struct ScanOptions {
     pub format: OutputFormat,
     /// Optional explicit gate override for all scanned files.
     pub gate: Option<Gate>,
+    /// Optional content hint override for files or stdin.
+    pub hint: Option<ContentHint>,
     /// Optional audit log to append scan metadata events to.
     pub audit_log: Option<PathBuf>,
     /// Maximum readable bytes per file (fail-closed above limit).
@@ -177,7 +179,7 @@ pub fn main_help() -> String {
              localshield <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
              start      Start the loopback proxy (127.0.0.1)\n\
-             scan       Dry-run audit of files or repositories\n\
+             scan       Dry-run audit of files, repositories or stdin\n\
              audit      Show, verify and export audit receipts\n\
              doctor     Check client environment configuration\n\
              mcp-wrap   Wrap a local stdio MCP server\n\
@@ -213,7 +215,8 @@ fn start_help() -> String {
 
 fn scan_help() -> String {
     format!(
-        "USAGE:\n    localshield scan <PATH> [OPTIONS]\n\n\
+        "USAGE:\n    localshield scan <PATH|-> [OPTIONS]\n\n\
+         Use - for one UTF-8 snippet on stdin (default: rag_chunk, unknown).\n\n\
          OPTIONS:\n\
              --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
              --no-ner                      Disable Stage 2 CPU ONNX NER (ultra-low-latency mode)\n\
@@ -224,6 +227,7 @@ fn scan_help() -> String {
              Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
              --format <FORMAT>             text | json (default: text)\n\
              --gate <GATE>                 Override data gate for all files\n\
+             --hint <HINT>                 code | prose | structured | unknown (default: infer from path)\n\
              --audit-log <PATH>            Append scan events to hash-chained audit log\n\
              --max-file-bytes <BYTES>      Max file size in bytes (default: {DEFAULT_MAX_FILE_BYTES})\n\
              -h, --help                    Print help\n"
@@ -361,6 +365,7 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut preset = None;
     let mut format = OutputFormat::Text;
     let mut gate = None;
+    let mut hint = None;
     let mut audit_log = None;
     let mut max_file_bytes = DEFAULT_MAX_FILE_BYTES;
     let mut ner = NerCliOverrides::default();
@@ -375,6 +380,19 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
             "--preset" => preset = Some(parse_preset(next_str(args, &mut i, "--preset")?)?),
             "--format" => format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
             "--gate" => gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
+            "--hint" => {
+                hint = Some(match next_str(args, &mut i, "--hint")? {
+                    "code" => ContentHint::Code,
+                    "prose" => ContentHint::Prose,
+                    "structured" => ContentHint::Structured,
+                    "unknown" => ContentHint::Unknown,
+                    _ => {
+                        return Err(
+                            "invalid --hint (expected code, prose, structured or unknown)".into(),
+                        );
+                    }
+                });
+            }
             "--audit-log" => audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?)),
             "--max-file-bytes" => {
                 let val = next_str(args, &mut i, "--max-file-bytes")?;
@@ -385,7 +403,7 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
                     return Err("--max-file-bytes must be greater than 0".into());
                 }
             }
-            other if other.starts_with('-') => {
+            other if other != "-" && other.starts_with('-') => {
                 return Err("unknown option for `scan` (try `localshield scan --help`)".into());
             }
             _ => {
@@ -406,6 +424,7 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
         preset,
         format,
         gate,
+        hint,
         audit_log,
         max_file_bytes,
         ner,

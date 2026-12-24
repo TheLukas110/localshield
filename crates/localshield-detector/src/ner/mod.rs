@@ -13,9 +13,12 @@ pub mod code_awareness;
 #[cfg(test)]
 mod export;
 mod onnx;
+mod phrases;
 mod proto;
 pub mod sha256;
 pub mod tokenizer;
+mod values;
+pub use values::{is_address_key, is_contact_key, is_ui_label};
 
 #[cfg(test)]
 pub(crate) mod model_builder;
@@ -91,9 +94,9 @@ impl fmt::Debug for NerMode {
 pub struct NerConfig {
     /// Model loading or disable mode.
     pub mode: NerMode,
-    /// Minimum neural confidence in prose/structured text (default: `0.58` / `5_800 bp`).
+    /// Minimum Stage 2 confidence in prose/structured text (default: `0.58` / `5_800 bp`).
     pub min_confidence: Confidence,
-    /// Stricter minimum neural confidence inside code comments/strings (default: `0.80` / `8_000 bp`).
+    /// Stricter minimum Stage 2 confidence inside code comments/strings (default: `0.80` / `8_000 bp`).
     pub min_code_confidence: Confidence,
     /// Maximum subword sequence length per ONNX inference window (`16..=1024`, default: `192`).
     pub max_seq_len: usize,
@@ -394,20 +397,9 @@ impl Detector for Stage2NerDetector {
             }
             let (end, advance) = window_boundary(&window, input.text, max_subwords)?;
             let chunk_sw = &window[..end];
-            let seq_len = chunk_sw.len() + 2;
-            let mut ids = Vec::with_capacity(seq_len);
-            ids.push(loaded.tokenizer.cls_id());
-            for sw in chunk_sw {
-                ids.push(sw.id);
-            }
-            ids.push(loaded.tokenizer.sep_id());
-
-            let logits = run_model_chunk(loaded, &ids)?;
             let chunk_findings = decode_chunk_entities(
                 input.text,
-                chunk_sw,
-                &logits,
-                &loaded.labels,
+                loaded.predict_words(chunk_sw)?,
                 &code_ctx,
                 &self.config,
                 &self.tech_allowlist_lower,
@@ -416,6 +408,9 @@ impl Detector for Stage2NerDetector {
             window.drain(..advance);
         }
 
+        if self.config.code_awareness {
+            values::recover(self, loaded, input.text, &code_ctx, &mut raw_findings)?;
+        }
         validate_findings(self, input, &raw_findings)?;
         super::resolve_overlaps(raw_findings)
     }
@@ -698,63 +693,73 @@ fn repair_boundaries(text: &str, preds: &mut [WordPred], tech_terms: &BTreeSet<S
     }
 }
 
+impl LoadedModel {
+    fn predict_words(&self, chunk_sw: &[SubwordToken]) -> Result<Vec<WordPred>, DetectorError> {
+        let mut ids = Vec::with_capacity(chunk_sw.len() + 2);
+        ids.push(self.tokenizer.cls_id());
+        ids.extend(chunk_sw.iter().map(|sw| sw.id));
+        ids.push(self.tokenizer.sep_id());
+        let logits = run_model_chunk(self, &ids)?;
+        let labels = &self.labels;
+        let num_labels = labels.len();
+        let mut probs_buf = vec![0.0f32; num_labels];
+
+        // Group subwords by `word_idx` and average softmax probabilities across each word's subwords.
+        let mut word_preds: Vec<WordPred> = Vec::with_capacity(chunk_sw.len());
+        let mut i = 0usize;
+        while i < chunk_sw.len() {
+            let ws = chunk_sw[i].byte_start;
+            let w_idx = chunk_sw[i].word_idx;
+            let mut avg_probs = vec![0.0f32; num_labels];
+            let mut count = 0usize;
+            while i < chunk_sw.len() && chunk_sw[i].word_idx == w_idx {
+                // +1 offset in `logits` because index 0 is `[CLS]`.
+                let row_off = (i + 1) * num_labels;
+                softmax_row(&logits[row_off..row_off + num_labels], &mut probs_buf);
+                for c in 0..num_labels {
+                    avg_probs[c] += probs_buf[c];
+                }
+                count += 1;
+                i += 1;
+            }
+            let inv = 1.0 / (count as f32);
+            let mut best_c = 0usize;
+            let mut best_p = -1.0f32;
+            for (c, p) in avg_probs.iter_mut().enumerate() {
+                *p *= inv;
+                if *p > best_p {
+                    best_p = *p;
+                    best_c = c;
+                }
+            }
+            let we = chunk_sw[i - 1].byte_end;
+            word_preds.push(WordPred {
+                word_idx: w_idx,
+                byte_start: ws,
+                byte_end: we,
+                label: labels[best_c].clone(),
+                prob: best_p.clamp(0.0, 1.0),
+                entity_prob: labels
+                    .iter()
+                    .zip(&avg_probs)
+                    .filter(|(label, _)| **label != BioLabel::Outside)
+                    .map(|(_, p)| p)
+                    .sum::<f32>()
+                    .clamp(0.0, 1.0),
+            });
+        }
+
+        Ok(word_preds)
+    }
+}
+
 fn decode_chunk_entities(
     text: &str,
-    chunk_sw: &[SubwordToken],
-    logits: &[f32],
-    labels: &[BioLabel],
+    mut word_preds: Vec<WordPred>,
     code_ctx: &CodeContext,
     config: &NerConfig,
     tech_allowlist_lower: &BTreeSet<String>,
 ) -> Result<Vec<Finding>, DetectorError> {
-    let num_labels = labels.len();
-    let mut probs_buf = vec![0.0f32; num_labels];
-
-    // Group subwords by `word_idx` and average softmax probabilities across each word's subwords.
-    let mut word_preds: Vec<WordPred> = Vec::with_capacity(chunk_sw.len());
-    let mut i = 0usize;
-    while i < chunk_sw.len() {
-        let ws = chunk_sw[i].byte_start;
-        let w_idx = chunk_sw[i].word_idx;
-        let mut avg_probs = vec![0.0f32; num_labels];
-        let mut count = 0usize;
-        while i < chunk_sw.len() && chunk_sw[i].word_idx == w_idx {
-            // +1 offset in `logits` because index 0 is `[CLS]`.
-            let row_off = (i + 1) * num_labels;
-            softmax_row(&logits[row_off..row_off + num_labels], &mut probs_buf);
-            for c in 0..num_labels {
-                avg_probs[c] += probs_buf[c];
-            }
-            count += 1;
-            i += 1;
-        }
-        let inv = 1.0 / (count as f32);
-        let mut best_c = 0usize;
-        let mut best_p = -1.0f32;
-        for (c, p) in avg_probs.iter_mut().enumerate() {
-            *p *= inv;
-            if *p > best_p {
-                best_p = *p;
-                best_c = c;
-            }
-        }
-        let we = chunk_sw[i - 1].byte_end;
-        word_preds.push(WordPred {
-            word_idx: w_idx,
-            byte_start: ws,
-            byte_end: we,
-            label: labels[best_c].clone(),
-            prob: best_p.clamp(0.0, 1.0),
-            entity_prob: labels
-                .iter()
-                .zip(&avg_probs)
-                .filter(|(label, _)| **label != BioLabel::Outside)
-                .map(|(_, p)| p)
-                .sum::<f32>()
-                .clamp(0.0, 1.0),
-        });
-    }
-
     if config.code_awareness {
         repair_boundaries(text, &mut word_preds, tech_allowlist_lower);
     }
@@ -930,6 +935,16 @@ fn finalize_candidate(
         }
     }
 
+    if entity_type == EntityType::Person
+        && hi > lo + 1
+        && code_awareness::salutation(&text[slice[lo].byte_start..slice[lo].byte_end])
+    {
+        lo += 1;
+        if &text[slice[lo].byte_start..slice[lo].byte_end] == "." {
+            lo += 1;
+        }
+    }
+
     if lo >= hi {
         return Ok(None);
     }
@@ -937,12 +952,54 @@ fn finalize_candidate(
     let trimmed_slice = &slice[lo..hi];
     let byte_start = trimmed_slice[0].byte_start;
     let byte_end = trimmed_slice[trimmed_slice.len() - 1].byte_end;
+    let byte_end = if config.code_awareness && entity_type == EntityType::Location {
+        values::address_end(text, byte_start, byte_end)
+    } else {
+        byte_end
+    };
     let span = Span::within(text, byte_start, byte_end).map_err(|_| failed("invalid NER span"))?;
 
     let mean_prob =
         trimmed_slice.iter().map(|w| w.prob).sum::<f32>() / (trimmed_slice.len() as f32);
     let confidence = Confidence::from_probability(mean_prob.clamp(0.0, 1.0))
         .map_err(|_| failed("invalid NER confidence probability"))?;
+
+    checked_finding(
+        text,
+        span,
+        entity_type,
+        confidence,
+        code_ctx,
+        config,
+        tech_allowlist_lower,
+    )
+}
+
+// The same region, threshold, placeholder, allowlist and normalization
+// rules apply to both neural spans and explicitly structured fields.
+fn checked_finding(
+    text: &str,
+    span: Span,
+    entity_type: EntityType,
+    confidence: Confidence,
+    code_ctx: &CodeContext,
+    config: &NerConfig,
+    tech_allowlist_lower: &BTreeSet<String>,
+) -> Result<Option<Finding>, DetectorError> {
+    let (span, entity_type) = if config.code_awareness {
+        let surface = span.slice(text).ok_or_else(|| failed("invalid NER span"))?;
+        let prefix = &text[..span.start()];
+        let entity = values::named_entity(prefix, surface, entity_type);
+        let span = if entity == EntityType::Organization {
+            Span::within(text, values::company_start(prefix, surface), span.end())
+                .map_err(|_| failed("invalid organization span"))?
+        } else {
+            span
+        };
+        (span, entity)
+    } else {
+        (span, entity_type)
+    };
 
     if config.code_awareness {
         if !is_valid_ner_candidate(

@@ -1,26 +1,81 @@
-use crate::{IpMode, Scan};
+use crate::{IpMode, Scan, numbers};
 use localshield_core::{DetectorError, EntityType};
 use std::net::IpAddr;
 
-fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
-    let local = scan.text[..at]
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !".!#$%&*+-/?^_{|}~".contains(c))
+// Quoted local parts can contain spaces and escaped double quotes.
+fn mailbox<'a>(before: &'a str, after: &str) -> &'a str {
+    if let Some(head) = before.strip_suffix('"') {
+        for (i, c) in head.char_indices().rev() {
+            if matches!(c, '\n' | '\r') {
+                break;
+            }
+            if c == '"'
+                && head.as_bytes()[..i]
+                    .iter()
+                    .rev()
+                    .take_while(|&&b| b == b'\\')
+                    .count()
+                    % 2
+                    == 0
+            {
+                return &before[i..];
+            }
+        }
+        return "";
+    }
+    let mut local = before
+        .rsplit(|c: char| {
+            !c.is_alphanumeric()
+                && !matches!(c, '\u{300}'..='\u{36f}')
+                && !".!#$%&*+-/?^_{|}~'=".contains(c)
+        })
         .next()
         .unwrap_or_default();
+    if let Some((head, tail)) = local.rsplit_once('/') {
+        if head.starts_with('/') || head.is_empty() || after.starts_with('/') {
+            local = tail;
+        }
+    }
+    if after.starts_with('|') {
+        local = local.rsplit('|').next().unwrap_or_default();
+    }
+    if let Some((key, value)) = local.split_once('=') {
+        if value.starts_with('\'')
+            || ["email", "mail", "user", "username", "login", "to", "from"]
+                .iter()
+                .any(|label| key.eq_ignore_ascii_case(label))
+        {
+            local = value;
+        }
+    }
+    for mark in ["**", "__", "*", "'", "~"] {
+        if after.starts_with(mark) {
+            if let Some(inner) = local.strip_prefix(mark) {
+                return inner;
+            }
+        }
+    }
+    local
+}
+
+fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
     let domain = scan.text[at + 1..]
-        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'))
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '\u{300}'..='\u{36f}'))
         .next()
         .unwrap_or_default()
         .trim_end_matches('.');
     let Some((_, tld)) = domain.rsplit_once('.') else {
         return Ok(());
     };
+    let end = at + 1 + domain.len();
+    let local = mailbox(&scan.text[..at], &scan.text[end..]);
     if local.is_empty()
+        || local == "\"\""
         || local.starts_with('.')
         || local.ends_with('.')
-        || local.contains("..")
-        || tld.len() < 2
-        || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+        || !local.starts_with('"') && local.contains("..")
+        || tld.chars().count() < 2
+        || !tld.chars().all(char::is_alphabetic)
         || domain
             .split('.')
             .any(|s| s.is_empty() || s.starts_with('-') || s.ends_with('-'))
@@ -28,9 +83,10 @@ fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
         return Ok(());
     }
     let start = at - local.len();
-    let end = at + 1 + domain.len();
-    let mut normalized = scan.text[start..end].to_owned();
-    normalized[local.len() + 1..].make_ascii_lowercase();
+    let mut normalized = String::with_capacity(end - start);
+    normalized.push_str(local);
+    normalized.push('@');
+    normalized.extend(domain.chars().flat_map(char::to_lowercase));
     scan.push(EntityType::Email, "contact.email", start, end, normalized)
 }
 
@@ -53,6 +109,9 @@ fn excluded(ip: IpAddr) -> bool {
     }
 }
 
+mod paths;
+pub(crate) use paths::{across_oid_arcs, typed_oid};
+
 fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
     let mut offset = 0;
     let delimiter = |c: char| !c.is_ascii_hexdigit() && !matches!(c, ':' | '.');
@@ -65,7 +124,9 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
         }
         let raw = token.trim_end_matches('.');
         // A port is outside the IPv4 span. Brackets already delimit IPv6.
-        let candidate = if raw.contains('.') && !raw.contains("::") {
+        let candidate = if let Some(skip) = paths::compact_label(scan.text, start, raw) {
+            (skip, &raw[skip..])
+        } else if raw.contains('.') && !raw.contains("::") {
             let (before, after) = raw.split_once('.').unwrap_or_default();
             let prefix = before.rsplit(':').next().unwrap_or_default();
             let start = before.len() - prefix.len();
@@ -81,7 +142,8 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
             continue;
         }
         if let Ok(ip) = raw.parse::<IpAddr>() {
-            if mode == IpMode::All || !excluded(ip) {
+            if (mode == IpMode::All || !excluded(ip)) && !paths::source_reference(left, raw, right)
+            {
                 scan.push(
                     EntityType::IpAddress,
                     "contact.ip",
@@ -96,6 +158,9 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
 }
 
 fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
+    if numbers::in_date_run(scan.text, start) {
+        return Ok(());
+    }
     let text = &scan.text[start..];
     let international = text.starts_with('+') || text.starts_with("00");
     let mut tail = text;
@@ -109,14 +174,36 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
     let mut end = 0;
     for (i, c) in tail.char_indices() {
         if c.is_ascii_digit() {
+            let position = text.len() - tail.len() + i;
+            if position > end
+                && (numbers::date_run(scan.text, start + position)
+                    || count >= if international { 9 } else { 8 }
+                        && numbers::column_break(
+                            &text[..end],
+                            &text[end..position],
+                            &text[position..],
+                        ))
+            {
+                break;
+            }
             count += 1;
             if count > 16 {
                 return Ok(());
             }
             end = text.len() - tail.len() + i + 1;
-        } else if !matches!(c, ' ' | '\u{a0}' | '\u{202f}' | '/' | '-' | '(' | ')') {
+        } else if !(international
+            && c == '.'
+            && tail.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
+            && !matches!(
+                c,
+                ' ' | '\u{2009}' | '\t' | '\u{a0}' | '\u{202f}' | '/' | '-' | '(' | ')'
+            )
+        {
             break;
         }
+    }
+    if count < 8 || numbers::radix_literal(scan.text, start, start + end) {
+        return Ok(());
     }
     let digits = if international {
         let national = tail[2..]
@@ -137,6 +224,17 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
             return Ok(());
         }
         let before = scan.text[..start].trim_end_matches([' ', ':', '.', '(']);
+        // A byte-table ruler has all ten column indices, in order, and
+        // repeated spaces between columns. Other comment numbers are data.
+        let raw = &text[..end];
+        if before.ends_with("//")
+            && raw.contains("  ")
+            && raw
+                .split_ascii_whitespace()
+                .eq(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"])
+        {
+            return Ok(());
+        }
         let context = ["tel", "telefon", "phone", "mobil", "fax"].iter().any(|s| {
             before
                 .get(before.len().saturating_sub(s.len())..)
@@ -144,8 +242,11 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
         });
         let ambiguous =
             text.starts_with("01") && !matches!(text.as_bytes()[2], b'5'..=b'7') && count == end;
-        let continuation = before.ends_with(|c: char| c.is_ascii_digit() || matches!(c, '-' | '/'));
-        if !context && (ambiguous || continuation) {
+        let continuation = before.ends_with(|c: char| c.is_ascii_digit())
+            || before
+                .strip_suffix(['-', '/'])
+                .is_some_and(|s| s.trim_end().ends_with(|c: char| c.is_ascii_digit()));
+        if !context && (ambiguous || continuation && !numbers::after_date_run(scan.text, start)) {
             return Ok(());
         }
         let mut value = String::with_capacity(count);

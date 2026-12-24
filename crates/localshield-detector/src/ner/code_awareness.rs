@@ -67,6 +67,34 @@ impl CodeContext {
         }
     }
 
+    /// Re-evaluate the content of short strings/comments without their source
+    /// delimiters. Unmarked code and structured payloads may be classed as prose.
+    pub(super) fn visit_values<E>(
+        &self,
+        text: &str,
+        mut visit: impl FnMut(usize, &str) -> Result<(), E>,
+    ) -> Result<(), E> {
+        for region in &self.regions {
+            let raw = &text[region.start..region.end];
+            if region.kind == RegionKind::CodeSyntax {
+                continue;
+            }
+            // Documentation often contains another quoted value (for
+            // example a JSON field inside a Rust documentation comment).
+            if raw.contains(['"', '\'', '`']) {
+                let body = raw.trim_start_matches(['/', '*', '#', '!']);
+                let base = region.end - body.len();
+                for inner in analyze_raw_code(text, base, region.end) {
+                    if inner.kind == RegionKind::CodeStringOrComment {
+                        visit(inner.start, &text[inner.start..inner.end])?;
+                    }
+                }
+            }
+            visit(region.start, raw)?;
+        }
+        Ok(())
+    }
+
     /// Returns the strictest [`RegionKind`] overlapping `[start, end)`.
     pub fn region_for(&self, start: usize, end: usize) -> RegionKind {
         let mut strictest = RegionKind::Prose;
@@ -120,6 +148,37 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
     let mut i = 0usize;
 
     let push_range = |out: &mut Vec<ByteRange>, s: usize, e: usize, kind: RegionKind| {
+        // A tool can mix source code and unquoted structured fields.
+        // Narrowly recognize whole labeled lines, even under a code hint.
+        let mut s = s;
+        if kind == RegionKind::CodeSyntax {
+            let mut at = s;
+            for line in full_text[base + s..base + e].split_inclusive('\n') {
+                if super::values::data_line(line)
+                    || super::values::locality(line)
+                        && full_text[..base + at]
+                            .lines()
+                            .next_back()
+                            .and_then(|s| s.split_once(':'))
+                            .is_some_and(|(key, _)| super::values::is_address_key(key.trim()))
+                {
+                    if s < at {
+                        out.push(ByteRange {
+                            start: base + s,
+                            end: base + at,
+                            kind,
+                        });
+                    }
+                    s = at + line.len();
+                    out.push(ByteRange {
+                        start: base + at,
+                        end: base + s,
+                        kind: RegionKind::CodeStringOrComment,
+                    });
+                }
+                at += line.len();
+            }
+        }
         if e > s {
             out.push(ByteRange {
                 start: base + s,
@@ -506,135 +565,7 @@ fn scan_inline_backticks(text: &str, start: usize, end: usize, out: &mut Vec<Byt
     }
 }
 
-/// Default developer & tech-ecosystem allowlist (lowercase) for Stage 2 NER.
-const BUILTIN_TECH_ALLOWLIST: &[&str] = &[
-    "amazon web services",
-    "angular",
-    "anthropic",
-    "antigravity",
-    "apache",
-    "apache kafka",
-    "apple",
-    "apple silicon",
-    "arch linux",
-    "aws",
-    "axum",
-    "azure",
-    "babelscape",
-    "bsig",
-    "cargo",
-    "claude",
-    "claude code",
-    "cloudflare",
-    "codex",
-    "cursor",
-    "debian",
-    "deepmind",
-    "distilbert",
-    "docker",
-    "dsgvo",
-    "elster",
-    "fedora",
-    "firebase",
-    "futures",
-    "gdpr",
-    "gemini",
-    "github",
-    "github actions",
-    "gitlab",
-    "gliner",
-    "golang",
-    "google antigravity",
-    "google cloud",
-    "grafana",
-    "graphql",
-    "grpc",
-    "huggingface",
-    "hyper",
-    "iban",
-    "intel",
-    "intel core",
-    "javascript",
-    "json",
-    "jwt",
-    "kafka",
-    "kubernetes",
-    "langchain",
-    "langdock",
-    "linux",
-    "llama",
-    "localshield",
-    "logicc",
-    "macos",
-    "microsoft",
-    "microsoft presidio",
-    "minilm",
-    "mistral",
-    "mit",
-    "mongodb",
-    "mozilla",
-    "mwst",
-    "mysql",
-    "next.js",
-    "nginx",
-    "nodejs",
-    "node.js",
-    "onnx",
-    "onnx runtime",
-    "openai",
-    "openai codex",
-    "opencode",
-    "openssh",
-    "openssl",
-    "postgres",
-    "postgresql",
-    "presidio",
-    "privaite",
-    "prometheus",
-    "python",
-    "pytorch",
-    "react",
-    "react native",
-    "redis",
-    "reqwest",
-    "rust",
-    "rustdoc",
-    "rustfmt",
-    "rustls",
-    "sepa",
-    "serde",
-    "serde_json",
-    "slack",
-    "sqlite",
-    "stripe",
-    "supabase",
-    "svelte",
-    "systemd",
-    "tailwind",
-    "tailwind css",
-    "tauri",
-    "tauri v2",
-    "tensorflow",
-    "terraform",
-    "textwash",
-    "textwash pro",
-    "thiserror",
-    "tokio",
-    "toml",
-    "tower",
-    "tracing",
-    "typescript",
-    "ubuntu",
-    "vercel",
-    "visual studio code",
-    "vite",
-    "vue",
-    "wavect",
-    "webpack",
-    "windows",
-    "yaml",
-    "zeroize",
-];
+use super::phrases::{BUILTIN_TECH_ALLOWLIST, technical_fragment, technical_label};
 
 /// Returns the default lowercase tech-ecosystem allowlist set.
 pub fn default_ner_tech_allowlist() -> BTreeSet<String> {
@@ -713,7 +644,12 @@ pub fn is_valid_ner_candidate(
         .checked_sub(1)
         .and_then(|i| full_text.as_bytes().get(i).copied());
     let next_byte = full_text.as_bytes().get(span.end()).copied();
-    if matches!(prev_byte, Some(b'_' | b'/' | b'\\' | b'$' | b'@' | b'#')) {
+    let prefix = &full_text[..span.start()];
+    let follows_comment = prefix.ends_with("//") && !prefix.ends_with("://")
+        || prefix
+            .strip_suffix('#')
+            .is_some_and(|p| p.is_empty() || p.ends_with(char::is_whitespace));
+    if matches!(prev_byte, Some(b'_' | b'/' | b'\\' | b'$' | b'@' | b'#')) && !follows_comment {
         return false;
     }
     if prev_byte == Some(b'.') {
@@ -745,7 +681,10 @@ pub fn is_valid_ner_candidate(
     }
 
     let words: Vec<&str> = canonical.split(' ').filter(|w| !w.is_empty()).collect();
-    if words.is_empty() {
+    if words.is_empty()
+        || technical_label(&words, lower.expose())
+        || technical_fragment(prefix, &words, &full_text[span.end()..])
+    {
         return false;
     }
 
@@ -761,63 +700,179 @@ pub fn is_valid_ner_candidate(
         return false;
     }
 
-    // Reject ALL-CAPS multi-word document headers (e.g. "RECHNUNG NR", "DIENSTLEISTUNGSVERTRAG")
-    let alpha_chars: Vec<char> = canonical.chars().filter(|c| c.is_alphabetic()).collect();
-    if alpha_chars.is_empty() {
+    if next_byte == Some(b':') && words.last().is_some_and(|w| is_non_entity_german_label(w)) {
         return false;
     }
-    let all_upper = alpha_chars.iter().all(|c| c.is_uppercase());
-    if all_upper && !has_legal_company_suffix(&words) {
+    let mut letters = canonical.chars().filter(|c| c.is_alphabetic()).peekable();
+    if letters.peek().is_none()
+        || letters.all(char::is_uppercase)
+            && !has_legal_company_suffix(&words)
+            && !(*entity_type == EntityType::Person
+                && super::values::uppercase_contact(prefix, &words))
+    {
         return false;
     }
 
-    // 5. Entity-specific structural & identifier checks
+    // Entity-specific checks apply to model predictions in every region. An
+    // introductory capital and a following verb do not form a proper name.
     match entity_type {
         EntityType::Person => {
-            // Must not contain digits (person names don't contain numbers like "RE-2026-004812")
-            if canonical.chars().any(|c| c.is_ascii_digit()) {
-                return false;
-            }
-            // Reject internal camelCase tokens like `Stage1Detector` or `RulePolicyEngine`
-            if words.iter().any(|w| is_camel_case_identifier(w)) {
-                return false;
-            }
-            if words.len() < 2 {
-                // Single-word person surname is only valid in prose directly after an explicit salutation
-                if region != RegionKind::Prose
-                    || !preceded_by_personal_salutation(full_text, span.start())
-                {
-                    return false;
-                }
-            }
-            // First token must start with an uppercase letter
-            if !starts_with_uppercase(words[0]) {
-                return false;
-            }
-            // Reject common German non-person header prefixes if accidentally included
-            if is_non_entity_german_label(words[0]) {
-                return false;
-            }
-            true
+            !super::values::ui_name(prefix, trimmed, &full_text[span.end()..])
+                && (words.len() >= 2
+                    || region == RegionKind::Prose
+                        && preceded_by_personal_salutation(full_text, span.start()))
+                && name_words(&words)
+                && !is_non_entity_german_label(words[0])
+                && words[0] != "The"
+                && !words.iter().any(|w| is_camel_case_identifier(w))
         }
         EntityType::Organization => {
-            if words.len() < 2 {
-                return false;
-            }
-            if !starts_with_uppercase(words[0]) {
-                return false;
-            }
-            true
+            words.len() >= 2
+                && starts_with_uppercase(words[0])
+                && (has_legal_company_suffix(&words) || name_words(&words))
         }
         EntityType::Location => {
-            // `<ADRESSE_N>` represents a street/postal address (requires >= 2 tokens and a digit or street marker)
-            if words.len() < 2 {
+            // A house number or postal code must be a separate token. Type
+            // parameters, hex bytes and argument names can also contain digits.
+            if prev_byte == Some(b'(')
+                && next_byte == Some(b')')
+                && matches!(words.as_slice(), [index, "None"] if index.strip_suffix(',').is_some_and(|s| s.parse::<usize>().is_ok()))
+            {
                 return false;
             }
-            canonical.chars().any(|c| c.is_ascii_digit())
+            if street(&words) || super::values::postal_address(trimmed) {
+                return true;
+            }
+            if words.len() == 2 && house_number(words[1]) {
+                // A short label plus a counter is common in logs and UIs.
+                // Require a street marker, a longer address or an explicit field.
+                return super::values::address_field(prefix);
+            }
+            words.iter().any(|w| house_number(w.trim_end_matches(',')))
+                && words.iter().any(|w| {
+                    starts_with_uppercase(w) && w.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                })
         }
         _ => true,
     }
+}
+
+pub(super) fn street(words: &[&str]) -> bool {
+    let Some((first, rest)) = words.split_first() else {
+        return false;
+    };
+    let Some((last, names)) = rest.split_last() else {
+        return false;
+    };
+    if house_number(first) {
+        return !names.is_empty()
+            && name_words(names)
+            && matches!(
+                *last,
+                "Street"
+                    | "Road"
+                    | "Avenue"
+                    | "Drive"
+                    | "Lane"
+                    | "Place"
+                    | "Way"
+                    | "Boulevard"
+                    | "Square"
+                    | "St."
+                    | "Rd."
+                    | "Ave."
+            );
+    }
+    let names = match words {
+        [names @ .., number, letter]
+            if letter.len() == 1
+                && letter.starts_with(|c: char| c.is_ascii_alphabetic())
+                && house_number(number) =>
+        {
+            names
+        }
+        [names @ .., number] if house_designator(number) => names,
+        _ => return false,
+    };
+    let Some(stem) = names.last() else {
+        return false;
+    };
+    if !name_words(names) || is_camel_case_identifier(stem) {
+        return false;
+    }
+    if *stem == "Ring" && names.len() > 1 {
+        return true;
+    }
+    let lower = localshield_core::SensitiveString::new(stem.to_lowercase());
+    if lower.expose().ends_with("str.") && stem.len() > 4 {
+        return true;
+    }
+    [
+        "straße", "strasse", "platz", "gasse", "weg", "allee", "damm", "ufer", "markt", "chaussee",
+        "steig",
+    ]
+    .iter()
+    .any(|suffix| lower.expose().ends_with(suffix))
+}
+
+// Only a street marker gives ranges and apartment numbers their address
+// meaning. Keep the ordinary house-number test strict for log counters.
+fn house_designator(word: &str) -> bool {
+    if let Some((from, to)) = word.split_once(['-', '–', '‑']) {
+        return house_number(from) && house_number(to);
+    }
+    let mut parts = word.split('/');
+    (1..=3).contains(&parts.clone().count()) && parts.all(house_number)
+}
+
+pub(super) fn name_words(words: &[&str]) -> bool {
+    words.iter().enumerate().all(|(i, &word)| {
+        if i > 0
+            && i + 1 < words.len()
+            && matches!(
+                word,
+                "van"
+                    | "der"
+                    | "von"
+                    | "vom"
+                    | "zu"
+                    | "zur"
+                    | "den"
+                    | "de"
+                    | "di"
+                    | "du"
+                    | "del"
+                    | "da"
+                    | "dos"
+                    | "das"
+                    | "la"
+                    | "le"
+                    | "al"
+                    | "bin"
+            )
+        {
+            return true;
+        }
+        let word = word.trim_end_matches('.');
+        // A decomposed accent belongs to the preceding letter. Inspect
+        // the input in place so replacement keeps the exact UTF-8 bytes.
+        let mut letter = false;
+        starts_with_uppercase(word)
+            && word.chars().all(|c| {
+                if matches!(c, '\u{300}'..='\u{36f}') {
+                    return letter;
+                }
+                letter = c.is_alphabetic();
+                letter || matches!(c, '-' | '\'' | '’')
+            })
+    })
+}
+
+pub(super) fn house_number(word: &str) -> bool {
+    let count = word.bytes().take_while(u8::is_ascii_digit).count();
+    (1..=5).contains(&count)
+        && (word.len() == count
+            || word.len() == count + 1 && word.as_bytes()[count].is_ascii_alphabetic())
 }
 
 /// Collapses runs of whitespace into a single ASCII space `' '`.
@@ -865,7 +920,7 @@ fn is_camel_case_identifier(word: &str) -> bool {
     false
 }
 
-fn has_legal_company_suffix(words: &[&str]) -> bool {
+pub(super) fn has_legal_company_suffix(words: &[&str]) -> bool {
     let Some(&last_raw) = words.last() else {
         return false;
     };
@@ -883,20 +938,29 @@ fn has_legal_company_suffix(words: &[&str]) -> bool {
             | "KGaA"
             | "GbR"
             | "eG"
-            | "K"
-            | "V"
+            | "e.K"
+            | "e.V"
             | "Inc"
             | "Ltd"
             | "LLC"
             | "LLP"
             | "Corp"
             | "PLC"
-            | "L"
-            | "A"
+            | "S.L"
+            | "S.A"
+            | "B.V"
+            | "N.V"
             | "AB"
             | "Oy"
             | "SARL"
             | "Stiftung"
+    )
+}
+
+pub(super) fn salutation(word: &str) -> bool {
+    matches!(
+        word.trim_end_matches('.'),
+        "Herr" | "Herrn" | "Frau" | "Mr" | "Mrs" | "Ms"
     )
 }
 
@@ -947,6 +1011,7 @@ pub(super) fn is_non_entity_german_label(first_word: &str) -> bool {
             | "Prüfe"
             | "Gefunden"
             | "Rückgabe"
+            | "Gültige"
             | "Ungültige"
             | "Leistungszeitraum"
             | "Nettobetrag"

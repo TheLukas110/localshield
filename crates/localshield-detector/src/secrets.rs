@@ -1,5 +1,9 @@
 //! Format-specific credentials take precedence over a wrapping assignment.
-use std::collections::HashSet;
+mod assignment;
+pub use assignment::{
+    credential_field, is_credential_key, is_entry_value_key, is_pair_collection, is_value_key,
+    names_credential,
+};
 
 use localshield_core::{DetectorError, EntityType, SensitiveString};
 use serde::Deserialize;
@@ -204,108 +208,6 @@ fn high_entropy(value: &str) -> bool {
     entropy >= 4.0
 }
 
-// Secret context must match a whole component (including camelCase).
-fn keyword_suffix(key: &str, suffix: &str) -> bool {
-    let cut = key.len().saturating_sub(suffix.len());
-    let (prefix, word) = key.split_at(cut);
-    word.eq_ignore_ascii_case(suffix)
-        && (prefix.is_empty()
-            || prefix.ends_with(['_', '-'])
-            || (prefix.ends_with(|c: char| c.is_ascii_lowercase())
-                && word.starts_with(|c: char| c.is_ascii_uppercase())))
-}
-
-// Return the value without its delimiters and the width of one delimiter.
-fn assignment_value(tail: &str) -> Result<(&str, usize), DetectorError> {
-    let Some(quote @ ('"' | '\'' | '`')) = tail.chars().next() else {
-        return Ok((
-            tail.split(char::is_whitespace).next().unwrap_or_default(),
-            0,
-        ));
-    };
-    let mut escaped = false;
-    for (offset, c) in tail[1..].char_indices() {
-        if c == quote && !escaped {
-            return Ok((&tail[1..1 + offset], 1));
-        }
-        escaped = c == '\\' && !escaped;
-    }
-    Err(failure("unterminated credential assignment"))
-}
-
-fn assignment(
-    scan: &mut Scan<'_>,
-    i: usize,
-    known: &HashSet<(usize, usize)>,
-) -> Result<(), DetectorError> {
-    let before = scan.text[..i].trim_end_matches([' ', '\t', '"', '\'']);
-    let key = before
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
-        .next()
-        .unwrap_or_default();
-    let from = before.len() - key.len();
-    let aws = key.eq_ignore_ascii_case("aws_secret_access_key")
-        || key.eq_ignore_ascii_case("secret_access_key");
-    let env = scan.text.as_bytes()[i] == b'='
-        && ["secret", "token", "password", "api_key", "database_url"]
-            .iter()
-            .any(|suffix| keyword_suffix(key, suffix))
-        && (key.bytes().all(|b| !b.is_ascii_lowercase())
-            || before[..from]
-                .rsplit('\n')
-                .next()
-                .is_some_and(|s| matches!(s.trim(), "" | "export")));
-    let context = [
-        "key",
-        "secret",
-        "password",
-        "token",
-        "credential",
-        "authorization",
-    ]
-    .iter()
-    .any(|suffix| keyword_suffix(key, suffix));
-    if !(aws || env || context) {
-        return Ok(());
-    }
-
-    let mut tail = scan.text[i + 1..].trim_start_matches([' ', '\t']);
-    if key.eq_ignore_ascii_case("authorization")
-        && tail
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case("bearer "))
-    {
-        tail = tail[7..].trim_start_matches([' ', '\t']);
-    }
-    let (value, quote) = assignment_value(tail)?;
-    let start = scan.text.len() - tail.len() + quote;
-    let end = start + value.len();
-    if value.is_empty() || known.contains(&(start, end)) {
-        return Ok(());
-    }
-    if aws {
-        scan.push(EntityType::ApiKey, "secret.aws_secret", start, end, value)?;
-    } else if env {
-        let to = end + quote;
-        scan.push(
-            EntityType::EnvSecret,
-            "secret.env",
-            from,
-            to,
-            &scan.text[from..to],
-        )?;
-    } else if high_entropy(value) {
-        scan.push(
-            EntityType::HighEntropySecret,
-            "secret.entropy",
-            start,
-            end,
-            value,
-        )?;
-    }
-    Ok(())
-}
-
 pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
     let text = scan.text;
     let mut token_end = 0;
@@ -347,8 +249,5 @@ pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
         .iter()
         .map(|f| (f.span.start(), f.span.end()))
         .collect();
-    for (i, _) in text.match_indices(['=', ':']) {
-        assignment(scan, i, &known)?;
-    }
-    Ok(())
+    assignment::scan(scan, &known)
 }

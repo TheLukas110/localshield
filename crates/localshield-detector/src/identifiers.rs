@@ -1,7 +1,7 @@
 //! Candidate extraction is bounded by the longest supported identifier.
 //! Stop at the country-specific IBAN length even if prose immediately follows.
 
-use crate::Scan;
+use crate::{Scan, numbers};
 use localshield_core::{DetectorError, EntityType, SensitiveString};
 
 // SWIFT IBAN Registry, SEPA countries and territories.
@@ -26,18 +26,34 @@ fn iban_len(code: &[u8]) -> Option<usize> {
 }
 
 fn separator(c: char) -> bool {
-    matches!(c, ' ' | '-' | '\t' | '\u{a0}' | '\u{202f}' | '\u{2009}')
+    matches!(
+        c,
+        ' ' | '-' | '‐' | '‑' | '\t' | '\u{a0}' | '\u{202f}' | '\u{2009}'
+    )
 }
 
 fn iban(text: &str, code: &[u8]) -> Option<(usize, SensitiveString)> {
     let len = iban_len(code)?;
     let mut compact = [0; 31];
-    let mut chars = text.char_indices().filter(|&(_, c)| !separator(c));
+    let mut chars = text
+        .char_indices()
+        .filter(|&(_, c)| !separator(c) && !matches!(c, '\r' | '\n'));
     let mut end = 0;
     for (index, slot) in compact[..len].iter_mut().enumerate() {
         let (offset, c) = chars.next()?;
-        let numeric =
-            matches!(index, 2 | 3) || (index >= 4 && matches!(code, b"AT" | b"DE" | b"ES"));
+        // A folded line may continue a complete group of four. Avoid
+        // stitching together separate paragraphs or unrelated prose.
+        let gap = &text[end..offset];
+        if gap.contains(['\n', '\r'])
+            && (index < 4 || index % 4 != 0 || gap.matches('\n').count() != 1)
+        {
+            return None;
+        }
+        // A coincidental MOD-97 match in prose must also fit the numeric
+        // bank identifier. Swiss account fields can contain letters.
+        let numeric = matches!(index, 2 | 3)
+            || index >= 4 && matches!(code, b"AT" | b"DE" | b"ES" | b"SE")
+            || (4..9).contains(&index) && code == b"CH";
         if !c.is_ascii_alphanumeric() || (numeric && !c.is_ascii_digit()) {
             return None;
         }
@@ -227,7 +243,36 @@ fn iban_suffix(before: &str, digits: usize) -> bool {
     false
 }
 
-fn numeric(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
+fn identifier(d: &[u8], raw: &str, before: &str) -> Option<(EntityType, &'static str)> {
+    let n = d.len();
+    Some(match n {
+        // Also recognize nonstandard grouping when DDMM is plausible.
+        // Preserve the usual compact and 4+6 forms for substitute dates.
+        10 if d[0] != 0
+            && (raw.len() == 10
+                || !raw.as_bytes()[4].is_ascii_digit()
+                || (1..=31).contains(&(d[4] * 10 + d[5]))
+                    && (1..=12).contains(&(d[6] * 10 + d[7])))
+            && weighted(d, &[3, 7, 9, 0, 5, 8, 4, 2, 1, 6]) % 11 == u32::from(d[3]) =>
+        {
+            (EntityType::SvnrAt, "at.svnr")
+        }
+        11 if tax_id(d) => (EntityType::SteuerId, "de.tax_id"),
+        13 if d.starts_with(&[7, 5, 6]) && weighted(d, &[1, 3]) % 10 == 0 => {
+            (EntityType::AhvCh, "ch.ahv")
+        }
+        13 if raw.len() == 13 && elster_context(before) => (EntityType::Steuernummer, "de.elster"),
+        13..=19 if !raw.contains('.') && luhn(d) && !iban_suffix(before, n) => {
+            (EntityType::CreditCard, "payment.luhn")
+        }
+        _ => return None,
+    })
+}
+
+fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<(), DetectorError> {
+    if numbers::in_date_run(scan.text, start) {
+        return Ok(());
+    }
     let text = &scan.text[start..];
     if let Some(raw) = tax_number(text) {
         scan.push(
@@ -243,6 +288,11 @@ fn numeric(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
     let mut end = 0;
     for (i, c) in text.char_indices() {
         if c.is_ascii_digit() {
+            // Once a complete identifier has established the column edge,
+            // no later suffix candidate may incorporate the next cell.
+            if i > end && (start + end == *column_end || numbers::date_run(scan.text, start + i)) {
+                break;
+            }
             // Stop before a new compact identifier, or a group that
             // would exceed even the longest supported payment card.
             if n >= 10 && i > end {
@@ -252,6 +302,12 @@ fn numeric(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
                     .take_while(u8::is_ascii_digit)
                     .count();
                 if next_group == 8 || n + next_group > digits.len() {
+                    break;
+                }
+                if numbers::column_break(&text[..end], &text[end..i], &text[i..])
+                    && identifier(&digits[..n], &text[..end], &scan.text[..start]).is_some()
+                {
+                    *column_end = start + end;
                     break;
                 }
             }
@@ -267,34 +323,26 @@ fn numeric(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
     }
     let d = &digits[..n];
     let raw = &text[..end];
-    let kind = match n {
-        10 if d[0] != 0
-            && (end == 10 || !raw.as_bytes()[4].is_ascii_digit())
-            && weighted(d, &[3, 7, 9, 0, 5, 8, 4, 2, 1, 6]) % 11 == u32::from(d[3]) =>
-        {
-            (EntityType::SvnrAt, "at.svnr")
-        }
-        11 if tax_id(d) => (EntityType::SteuerId, "de.tax_id"),
-        13 if d.starts_with(&[7, 5, 6]) && weighted(d, &[1, 3]) % 10 == 0 => {
-            (EntityType::AhvCh, "ch.ahv")
-        }
-        13 if end == 13 && elster_context(&scan.text[..start]) => {
-            (EntityType::Steuernummer, "de.elster")
-        }
-        13..=19 if !raw.contains('.') && luhn(d) && !iban_suffix(&scan.text[..start], n) => {
-            (EntityType::CreditCard, "payment.luhn")
-        }
-        _ => return Ok(()),
+    let Some(kind) = identifier(d, raw, &scan.text[..start]) else {
+        return Ok(());
     };
+    if numbers::radix_literal(scan.text, start, start + end)
+        || kind.0 == EntityType::SvnrAt
+            && raw.contains('.')
+            && crate::contacts::across_oid_arcs(scan.text, start, start + end)
+    {
+        return Ok(());
+    }
     let value: String = d.iter().map(|v| char::from(b'0' + v)).collect();
     scan.push(kind.0, kind.1, start, start + end, value)
 }
 
 pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
     let bytes = scan.text.as_bytes();
+    let mut column_end = 0;
     for (i, &b) in bytes.iter().enumerate() {
         if b.is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
-            numeric(scan, i)?;
+            numeric(scan, i, &mut column_end)?;
         }
         if !b.is_ascii_alphabetic() || i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
             continue;

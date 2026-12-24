@@ -1,7 +1,8 @@
-//! `localshield scan <path>` — offline, plaintext-free dry-run audit of files or directories.
+//! `localshield scan <path>` or `localshield scan -` — offline dry runs for files and UTF-8 snippets.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -9,11 +10,12 @@ use std::time::Instant;
 use localshield_audit::JsonlAuditSink;
 use localshield_core::{
     Action, AuditAction, AuditEvent, AuditFinding, AuditSink, ContentHint, DetectorStage,
-    EntityType, EventId, Gate, PipelineStage, PolicyEngine, ScanInput, SessionId, ShieldError,
-    Span, validate_findings,
+    EntityType, EventId, Gate, PipelineStage, PolicyEngine, ScanInput, SensitiveString, SessionId,
+    ShieldError, Span, validate_findings,
 };
 use localshield_vault::guard_stage;
 use serde::Serialize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::args::{OutputFormat, ScanOptions};
 use crate::now_utc_ms;
@@ -29,6 +31,9 @@ pub struct ScanFinding {
     pub line: usize,
     /// 1-based Unicode scalar column number.
     pub column: usize,
+    /// Zero-based UTF-8 byte range, end exclusive.
+    pub start_byte: usize,
+    pub end_byte: usize,
     /// Classified data gate.
     pub gate: Gate,
     /// Detected entity type tag.
@@ -154,11 +159,44 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Ok(())
 }
 
+// The extra byte distinguishes an input exactly at the limit from a truncated
+// scan. Never report success for a partial snippet or an unreadable stdin.
+fn read_text(
+    reader: impl Read,
+    label: &str,
+    max_bytes: usize,
+) -> Result<Option<SensitiveString>, String> {
+    let mut raw = Zeroizing::new(Vec::new());
+    reader
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("failed to read `{label}`: {}", e.kind()))?;
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "input `{label}` exceeds --max-file-bytes ({max_bytes})"
+        ));
+    }
+    if raw.contains(&0) {
+        return Ok(None);
+    }
+    match String::from_utf8(std::mem::take(&mut *raw)) {
+        Ok(text) => Ok(Some(SensitiveString::new(text))),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            Ok(None)
+        }
+    }
+}
+
 /// Runs the dry-run scan and returns a plaintext-free [`ScanReport`].
 pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
-    let targets = collect_targets(&opts.path)?;
-    let target = opts
-        .path
+    let stdin = opts.path == Path::new("-");
+    let targets = if stdin {
+        vec![opts.path.clone()]
+    } else {
+        collect_targets(&opts.path)?
+    };
+    let target = if stdin { Path::new(".") } else { &opts.path }
         .canonicalize()
         .map_err(|_| "cannot resolve scan target")?;
     let project_dir = if target.is_dir() {
@@ -172,7 +210,11 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let targets = targets
         .into_iter()
         .map(|path| {
-            let label = loaded.path_label(&path)?;
+            let label = if stdin {
+                "<stdin>".to_owned()
+            } else {
+                loaded.path_label(&path)?
+            };
             Ok((path, label))
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -200,40 +242,24 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
     let mut event_seq: u64 = 0;
 
     for (file_path, display) in targets {
-        let meta =
-            fs::metadata(&file_path).map_err(|e| format!("failed to inspect `{display}`: {e}"))?;
-        let file_len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
-        if file_len > opts.max_file_bytes {
-            return Err(format!(
-                "file `{display}` exceeds --max-file-bytes ({} > {})",
-                meta.len(),
-                opts.max_file_bytes
-            ));
-        }
-
-        let raw = fs::read(&file_path).map_err(|e| format!("failed to read `{display}`: {e}"))?;
-        if raw.len() > opts.max_file_bytes {
-            return Err(format!(
-                "file `{display}` exceeds --max-file-bytes ({} > {})",
-                raw.len(),
-                opts.max_file_bytes
-            ));
-        }
-
-        if raw.contains(&0) {
-            report.skipped_binary += 1;
-            report.skipped_binary_files.push(display);
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&raw) else {
-            report.skipped_binary += 1;
-            report.skipped_binary_files.push(display);
-            continue;
+        let input = if stdin {
+            read_text(io::stdin().lock(), &display, opts.max_file_bytes)?
+                .ok_or("stdin must be UTF-8 text without NUL bytes")?
+        } else {
+            let file = fs::File::open(&file_path)
+                .map_err(|e| format!("failed to open `{display}`: {}", e.kind()))?;
+            let Some(text) = read_text(file, &display, opts.max_file_bytes)? else {
+                report.skipped_binary += 1;
+                report.skipped_binary_files.push(display);
+                continue;
+            };
+            text
         };
+        let text = input.expose();
 
         report.files_scanned += 1;
         let gate = opts.gate.unwrap_or_else(|| classify_file_gate(&file_path));
-        let hint = classify_file_hint(&file_path);
+        let hint = opts.hint.unwrap_or_else(|| classify_file_hint(&file_path));
         let started = Instant::now();
 
         let scan_input = ScanInput::new(text, gate).with_hint(hint);
@@ -307,6 +333,8 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 file: display.clone(),
                 line,
                 column,
+                start_byte: finding.span.start(),
+                end_byte: finding.span.end(),
                 gate,
                 entity_type: finding.entity_type.tag().to_owned(),
                 rule_id: finding.rule_id.as_str().to_owned(),

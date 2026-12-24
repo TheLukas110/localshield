@@ -57,6 +57,16 @@ wertet Regel-ID vor Tor/Entity vor Entity vor Kategorie-Default aus und berücks
 ihre expliziten Allowlists. Wörterbucheinträge haben die Regel-ID `dictionary.customer`.
 Es gibt keinen Schalter zum Überspringen eines Daten-Tores.
 
+### Zugangsdaten in Ausschnitten
+
+Stufe 1 prüft auch Werte in Mehrfachzuweisungen, benannten JSON-Paaren,
+YAML-Skalaren, einfachen Markup- und Kommandozeilen sowie SQL- und CSV-Exporten
+mit benannten Spalten. Eine vollständig zitierte Referenz wie
+`"{{ vault_db_password }}"` in einem einzelnen YAML-Feld gilt als Vorlage.
+In reinem YAML könnte sie ein wörtlicher Wert sein. Ein fester Zusatz
+oder Rückfallwert wird weiterhin geprüft. Der Scanner wertet keine Vorlagen
+oder Programme aus. [Prüfumfang und Grenzen](../Astra6.3Report.md)
+
 ### Lokale Namenserkennung
 
 Stufe 2 läuft standardmäßig offline auf der CPU. Sie erkennt Personen (`PERSON`,
@@ -77,6 +87,14 @@ min_ner_confidence_bp = 5800
 `max_seq_len` begrenzt das Fenster pro Inferenz auf 16 bis 1024 Tokens. Mit
 `code_awareness` schont der Filter Bezeichner, Syntax und bekannte Technikbegriffe.
 Er prüft Kommentare und Zeichenketten mit mindestens 8000 Basispunkten Konfidenz.
+Für kurze Werte berücksichtigt er zusätzlich die Feldstruktur. Ein ausdrückliches
+Kontaktfeld mit passendem Namen, eine Firma mit Rechtsform oder eine Straße mit
+Hausnummer können dadurch auch ohne vollständige Modellvorhersage erkannt werden.
+Diese Regel verwendet einen festen Wert von 8000 Basispunkten. Er gibt die
+Regelbewertung an. Eine höhere Schwelle in `min_ner_confidence_bp` erfordert
+einen entsprechend sicheren Modelltreffer. `--no-ner` deaktiviert auch diese
+ergänzende Erkennung. [Beispiele und Tests](../testdata/code-safety/README.md)
+
 `[policy].tech_terms` ersetzt bei aktiver Technik-Allowlist die mitgelieferte Liste.
 `allowlist_tech_terms = false` schaltet diese Liste aus.
 
@@ -127,6 +145,16 @@ findings and their policy actions. Dictionary terms are also masked in displayed
 rule ID. The `[policy]` keys and action names are listed in the German section above.
 No gate can be disabled through the configuration.
 
+### Credentials in snippets
+
+Stage 1 also checks values in parallel assignments, named JSON pairs,
+YAML scalars, simple markup and command lines, and SQL and CSV exports
+with explicit columns. It treats a complete quoted reference such as
+`"{{ vault_db_password }}"` in an isolated YAML field as a template.
+Plain YAML may treat it as a literal. Static additions and fallback values
+are still checked. The scanner never evaluates templates or programs.
+[Coverage and limitations](../Astra6.3Report.md#english-summary)
+
 ### Local named entity recognition
 
 Stage 2 runs offline on the CPU by default. It detects people (`PERSON`, `ner.person`),
@@ -137,7 +165,15 @@ blocks forwarding with HTTP 503.
 The TOML example above shows the defaults. `[ner].max_seq_len` allows 16 to 1024
 tokens per inference window. With `code_awareness` enabled, the filter protects
 identifiers, syntax and known technical terms. It scans comments and string literals
-with a confidence threshold of at least 8000 basis points. `[policy].tech_terms`
+with a confidence threshold of at least 8000 basis points. For short values,
+an explicit contact label and a matching name, a company with a legal suffix
+or a street with a house number can also trigger a finding independently of
+a full model prediction. This rule uses a fixed score of 8000 basis points.
+Raising `min_ner_confidence_bp` above 8000 requires a model finding that meets
+the higher threshold. `--no-ner` also disables this additional recognition.
+[Examples and tests](../testdata/code-safety/README.md)
+
+`[policy].tech_terms`
 replaces the built-in list when enabled. `allowlist_tech_terms = false` disables the list.
 
 For `start`, `scan`, `mcp-wrap` and `mcp-proxy`, `--no-ner` skips model loading.

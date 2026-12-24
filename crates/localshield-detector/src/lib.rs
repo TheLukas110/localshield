@@ -6,9 +6,17 @@ mod dictionary;
 pub mod ner;
 
 pub use dictionary::DictionaryDetector;
-pub use ner::{BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, Stage2NerDetector};
+pub use ner::{
+    BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, Stage2NerDetector, is_address_key,
+    is_contact_key, is_ui_label,
+};
 mod identifiers;
+mod numbers;
 mod secrets;
+pub use secrets::{
+    credential_field, is_credential_key, is_entry_value_key, is_pair_collection, is_value_key,
+    names_credential,
+};
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -70,6 +78,7 @@ impl Detector for Stage1Detector {
         secrets::scan(&mut scan)?;
         identifiers::scan(&mut scan)?;
         contacts::scan(&mut scan, self.ip_mode)?;
+        numbers::filter_source_literals(&mut scan);
         validate_findings(self, input, &scan.findings)?;
         // An allowed container must not hide a different, nested secret.
         scan.findings.retain(|f| {

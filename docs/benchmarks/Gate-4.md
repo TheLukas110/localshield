@@ -2,10 +2,12 @@
 
 2026-12-22 · [ANLEITUNG.md, §5](../../ANLEITUNG.md) · Linux x86_64 · CPU · offline
 
+> **Nachprüfung vom 24.12.2026** · Die gemeldeten 15 Fehlblockaden sind behoben. Die folgenden Tabellen dokumentieren den ursprünglichen Stand. [Ergebnisse und Grenzen / Follow-up results and limits](Gate-4-code-safety.md) · [Testanleitung / How to reproduce](../../testdata/code-safety/README.md)
+
 | Entscheidung | Ergebnis | Begründung |
 |---|---|---|
 | Vor Phase 2, rückblickend auf `9ef5eb4` | **No-Go** | Die CLI und der HTTP-Proxy blockieren normale Rust-Syntax. Der Projektverantwortliche hat beide bisher nicht im Alltag eingesetzt. |
-| Vor Phase 3, aktueller Arbeitsstand mit P2.1–P2.4 | **No-Go** | Dieselben Sperren bestehen weiter. Die Namenserkennung verändert zusätzlich harmlose Texte und Code. Wiederholte Nutzung an echten Aufgaben und Testerfeedback fehlen. |
+| Vor Phase 3, Stand vom 22.12.2026 mit P2.1–P2.4 | **No-Go** | Dieselben Sperren bestehen weiter. Die Namenserkennung verändert zusätzlich harmlose Texte und Code. Wiederholte Nutzung an echten Aufgaben und Testerfeedback fehlen. |
 
 Die Phase-2-Arbeiten bleiben erhalten. Vor dem Start der Desktop-App sollte der
 Kern die folgenden Fälle bestehen und sich anschließend im Alltag bewähren.
@@ -42,8 +44,8 @@ für drei aufeinanderfolgende Codex-Aufrufe.
 | 232–233 erneut | Der Kontrolllauf gelingt ohne Proxy-Neustart. |
 
 Zeile 234 enthält die Felddeklaration `key: Option<KeyOrIdx<'de>>,`.
-Die [Zuweisungsprüfung](../../crates/localshield-detector/src/secrets.rs#L236)
-wertet den Typ hinter dem Doppelpunkt als möglichen Schlüsselwert.
+Die damalige Zuweisungsprüfung wertete den Typ hinter dem Doppelpunkt als möglichen Schlüsselwert.
+Die [aktuelle Prüfung](../../crates/localshield-detector/src/secrets/assignment.rs) unterscheidet Deklarationen und Werte.
 `secret.entropy` löst die Sperre aus. Bei `TOKEN =>` in einem Rust-`match`
 behandelt `secret.env` das Gleichheitszeichen des Pfeils als Zuweisung.
 
@@ -112,8 +114,8 @@ Bericht über dieses Verzeichnis.
 ## Lokale Reproduktion / Local reproduction
 
 Mit vorbereitetem Cargo- und ONNX-Cache im jeweiligen Stand ausführen.
-Die zwei synthetischen Rust-Fragmente führen derzeit zu Exit 1 und zwei
-`block`-Funden. Nach einer Korrektur sollten beide ohne Fund passieren.
+Die zwei synthetischen Rust-Fragmente führten am 22.12. zu Exit 1 und zwei
+`block`-Funden. In der Nachprüfung passieren beide ohne Fund mit Exit 0.
 
 ```sh
 cargo build --release --locked --offline -p localshield-cli
@@ -136,7 +138,7 @@ RUST
 
 ## English
 
-**No-Go for both decisions.** The Phase 1 commit and the current Phase 2 workspace
+**No-Go for both decisions on 22 December.** The Phase 1 commit and the Phase 2 workspace at that time
 blocked 15 harmless Rust source lines on all three HTTP routes. A real Codex CLI
 file read reproduced the failure against a scripted local upstream. All 30 IBAN
 round trips and three synthetic secret blocks per build behaved as expected.
@@ -145,6 +147,7 @@ as false positives. The remaining ten block findings are unclassified.
 
 The project owner reported no day-to-day use or tester feedback yet. The local
 checks cover neither live providers nor sustained use. Keep the existing Phase 2
-work, address the false positives with regression tests and collect evidence of
-repeated use before starting the desktop app. The reproduction above currently
-exits with status 1 and reports two blocks on harmless Rust fragments.
+work and collect evidence of repeated use before starting the desktop app.
+The reproduction above originally exited with status 1 and reported two blocks
+on harmless Rust fragments. The [24 December follow-up](Gate-4-code-safety.md)
+passes both fragments with exit 0.

@@ -1,0 +1,39 @@
+{
+  "fixture": "Gate 4. Code-only reproductions. All added data is synthetic. No real credentials or PII.",
+  "blocked": {
+    "axum-0.8.9/extract/path/de.rs:234": "    key: Option<KeyOrIdx<'de>>,",
+    "axum-0.8.9/extract/path/de.rs:341": "    key: Option<KeyOrIdx<'de>>,",
+    "axum-0.8.9/extract/path/de.rs:442": "            key: Option<KeyOrIdx<'de>>,",
+    "reqwest-0.12.28/async_impl/request.rs:589": "        let password = url.password().and_then(|pass| {",
+    "reqwest-0.12.28/proxy.rs:750": "            let decoded_password = percent_decode(pwd.as_bytes()).decode_utf8_lossy();",
+    "reqwest-0.12.28/tls.rs:99": "        key: rustls_pki_types::PrivateKeyDer<'static>,",
+    "serde_json-1.0.157/ser.rs:375": "            crate::number::TOKEN => Ok(Compound::Number { ser: self }),",
+    "serde_json-1.0.157/ser.rs:377": "            crate::raw::TOKEN => Ok(Compound::RawValue { ser: self }),",
+    "serde_json-1.0.157/value/de.rs:1363": "            crate::number::TOKEN => Ok(KeyClass::Number),",
+    "serde_json-1.0.157/value/de.rs:1365": "            crate::raw::TOKEN => Ok(KeyClass::RawValue),",
+    "serde_json-1.0.157/value/de.rs:1377": "            crate::number::TOKEN => Ok(KeyClass::Number),",
+    "serde_json-1.0.157/value/de.rs:1379": "            crate::raw::TOKEN => Ok(KeyClass::RawValue),",
+    "serde_json-1.0.157/value/ser.rs:274": "            crate::number::TOKEN => Ok(SerializeMap::Number { out_value: None }),",
+    "serde_json-1.0.157/value/ser.rs:276": "            crate::raw::TOKEN => Ok(SerializeMap::RawValue { out_value: None }),",
+    "serde_json-1.0.157/value/ser.rs:407": "                *next_key = Some(tri!(key.serialize(MapKeySerializer)));"
+  },
+  "modified": {
+    "imports": "    de::{self, DeserializeSeed, EnumAccess, Error, MapAccess, SeqAccess, VariantAccess, Visitor},",
+    "arch": "use core::arch::x86_64::*;",
+    "hex": "/// buf.put_int(0x0504010203, 3);",
+    "hex-le": "/// buf.put_int_le(0x0504010203, 3);",
+    "docs": "sending a response. This is generally not desirable so axum makes sure you",
+    "signature": "/// # impl Ipv4Addr { fn new(o1: u8, o2: u8, o3: u8, o4: u8) -> Self { Self } }",
+    "date-sequence": "assert_eq!(dates, \"tuple: 2023-01-01 2023-01-02 2023-01-03\");",
+    "inline-tuple": "- `(StatusCode, T1, .., Tn, impl IntoResponse)` where `T1` to `Tn` all implement `IntoResponseParts`.",
+    "owner": "/// object are dropped. The owner will then be responsible for dropping the",
+    "index": "// The 0-index of the large powers is `2^0`, which is 1, so we want",
+    "transport": "/// Connect over a local transport: Unix Domain Socket (on Unix) or Windows Named Pipe (on Windows).",
+    "attribute": "//! add `tracing` spans to functions. A function annotated with `#[instrument]`",
+    "typed-bytes": "/// assert_eq!(&buf[..], &[0x1, 0x1, 0x3, 0x3]);",
+    "ipv4-doc": "/// encapsulated within square brackets, an IPv4 address in dotted- decimal",
+    "it-is": "/// only to the next outbound client on the response chain. It is",
+    "drain": "// When the Drain is first created, it shortens the length of",
+    "parameters": "fn new(o1: u8, o2: u8, o3: u8, o4: u8) -> Self { Self }"
+  }
+}

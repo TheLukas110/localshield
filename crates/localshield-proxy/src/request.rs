@@ -5,7 +5,13 @@ use std::ops::Range;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use localshield_core::placeholder::find_placeholders;
-use localshield_core::{EntityCategory, Gate, Placeholder, ScanInput, SensitiveString, VaultError};
+use localshield_core::{
+    Action, EntityCategory, EntityType, Gate, Placeholder, ScanInput, SensitiveString, VaultError,
+};
+use localshield_detector::{
+    credential_field, is_address_key, is_contact_key, is_credential_key, is_entry_value_key,
+    is_pair_collection, is_ui_label, is_value_key, names_credential,
+};
 use localshield_streaming::Protocol;
 use localshield_vault::PipelineRequest;
 use serde::de::IgnoredAny;
@@ -372,32 +378,6 @@ fn token_key(raw: &str) -> (usize, usize) {
     (raw.as_ptr() as usize, raw.len())
 }
 
-fn keyword_suffix(key: &str, suffix: &str) -> bool {
-    if key.len() < suffix.len() || !key.is_char_boundary(key.len() - suffix.len()) {
-        return false;
-    }
-    let (prefix, word) = key.split_at(key.len() - suffix.len());
-    word.eq_ignore_ascii_case(suffix)
-        && (prefix.is_empty()
-            || prefix.ends_with(['_', '-'])
-            || (prefix.ends_with(|c: char| c.is_ascii_lowercase())
-                && word.starts_with(|c: char| c.is_ascii_uppercase())))
-}
-
-fn is_credential_key(key: &str) -> bool {
-    [
-        "key",
-        "secret",
-        "token",
-        "password",
-        "credential",
-        "authorization",
-        "database_url",
-    ]
-    .iter()
-    .any(|suffix| keyword_suffix(key, suffix))
-}
-
 enum ToolTextKind<'a> {
     SingleJson(Node<'a>),
     JsonLines(Vec<(Range<usize>, &'a str, Node<'a>)>),
@@ -544,13 +524,39 @@ impl Pass<'_> {
     }
 
     fn walk(&mut self, node: &Node<'_>, scope: Scope, edits: &mut Edits<'_>) -> Result<()> {
+        self.walk_field(node, scope, edits, None)
+    }
+
+    // A header or parameter pair binds only its own second member.
+    // Other shapes still pass through the ordinary recursive scanner.
+    fn walk_pair(&mut self, entry: &Node<'_>, scope: Scope, edits: &mut Edits<'_>) -> Result<()> {
+        if let Node::Array(pair) = entry {
+            if let [label @ Node::Text(_, name), data] = pair.as_slice() {
+                if names_credential("name", name.expose()) {
+                    self.walk(label, scope, edits)?;
+                    return self.walk_field(data, scope, edits, credential_field(name.expose()));
+                }
+            }
+        }
+        self.walk(entry, scope, edits)
+    }
+
+    // An array does not change the meaning of its elements. Explicit value
+    // wrappers keep the enclosing label, unlike schema keys such as "type".
+    fn walk_field(
+        &mut self,
+        node: &Node<'_>,
+        scope: Scope,
+        edits: &mut Edits<'_>,
+        field: Option<&str>,
+    ) -> Result<()> {
         if matches!(scope, Scope::Function) {
             node.require("arguments")?.text()?;
         }
         match node {
             Node::Array(items) => {
                 for item in items {
-                    self.walk(item, scope, edits)?;
+                    self.walk_field(item, scope, edits, field)?;
                 }
             }
             Node::Object(fields) => {
@@ -558,26 +564,76 @@ impl Pass<'_> {
                 if matches!(scope, Scope::Function) {
                     node.require("arguments")?.text()?;
                 }
+                // JSON object order is immaterial. A named environment
+                // variable or header supplies context only to its own slots.
+                let entry = fields.iter().find_map(|(key, value)| match value {
+                    Node::Text(_, label) if names_credential(key.expose(), label.expose()) => {
+                        credential_field(label.expose())
+                    }
+                    _ => None,
+                });
+                let ui_action = matches!(node.get("kind"), Some(Node::Text(_, kind)) if kind.expose() == "ui_action");
                 for (key, value) in fields {
                     let key = key.expose();
                     let child = scope.child(key, value)?;
                     self.structural(key, child.gate())?;
-                    if matches!(
+                    // A decoded credential key or explicit personal field can
+                    // appear at any gate, including defaults in tool schemas.
+                    // Only treat the ambiguous "name" as a person in payloads
+                    // where it is not also a protocol-level identifier.
+                    let payload = matches!(
                         scope,
                         Scope::Data(Gate::McpToolArgs | Gate::ToolResult)
                             | Scope::Payload(_)
                             | Scope::Embedded(_)
-                    ) {
-                        if let Some(redacted) = self.credential(key, value, child.gate())? {
-                            edits.replace(value, redacted.expose())?;
+                    );
+                    let ui_label = ui_action
+                        && key.eq_ignore_ascii_case("name")
+                        && matches!(value, Node::Text(_, text) if is_ui_label(text.expose()));
+                    let label = if let Some(name) = credential_field(key) {
+                        Some(name)
+                    } else if is_address_key(key)
+                        || is_contact_key(key)
+                            && !ui_label
+                            && (payload || !key.eq_ignore_ascii_case("name"))
+                    {
+                        Some(key)
+                    } else if is_entry_value_key(key) {
+                        entry.or(field)
+                    } else if is_value_key(key) {
+                        field
+                    } else {
+                        None
+                    };
+                    if let Node::Array(entries) = value {
+                        if is_pair_collection(key) && label.is_none() {
+                            for entry in entries {
+                                self.walk_pair(entry, child, edits)?;
+                            }
                             continue;
                         }
                     }
-                    self.walk(value, child, edits)?;
+                    self.walk_field(value, child, edits, label)?;
                 }
             }
-            Node::Literal(raw) => self.structural(raw, scope.gate())?,
+            Node::Literal(raw) => {
+                if let Some(key) = field
+                    .filter(|s| is_credential_key(s) && !matches!(*raw, "false" | "true" | "null"))
+                {
+                    let assignment = SensitiveString::new(format!("{key}={raw}"));
+                    self.structural(assignment.expose(), scope.gate())?;
+                }
+                self.structural(raw, scope.gate())?;
+            }
             Node::Text(raw_token, text) => {
+                if let Some(key) = field {
+                    if let Some(redacted) =
+                        self.contextual_value(key, raw_token, text.expose(), scope.gate())?
+                    {
+                        edits.replace(node, redacted.expose())?;
+                        return Ok(());
+                    }
+                }
                 let value = text.expose();
                 if matches!(scope, Scope::Arguments) {
                     if self.phase == Phase::Redact
@@ -672,22 +728,19 @@ impl Pass<'_> {
         Ok(())
     }
 
-    // Keep contextual credential detectors effective for split JSON key/value pairs
+    // Keep contextual detectors effective for split JSON key/value pairs
     // without leaking prefixes on mixed values or corrupting `<TYPE_N>` placeholders
     // in multi-turn history.
-    fn credential(
+    fn contextual_value(
         &mut self,
         key: &str,
-        node: &Node<'_>,
+        raw_token: &str,
+        raw_val: &str,
         gate: Gate,
     ) -> Result<Option<SensitiveString>> {
-        let Node::Text(raw_token, value) = node else {
-            return Ok(None);
-        };
-        if !is_credential_key(key) || matches!(self.phase, Phase::Reserve) {
+        if matches!(self.phase, Phase::Reserve) {
             return Ok(None);
         }
-        let raw_val = value.expose();
         if Placeholder::parse(raw_val.trim()).is_ok() {
             return Ok(None);
         }
@@ -695,6 +748,9 @@ impl Pass<'_> {
             return Ok(None);
         }
 
+        if is_contact_key(key) || is_address_key(key) {
+            return self.contact_value(key, raw_token, raw_val, gate);
+        }
         let quoted =
             SensitiveString::from(serde_json::to_string(raw_val).map_err(|_| malformed())?);
         let assignment = SensitiveString::new(format!("{key}={}", quoted.expose()));
@@ -703,56 +759,128 @@ impl Pass<'_> {
             .pipeline
             .inspect(&self.pipeline_request(assignment.expose(), gate))?;
 
-        let contextual_secret = decided.into_iter().find_map(|(finding, action)| {
-            (finding.entity_type.category() == EntityCategory::Secret)
-                .then(|| action.reversibility().map(|rev| (finding, rev)))
-                .flatten()
-        });
+        let contextual = decided
+            .iter()
+            .find(|(finding, _)| finding.entity_type.category() == EntityCategory::Secret);
 
         if self.phase == Phase::Verify {
-            return if contextual_secret.is_some() {
+            return if contextual.is_some() {
                 Err(malformed())
             } else {
                 Ok(None)
             };
         }
         if self.phase == Phase::Preflight {
-            if contextual_secret.is_some() {
+            if contextual.is_some() {
                 self.dirty_tokens.insert(token_key(raw_token));
             }
             return Ok(None);
         }
 
-        let Some((finding, reversibility)) = contextual_secret else {
+        let Some((finding, _)) = contextual else {
             return Ok(None);
         };
 
-        // Only defer to `walk` when a standalone secret finding already covers 100%
-        // of `raw_val` (e.g. `{"api_key": "sk-proj-..."}` -> `<API_KEY_1>`). If an
-        // embedded token only covers part of `raw_val`, redact the entire value so
-        // surrounding password text can never leak in plaintext.
-        let standalone_covers_whole_value = self
+        // A field-level secret can cover a stricter finding in the decoded
+        // text. Keep the strongest action across both views of the value.
+        let standalone = self
             .session
             .pipeline
-            .inspect(&self.pipeline_request(raw_val, gate))?
+            .inspect(&self.pipeline_request(raw_val, gate))?;
+        let strictest = decided
             .iter()
-            .any(|(f, a)| {
-                f.entity_type.category() == EntityCategory::Secret
-                    && a.reversibility().is_some()
-                    && f.span.start() == 0
-                    && f.span.end() == raw_val.len()
-            });
-        if standalone_covers_whole_value {
+            .chain(&standalone)
+            .map(|(_, action)| *action)
+            .max()
+            .ok_or_else(malformed)?;
+        let reversibility = strictest.reversibility().ok_or_else(malformed)?;
+        // Prefer a more specific standalone rule only if it protects the
+        // entire field with the same strength.
+        if standalone.iter().any(|(f, action)| {
+            *action == strictest
+                && f.entity_type.category() == EntityCategory::Secret
+                && f.span.start() == 0
+                && f.span.end() == raw_val.len()
+        }) {
             return Ok(None);
         }
 
         let placeholder = self.session.pipeline.redact_whole_value(
             &self.pipeline_request(raw_val, gate),
-            finding.entity_type,
+            finding.entity_type.clone(),
             finding.stage,
             reversibility,
         )?;
         *self.redacted_any = true;
         Ok(Some(SensitiveString::from(placeholder.to_string())))
+    }
+
+    // A name or address can share a field with a second value, e.g. a
+    // mail address or a one-way credential. Run the normal pipeline over
+    // the complete field, removing only the synthetic label afterwards.
+    fn contact_value(
+        &mut self,
+        key: &str,
+        raw_token: &str,
+        value: &str,
+        gate: Gate,
+    ) -> Result<Option<SensitiveString>> {
+        if value.len() > 256
+            || !value.contains(char::is_whitespace)
+            || value.trim_start().starts_with(['{', '[', '"'])
+        {
+            return Ok(None);
+        }
+        let labeled = SensitiveString::new(format!("{key}: {value}"));
+        let text = labeled.expose();
+        let offset = text.len() - value.len();
+        let pipeline = &self.session.pipeline;
+        let contextual = pipeline.inspect(&self.pipeline_request(text, gate))?;
+        if !contextual.iter().any(|(f, _)| {
+            f.span.start() == text.len() - value.trim_start().len()
+                && matches!(
+                    f.entity_type,
+                    EntityType::Person | EntityType::Organization | EntityType::Location
+                )
+        }) {
+            return Ok(None);
+        }
+        if self.phase == Phase::Verify {
+            if contextual.iter().any(|(f, a)| {
+                f.entity_type.category() == EntityCategory::Secret || *a == Action::RedactOneWay
+            }) {
+                return Err(malformed());
+            }
+            return Ok(None);
+        }
+
+        // Adding a field label must never omit an independent finding
+        // or lower its required protection. Check this before any mutation.
+        let standalone = pipeline.inspect(&self.pipeline_request(value, gate))?;
+        if standalone.iter().any(|(f, a)| {
+            !contextual.iter().any(|(other, action)| {
+                other.span.start() <= offset + f.span.start()
+                    && other.span.end() >= offset + f.span.end()
+                    && (*a != Action::RedactOneWay || *action == Action::RedactOneWay)
+                    && (f.entity_type.category() != EntityCategory::Secret
+                        || other.entity_type.category() == EntityCategory::Secret)
+            })
+        }) || contextual.iter().any(|(f, _)| f.span.start() < offset)
+        {
+            return Err(malformed());
+        }
+        if self.phase == Phase::Preflight {
+            self.dirty_tokens.insert(token_key(raw_token));
+            return Ok(None);
+        }
+        let replaced = pipeline
+            .redact_if_needed(&self.pipeline_request(text, gate))?
+            .ok_or_else(malformed)?;
+        let output = replaced
+            .expose()
+            .strip_prefix(&text[..offset])
+            .ok_or_else(malformed)?;
+        *self.redacted_any = true;
+        Ok(Some(SensitiveString::from(output)))
     }
 }
