@@ -65,7 +65,7 @@ fn accessor(expr: &str) -> Option<&str> {
     let quote = rest.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
     let (label, rest) = rest[1..].split_once(quote)?;
     let valid = match call {
-        "os.environ" | "process.env" | "ENV" if bracket => ident(label),
+        "os.environ" | "process.env" | "ENV" | "$_ENV" | "$_SERVER" if bracket => ident(label),
         "request.headers" | "req.headers" | "headers" if bracket => header(label),
         "data" | "config" | "settings" | "request.body" | "response.data" | "req.body"
             if bracket =>
@@ -75,7 +75,9 @@ fn accessor(expr: &str) -> Option<&str> {
         _ if bracket => false,
         "os.getenv" | "os.Getenv" | "getenv" | "std::env::var" | "env::var"
         | "std::env::var_os" | "env::var_os" | "env!" | "option_env!" | "System.getenv"
-        | "os.environ.get" | "ENV.fetch" | "Deno.env.get" => ident(label),
+        | "os.environ.get" | "ENV.fetch" | "Deno.env.get" | "sys.env" | "sys.env.get" => {
+            ident(label)
+        }
         "System.getProperty" | "properties.getProperty" => reference(label),
         "request.headers.get"
         | "request.Header.Get"
@@ -85,6 +87,11 @@ fn accessor(expr: &str) -> Option<&str> {
         | "req.get"
         | "req.header"
         | "request.getHeader" => header(label),
+        "config.GetValue<string>"
+        | "configuration.GetValue<string>"
+        | "settings.GetValue<string>" => {
+            label.split([':', '.']).all(ident) && super::is_credential_key(label)
+        }
         "localStorage.getItem"
         | "sessionStorage.getItem"
         | "storage.read"
@@ -102,6 +109,8 @@ fn accessor(expr: &str) -> Option<&str> {
         "getpass"
         | "getpass.getpass"
         | "input"
+        | "prompt"
+        | "window.prompt"
         | "read_password"
         | "stdin.read_password"
         | "prompt_password" => prompt(label),
@@ -230,12 +239,22 @@ fn suffix(mut rest: &str) -> bool {
 }
 
 pub(super) fn read(expr: &str) -> bool {
-    if let Some(name) = expr
+    if let Some(inner) = expr
         .strip_prefix("${{")
         .and_then(|v| v.strip_suffix("}}"))
-        .and_then(|v| v.trim().strip_prefix("secrets."))
+        .map(str::trim)
     {
-        return ident(name);
+        if inner == "github.token" {
+            return true;
+        }
+        if let Some(name) = inner
+            .strip_prefix("secrets.")
+            .or_else(|| inner.strip_prefix("vars."))
+            .or_else(|| inner.strip_prefix("inputs."))
+            .or_else(|| inner.strip_prefix("env."))
+        {
+            return ident(name);
+        }
     }
     let expr = expr.strip_prefix("await ").unwrap_or(expr);
     let expr = expr

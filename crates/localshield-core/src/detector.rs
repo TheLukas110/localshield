@@ -20,6 +20,18 @@ pub enum ContentHint {
     Structured,
 }
 
+/// Meaning of one complete decoded scalar. Never inherited by nested
+/// values. Detectors must still validate the value and scan all its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalarKind {
+    /// Unix time as an integer.
+    Timestamp,
+    /// Byte count or capacity as an integer.
+    Size,
+    /// Four-component software version.
+    Version,
+}
+
 /// One text fragment to scan, tagged with its data gate.
 ///
 /// `Debug` prints only the length of `text`, never its content.
@@ -31,6 +43,8 @@ pub struct ScanInput<'a> {
     pub gate: Gate,
     /// Content hint.
     pub hint: ContentHint,
+    /// Optional context from the immediate field of a parsed scalar.
+    pub scalar: Option<ScalarKind>,
 }
 
 impl<'a> ScanInput<'a> {
@@ -40,6 +54,7 @@ impl<'a> ScanInput<'a> {
             text,
             gate,
             hint: ContentHint::Unknown,
+            scalar: None,
         }
     }
 

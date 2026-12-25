@@ -18,7 +18,7 @@ mod proto;
 pub mod sha256;
 pub mod tokenizer;
 mod values;
-pub use values::{is_address_key, is_contact_key, is_ui_label};
+pub use values::{is_address_key, is_contact_key, is_ui_kind, is_ui_label};
 
 #[cfg(test)]
 pub(crate) mod model_builder;
@@ -643,6 +643,7 @@ fn repair_boundaries(text: &str, preds: &mut [WordPred], tech_terms: &BTreeSet<S
         if matches!(
             suffix,
             "GmbH"
+                | "GesmbH"
                 | "AG"
                 | "KG"
                 | "OHG"
@@ -650,10 +651,14 @@ fn repair_boundaries(text: &str, preds: &mut [WordPred], tech_terms: &BTreeSet<S
                 | "GbR"
                 | "Inc"
                 | "Ltd"
+                | "Limited"
                 | "Corp"
                 | "LLC"
                 | "LLP"
                 | "PLC"
+                | "Sàrl"
+                | "SàRL"
+                | "Sarl"
         ) && matches!(
             last.label,
             BioLabel::Inside(EntityType::Organization) | BioLabel::Begin(EntityType::Organization)
@@ -954,6 +959,11 @@ fn finalize_candidate(
     let byte_end = trimmed_slice[trimmed_slice.len() - 1].byte_end;
     let byte_end = if config.code_awareness && entity_type == EntityType::Location {
         values::address_end(text, byte_start, byte_end)
+    } else if config.code_awareness
+        && entity_type == EntityType::Organization
+        && text[byte_end..].starts_with(" (haftungsbeschränkt)")
+    {
+        byte_end + " (haftungsbeschränkt)".len()
     } else {
         byte_end
     };

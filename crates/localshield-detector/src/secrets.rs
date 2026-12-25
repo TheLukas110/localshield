@@ -1,8 +1,8 @@
 //! Format-specific credentials take precedence over a wrapping assignment.
 mod assignment;
 pub use assignment::{
-    credential_field, is_credential_key, is_entry_value_key, is_pair_collection, is_value_key,
-    names_credential,
+    cli_flag_key, credential_field, is_auth_container_key, is_credential_key, is_entry_value_key,
+    is_login_key, is_pair_collection, is_tokenizer_sentinel, is_value_key, names_credential,
 };
 
 use localshield_core::{DetectorError, EntityType, SensitiveString};
@@ -35,6 +35,14 @@ fn api_key(text: &str) -> Option<(&'static str, usize)> {
     .find(|(prefix, _)| text.starts_with(prefix))?;
     let suffix = &text.as_bytes()[prefix.len()..];
     let len = suffix.iter().take_while(|b| token_byte(b)).count();
+    let has_upper_or_digit = suffix[..len]
+        .iter()
+        .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    let kebab_or_snake_words = !has_upper_or_digit
+        && suffix[..len].iter().any(|b| matches!(b, b'-' | b'_'))
+        && suffix[..len]
+            .split(|b| matches!(b, b'-' | b'_'))
+            .all(|seg| !seg.is_empty());
     let valid = match prefix {
         "AKIA" | "ASIA" => {
             len == 16
@@ -43,7 +51,7 @@ fn api_key(text: &str) -> Option<(&'static str, usize)> {
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         }
         "AIza" => len == 35,
-        _ => len >= 16,
+        _ => len >= 16 && !kebab_or_snake_words,
     };
     valid.then_some((rule, prefix.len() + len))
 }
@@ -139,6 +147,94 @@ fn private_key(text: &str) -> Result<Option<usize>, DetectorError> {
     Ok(Some(text.len() - rest.len() + end + footer.len()))
 }
 
+fn symbolic_uri_password(
+    text: &str,
+    scheme_start: usize,
+    pass: &str,
+    enclosing: Option<char>,
+) -> bool {
+    let dotted_ident = |s: &str| {
+        !s.is_empty()
+            && s.split('.').all(|seg| {
+                seg.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                    && seg.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            })
+    };
+    let before = &text[..scheme_start];
+    // JS template literal: `https://${user}:${pass}@${host}/`
+    if enclosing == Some('`')
+        && before.strip_suffix('`').is_some_and(|s| {
+            let head = s.trim_end();
+            head.ends_with('=') && !head.ends_with(":=")
+        })
+    {
+        if let Some(inner) = pass.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            return dotted_ident(inner);
+        }
+    }
+    // Python f-string: f"https://{user}:{password}@{host}/"
+    if matches!(enclosing, Some('"' | '\''))
+        && before
+            .strip_suffix(['"', '\''])
+            .is_some_and(|p| p.ends_with(['f', 'F']))
+    {
+        if let Some(inner) = pass.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            let expr = inner.split_once(':').map_or(inner, |(name, _)| name);
+            return dotted_ident(expr);
+        }
+    }
+    // A standalone URL, including a decoded JSON scalar, is literal.
+    // Require a recognizable command and an actual argument boundary.
+    let prefix = before.strip_suffix('"').unwrap_or(before);
+    let line = prefix.rsplit('\n').next().unwrap_or_default().trim_start();
+    let command = line
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|s| s.rsplit('/').next());
+    matches!(enclosing, None | Some('"'))
+        && line.ends_with([' ', '\t'])
+        && matches!(
+            command,
+            Some("psql" | "curl" | "wget" | "redis-cli" | "mongosh" | "mysql")
+        )
+        && !line.contains(['"', '\'', '`', ';', '|', '&'])
+        && pass
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| pass.strip_prefix('$'))
+            .is_some_and(|name| !name.contains('.') && dotted_ident(name))
+}
+
+// A Rust formatting field can contain URL separators in its specification,
+// e.g. `{:?}` or `{:#x}`. Ignore them only in a recognized format string.
+// In a literal URL, braces never hide a user/password separator.
+fn uri_authority<'a>(prefix: &str, rest: &'a str, single: bool) -> (&'a str, Option<usize>) {
+    let mut formatted = None;
+    let mut in_field = false;
+    let mut colon = None;
+    let mut chars = rest.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' | '`' => return (&rest[..i], colon),
+            // Doubled braces are literal text, even inside format!().
+            '{' if chars.next_if(|&(_, ch)| ch == '{').is_some() => (),
+            '{' => in_field = *formatted.get_or_insert_with(|| assignment::rust_template(prefix)),
+            '}' => in_field = false,
+            _ if in_field => continue,
+            ':' if colon.is_none() => colon = Some(i),
+            // RFC 3986 permits apostrophes in userinfo.
+            _ if c.is_whitespace()
+                || matches!(c, '<' | '>' | '/' | '?' | '#')
+                || (c == '\'' && single) =>
+            {
+                return (&rest[..i], colon);
+            }
+            _ => (),
+        }
+    }
+    (rest, colon)
+}
+
 fn uri(scan: &mut Scan<'_>, colon: usize) -> Result<(), DetectorError> {
     let scheme = scan.text[..colon]
         .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '-' | '.'))
@@ -164,29 +260,108 @@ fn uri(scan: &mut Scan<'_>, colon: usize) -> Result<(), DetectorError> {
     } else {
         return Ok(());
     };
+    let start = colon - scheme.len();
+    let enclosing = scan.text[..start]
+        .chars()
+        .next_back()
+        .filter(|c| matches!(c, '"' | '\'' | '`'));
+    let line_before = scan.text[..start].rsplit('\n').next().unwrap_or_default();
+    let in_single_quote = enclosing == Some('\'') || line_before.matches('\'').count() % 2 == 1;
     let rest = &scan.text[colon + 3..];
-    let delimiter = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`');
-    let authority = rest
-        .split(|c| delimiter(c) || matches!(c, '/' | '?' | '#'))
-        .next()
-        .unwrap_or_default();
-    if let Some((info, host)) = authority.rsplit_once('@') {
-        if !host.is_empty()
-            && info
-                .split_once(':')
-                .is_some_and(|(_, pass)| !pass.is_empty())
-        {
-            let rest = rest
-                .split(delimiter)
-                .next()
-                .unwrap_or_default()
-                .trim_end_matches(['.', ',', ';', ')', '}']);
-            let start = colon - scheme.len();
-            let end = colon + 3 + rest.len();
-            scan.push(kind, rule, start, end, &scan.text[start..end])?;
+    let (authority, separator) = uri_authority(&scan.text[..start], rest, in_single_quote);
+    if let Some((info, host_part)) = authority.rsplit_once('@') {
+        let delimiter = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`');
+        let after_at = &rest[info.len() + 1..];
+        let host_and_path = after_at
+            .split(delimiter)
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(['.', ',', ';', ')', '}']);
+        let host = host_part.split(delimiter).next().unwrap_or_default();
+        if !host.is_empty() {
+            if let Some(split) = separator.filter(|&pos| pos < info.len()) {
+                let pass = &info[split + 1..];
+                if !pass.is_empty() {
+                    let pass_offset = colon + 3 + split + 1;
+                    if symbolic_uri_password(scan.text, start, pass, enclosing)
+                        || assignment::formatted_password(scan, pass_offset, pass, &kind, rule)?
+                    {
+                        scan.template_host_separators
+                            .insert(pass_offset + pass.len());
+                        return Ok(());
+                    }
+                    let end = colon + 3 + info.len() + 1 + host_and_path.len();
+                    scan.push(kind, rule, start, end, &scan.text[start..end])?;
+                }
+            }
         }
     }
     Ok(())
+}
+
+// Go `go-sql-driver/mysql` DSN: `user:password@tcp(host:port)/dbname` (or `@unix(...)`).
+fn go_mysql_dsn(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
+    let tail = &scan.text[at + 1..];
+    let Some(proto) = ["tcp(", "tcp4(", "tcp6(", "unix(", "udp("]
+        .iter()
+        .find(|p| {
+            tail.get(..p.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(p))
+        })
+    else {
+        return Ok(());
+    };
+    let after_open = &tail[proto.len()..];
+    let Some((addr, after_close)) = after_open.split_once(')') else {
+        return Ok(());
+    };
+    if addr.is_empty()
+        || addr.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`'))
+        || !after_close.starts_with('/')
+    {
+        return Ok(());
+    }
+    let before = &scan.text[..at];
+    let userinfo = before
+        .rsplit(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '<' | '>' | '`' | ';' | ',' | '(' | ')' | '{' | '}'
+                )
+        })
+        .next()
+        .unwrap_or_default();
+    let Some((user, pass)) = userinfo.split_once(':') else {
+        return Ok(());
+    };
+    if user.is_empty() || pass.is_empty() {
+        return Ok(());
+    }
+    if assignment::formatted_password(
+        scan,
+        at - pass.len(),
+        pass,
+        &EntityType::DatabaseUri,
+        "secret.db_uri",
+    )? {
+        return Ok(());
+    }
+    let rest_delim = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '`');
+    let path = after_close
+        .split(rest_delim)
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(['.', ',', ';', ')', '}']);
+    let start = at - userinfo.len();
+    let end = at + 1 + proto.len() + addr.len() + 1 + path.len();
+    scan.push(
+        EntityType::DatabaseUri,
+        "secret.db_uri",
+        start,
+        end,
+        &scan.text[start..end],
+    )
 }
 
 fn high_entropy(value: &str) -> bool {
@@ -238,6 +413,10 @@ pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
             }
             b':' if text[i..].starts_with("://") => {
                 uri(scan, i)?;
+                continue;
+            }
+            b'@' => {
+                go_mysql_dsn(scan, i)?;
                 continue;
             }
             _ => continue,

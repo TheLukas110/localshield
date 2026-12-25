@@ -3,6 +3,7 @@
 mod binding;
 mod calls;
 mod command;
+mod connection;
 mod exports;
 mod format;
 mod lookup;
@@ -18,8 +19,36 @@ mod types;
 mod value;
 
 pub use binding::{credential_field, is_credential_key};
+pub use command::cli_flag_key;
+pub(super) use format::rust_template;
+pub use metadata::is_tokenizer_sentinel;
 pub use pairs::is_pair_collection;
-pub use structured::{is_entry_value_key, is_value_key, names_credential};
+pub use structured::{
+    is_auth_container_key, is_entry_value_key, is_login_key, is_value_key, names_credential,
+};
+
+// A URL template is not the credential. For a literal argument, keep
+// the URL rule and move its span to the source bytes of the password.
+pub(super) fn formatted_password(
+    scan: &mut Scan<'_>,
+    from: usize,
+    pass: &str,
+    kind: &EntityType,
+    rule: &'static str,
+) -> Result<bool, DetectorError> {
+    let text = scan.text;
+    let mut budget = text.len().saturating_mul(2);
+    match format::password(text, from, pass, &mut budget)? {
+        Some(format::Formatted::Literal(value)) => {
+            if !value.raw.is_empty() {
+                scan.push(kind.clone(), rule, value.start, value.end, value.raw)?;
+            }
+            Ok(true)
+        }
+        Some(format::Formatted::Dynamic) => Ok(true),
+        None => Ok(false),
+    }
+}
 
 use binding::{Binding, Key, authorization_value, classify, known_scheme};
 use value::{Value, expression, starts_literal};
@@ -50,6 +79,42 @@ fn record(
     )
 }
 
+fn is_redacted_placeholder_or_mask(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .chars()
+        .next()
+        .filter(|&q| matches!(q, '"' | '\''))
+        .and_then(|q| {
+            trimmed
+                .len()
+                .checked_sub(2)
+                .and_then(|_| trimmed[1..].strip_suffix(q))
+        })
+        .unwrap_or(trimmed);
+    if localshield_core::Placeholder::parse(unquoted).is_ok() {
+        return true;
+    }
+    unquoted.len() >= 4 && unquoted.bytes().all(|b| b == b'*')
+        || unquoted.chars().count() >= 4 && unquoted.chars().all(|c| c == '•')
+}
+
+fn is_doc_angle_placeholder(raw: &str) -> bool {
+    let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else {
+        return false;
+    };
+    if !(3..=40).contains(&inner.len())
+        || !inner
+            .bytes()
+            .all(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'-'))
+    {
+        return false;
+    }
+    let all_lower = inner.bytes().all(|b| !b.is_ascii_uppercase());
+    let all_upper = inner.bytes().all(|b| !b.is_ascii_lowercase());
+    (all_lower || all_upper) && inner.bytes().filter(u8::is_ascii_alphabetic).count() >= 3
+}
+
 fn record_at(
     scan: &mut Scan<'_>,
     key: Key,
@@ -59,7 +124,10 @@ fn record_at(
     literal: bool,
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
-    if value.raw.is_empty() || known.contains(&(value.start, value.end)) {
+    if value.raw.is_empty()
+        || known.contains(&(value.start, value.end))
+        || is_redacted_placeholder_or_mask(value.raw)
+    {
         return Ok(());
     }
     if key == Key::Aws {
@@ -132,6 +200,50 @@ fn inspect<'a>(
     anchors: &mut scalar::Anchors<'a>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
+    if binding.key == Key::ConnectionPassword {
+        binding.key = Key::Credential;
+        // The DSN literal may end immediately after the equals sign.
+        // Follow a concatenated operand just like an ordinary assignment.
+        if let Some(arg) = binding
+            .rhs
+            .strip_prefix(['"', '\''])
+            .and_then(|after| after.trim_start().strip_prefix('+'))
+        {
+            return calls::protect(scan, binding.key, arg.trim_start(), known, budget);
+        }
+        let value = connection::value(text, binding.rhs)?;
+        if formatted_password(
+            scan,
+            value.start,
+            value.raw,
+            &EntityType::EnvSecret,
+            "secret.env",
+        )? {
+            return Ok(());
+        }
+        return record(scan, &binding, value, true, known);
+    }
+    if binding.key == Key::AuthAlias {
+        if structured::in_auth_object(text, binding.from, budget)? {
+            let (after, value) = structured::read_value(text, binding.rhs)?;
+            *budget = budget
+                .checked_sub(binding.rhs.len() - after.len())
+                .ok_or_else(|| failure("credential expression budget exceeded"))?;
+            if let Some(value) = value {
+                let value = structured::unquote(text, value);
+                return record_at(
+                    scan,
+                    Key::Credential,
+                    value.start,
+                    false,
+                    value,
+                    true,
+                    known,
+                );
+            }
+        }
+        return Ok(());
+    }
     if binding.prefix.trim_end().ends_with('[')
         && text[binding.from..text.len() - binding.rhs.len()].contains([':', '.'])
         && binding.code
@@ -140,6 +252,9 @@ fn inspect<'a>(
         return calls::protect(scan, binding.key, binding.rhs.trim_start(), known, budget);
     }
     if command::handled(scan, &binding, known)? {
+        return Ok(());
+    }
+    if proto_field(scan, &binding, known, budget)? {
         return Ok(());
     }
     if binding.code && !binding.json_field {
@@ -200,7 +315,31 @@ fn inspect<'a>(
         return protect_static_prefix(scan, &binding, tail, known);
     }
     if payload.is_some() {
+        let scheme = rhs[..rhs.len() - tail.len()].trim();
+        if known_scheme(scheme) && is_doc_angle_placeholder(raw.raw) {
+            return Ok(());
+        }
+        // Double-quoted shell `curl -H "Authorization: Bearer ${TOKEN}"` references
+        // an environment variable, unlike single-quoted or JSON payloads.
+        let curl_header_var = binding.key == Key::Authorization
+            && binding.enclosing == Some('"')
+            && !binding.json_field
+            && syntax::shell_reference(raw.raw)
+            && !raw.raw.contains(":-")
+            && binding.prefix.contains("curl ")
+            && (binding.prefix.ends_with("-H \"") || binding.prefix.ends_with("--header \""));
+        if curl_header_var {
+            return Ok(());
+        }
         return record(scan, &binding, raw, true, known);
+    }
+    if binding.field
+        && !binding.json_field
+        && !binding.query
+        && !starts_literal(rhs)
+        && syntax::prose_validation(&binding)
+    {
+        return Ok(());
     }
     if binding.env && matches!(raw.raw, ">" | "=" | "==") && rhs[raw.raw.len()..].starts_with(SPACE)
     {
@@ -304,8 +443,10 @@ fn inspect_expression<'a>(
         if calls::symbolic(expr, binding.key)
             || !direct
                 && (lookup::read(expr)
+                    || syntax::call_after_declaration(binding, expr)
                     || lookup::block(expr)
-                    || binding.code && metadata::delimiter(expr))
+                    || binding.code && metadata::delimiter(expr)
+                    || binding.code && metadata::lexer_token_object(binding, expr))
         {
             return Ok(());
         }
@@ -315,7 +456,11 @@ fn inspect_expression<'a>(
         if let Some(value) = literal {
             return inspect_literal(scan, binding, expr, value, known);
         }
-        if macro_body || syntax::dynamic_block(binding, expr) || conditional {
+        if macro_body
+            || syntax::dynamic_block(binding, expr)
+            || conditional
+            || binding.field && !binding.json_field && syntax::schema_object(expr)
+        {
             return Ok(());
         }
         if binding.field && rhs.starts_with('{') && !matches!(expr, "{}" | "{ }") {
@@ -341,7 +486,14 @@ fn inspect_literal<'a>(
     let text = scan.text;
     let rhs = binding.rhs;
     let direct = starts_literal(rhs);
-    if metadata::literal(binding, &value)
+    if binding.key == Key::Authorization
+        && value.raw.split_once(' ').is_some_and(|(scheme, rest)| {
+            known_scheme(scheme) && is_doc_angle_placeholder(rest.trim())
+        })
+    {
+        return Ok(());
+    }
+    if metadata::literal(text, binding, &value)
         || metadata::symbol(binding, expr, value.raw)
         || binding.name.starts_with("szOID_")
             && crate::contacts::typed_oid(&text[..value.start], value.raw, &text[value.end..])
@@ -353,6 +505,13 @@ fn inspect_literal<'a>(
         if binding.prefix.trim() == "export"
             && rhs.starts_with('"')
             && syntax::shell_reference(value.raw)
+        {
+            return Ok(());
+        }
+        if !binding.json_field
+            && !binding.field
+            && rhs.starts_with('"')
+            && command::is_cat_secret_sub(value.raw)
         {
             return Ok(());
         }
@@ -426,6 +585,147 @@ fn inspect_unquoted(
         || binding.field && !binding.code
         || binding.code && raw.raw.contains(['!', '@', '%', '+']);
     record(scan, binding, raw, literal, known)
+}
+
+// Protobuf field tags (`optional string password = 2 [default = "..."];`) are
+// schema numbers, not secrets, while `[default = ...]` carries real values.
+fn proto_field<'a>(
+    scan: &mut Scan<'a>,
+    binding: &Binding<'a>,
+    known: &HashSet<(usize, usize)>,
+    budget: &mut usize,
+) -> Result<bool, DetectorError> {
+    if binding.field || binding.query || binding.json_field || binding.enclosing.is_some() {
+        return Ok(false);
+    }
+    let mut words = binding.prefix.split_ascii_whitespace().rev();
+    let Some(ty) = words.next() else {
+        return Ok(false);
+    };
+    if !matches!(
+        ty,
+        "string"
+            | "bytes"
+            | "bool"
+            | "int32"
+            | "int64"
+            | "uint32"
+            | "uint64"
+            | "sint32"
+            | "sint64"
+            | "fixed32"
+            | "fixed64"
+            | "sfixed32"
+            | "sfixed64"
+            | "float"
+            | "double"
+    ) {
+        return Ok(false);
+    }
+    let has_label = words
+        .next()
+        .is_some_and(|w| matches!(w, "optional" | "required" | "repeated"));
+    let in_message = if has_label {
+        true
+    } else {
+        let before = &scan.text[..binding.from];
+        let start = (before.len().saturating_sub(4096)..=before.len())
+            .find(|&n| before.is_char_boundary(n))
+            .unwrap_or(before.len());
+        let window = &before[start..];
+        let Some((head, body)) = window.rsplit_once('{') else {
+            return Ok(false);
+        };
+        if body.contains('}') {
+            return Ok(false);
+        }
+        let mut head_words = head.split_ascii_whitespace().rev();
+        head_words.next().is_some_and(syntax::ident)
+            && head_words.next().is_some_and(|kw| kw == "message")
+    };
+    if !in_message {
+        return Ok(false);
+    }
+    let rhs = binding.rhs;
+    let digits = rhs.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || (digits > 1 && rhs.starts_with('0')) {
+        return Ok(false);
+    }
+    let Ok(tag_num) = rhs[..digits].parse::<u32>() else {
+        return Ok(false);
+    };
+    if !(1..=536_870_911).contains(&tag_num) {
+        return Ok(false);
+    }
+    let after_num = rhs[digits..].trim_start_matches(SPACE);
+    if after_num.starts_with(';') {
+        return Ok(true);
+    }
+    let Some(opts_body) = after_num.strip_prefix('[') else {
+        return Ok(false);
+    };
+    let mut quote = None;
+    let mut escaped = false;
+    let mut close = None;
+    for (idx, c) in opts_body.char_indices() {
+        if let Some(q) = quote {
+            if !escaped && c == q {
+                quote = None;
+            }
+            escaped = c == '\\' && !escaped;
+            continue;
+        }
+        match c {
+            '"' | '\'' => quote = Some(c),
+            ']' => {
+                close = Some(idx);
+                break;
+            }
+            _ => (),
+        }
+    }
+    let Some(close_idx) = close else {
+        return Err(failure("unterminated protobuf field options"));
+    };
+    let after_close = opts_body[close_idx + 1..].trim_start_matches(SPACE);
+    if !after_close.starts_with(';') {
+        return Ok(false);
+    }
+    // Scan option assignments inside `[ ... ]` for `default = <value>`.
+    // Keep `rest` as a suffix of `scan.text` so byte offsets match `text.len() - rhs.len()`.
+    let stop_len = opts_body.len() - close_idx;
+    let mut rest = opts_body;
+    while rest.len() > stop_len {
+        let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+        if trimmed.len() <= stop_len {
+            break;
+        }
+        let avail = trimmed.len() - stop_len;
+        let key_len = trimmed[..avail]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'(' | b')'))
+            .count();
+        let opt_name = &trimmed[..key_len];
+        let after_key = trimmed[key_len..].trim_start();
+        if after_key.len() <= stop_len {
+            break;
+        }
+        let Some(opt_rhs) = after_key.strip_prefix('=').map(str::trim_start) else {
+            break;
+        };
+        if opt_rhs.len() <= stop_len {
+            break;
+        }
+        if opt_name == "default" {
+            calls::protect(scan, binding.key, opt_rhs, known, budget)?;
+        }
+        let (expr, _) = value::argument(scan.text, opt_rhs)?;
+        if expr.is_empty() {
+            return Err(failure("invalid protobuf field option"));
+        }
+        rest = &opt_rhs[expr.len()..];
+    }
+    Ok(true)
 }
 
 // A first word before a substitution may itself be part of the credential.

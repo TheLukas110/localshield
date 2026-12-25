@@ -153,15 +153,29 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
         let mut s = s;
         if kind == RegionKind::CodeSyntax {
             let mut at = s;
+            let mut csv_delim: Option<char> = None;
             for line in full_text[base + s..base + e].split_inclusive('\n') {
-                if super::values::data_line(line)
+                let is_csv_row =
+                    csv_delim.is_some_and(|d| !line.trim().is_empty() && line.contains(d));
+                let promoted = is_csv_row
+                    || super::values::data_line(line)
+                    || super::values::xml_contact_line(line)
+                    || super::values::prose_cue_line(line)
+                    || super::phrases::is_closing_signoff(line)
+                    || full_text[..base + at]
+                        .lines()
+                        .next_back()
+                        .is_some_and(super::phrases::is_closing_signoff)
                     || super::values::locality(line)
                         && full_text[..base + at]
                             .lines()
                             .next_back()
                             .and_then(|s| s.split_once(':'))
-                            .is_some_and(|(key, _)| super::values::is_address_key(key.trim()))
-                {
+                            .is_some_and(|(key, _)| super::values::is_address_key(key.trim()));
+                if !is_csv_row {
+                    csv_delim = super::values::csv_contact_header(line).map(|(d, _)| d);
+                }
+                if promoted {
                     if s < at {
                         out.push(ByteRange {
                             start: base + s,
@@ -616,24 +630,31 @@ pub fn is_valid_ner_candidate(
     }
 
     // 2. Reject spans containing code/URI/identifier punctuation
-    if trimmed.contains('_')
-        || trimmed.contains("->")
-        || trimmed.contains("=>")
-        || trimmed.contains("://")
-        || trimmed.contains('@')
-        || trimmed.contains('<')
-        || trimmed.contains('>')
-        || trimmed.contains('(')
-        || trimmed.contains(')')
-        || trimmed.contains('[')
-        || trimmed.contains(']')
-        || trimmed.contains('{')
-        || trimmed.contains('}')
-        || trimmed.contains(';')
-        || trimmed.contains('=')
-        || trimmed.contains('$')
-        || trimmed.contains('\\')
-        || trimmed.contains('`')
+    //    (allow legal German suffix ` (haftungsbeschränkt)` on Organizations).
+    let ug_suffix = " (haftungsbeschränkt)";
+    let punct_body = if *entity_type == EntityType::Organization {
+        trimmed.strip_suffix(ug_suffix).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    if punct_body.contains('_')
+        || punct_body.contains("->")
+        || punct_body.contains("=>")
+        || punct_body.contains("://")
+        || punct_body.contains('@')
+        || punct_body.contains('<')
+        || punct_body.contains('>')
+        || punct_body.contains('(')
+        || punct_body.contains(')')
+        || punct_body.contains('[')
+        || punct_body.contains(']')
+        || punct_body.contains('{')
+        || punct_body.contains('}')
+        || punct_body.contains(';')
+        || punct_body.contains('=')
+        || punct_body.contains('$')
+        || punct_body.contains('\\')
+        || punct_body.contains('`')
     {
         return false;
     }
@@ -665,7 +686,9 @@ pub fn is_valid_ner_candidate(
     {
         return false;
     }
-    if matches!(next_byte, Some(b'_' | b'(' | b'<' | b'[' | b'/')) {
+    if matches!(next_byte, Some(b'_' | b'(' | b'[' | b'/'))
+        || next_byte == Some(b'<') && !full_text[span.end()..].starts_with("</")
+    {
         return false;
     }
     if next_byte == Some(b':') && full_text.as_bytes().get(span.end() + 1).copied() == Some(b':') {
@@ -676,7 +699,9 @@ pub fn is_valid_ner_candidate(
     let canonical = localshield_core::SensitiveString::new(collapse_whitespace(trimmed));
     let canonical = canonical.expose();
     let lower = localshield_core::SensitiveString::new(canonical.to_lowercase());
-    if tech_allowlist_lower.contains(lower.expose()) {
+    if tech_allowlist_lower.contains(lower.expose())
+        || super::phrases::is_signoff_or_greeting(lower.expose())
+    {
         return false;
     }
 
@@ -721,7 +746,7 @@ pub fn is_valid_ner_candidate(
                 && (words.len() >= 2
                     || region == RegionKind::Prose
                         && preceded_by_personal_salutation(full_text, span.start()))
-                && name_words(&words)
+                && (name_words(&words) || super::values::explicit_contact_name(prefix, trimmed))
                 && !is_non_entity_german_label(words[0])
                 && words[0] != "The"
                 && !words.iter().any(|w| is_camel_case_identifier(w))
@@ -921,6 +946,14 @@ fn is_camel_case_identifier(word: &str) -> bool {
 }
 
 pub(super) fn has_legal_company_suffix(words: &[&str]) -> bool {
+    if words.len() >= 3
+        && matches!(
+            words[words.len() - 2..],
+            ["UG" | "Unternehmergesellschaft", "(haftungsbeschränkt)"]
+        )
+    {
+        return true;
+    }
     let Some(&last_raw) = words.last() else {
         return false;
     };
@@ -928,6 +961,8 @@ pub(super) fn has_legal_company_suffix(words: &[&str]) -> bool {
     matches!(
         last,
         "GmbH"
+            | "GesmbH"
+            | "Ges.m.b.H"
             | "AG"
             | "KG"
             | "OHG"
@@ -941,10 +976,13 @@ pub(super) fn has_legal_company_suffix(words: &[&str]) -> bool {
             | "e.K"
             | "e.V"
             | "Inc"
+            | "Incorporated"
             | "Ltd"
+            | "Limited"
             | "LLC"
             | "LLP"
             | "Corp"
+            | "Corporation"
             | "PLC"
             | "S.L"
             | "S.A"
@@ -953,6 +991,9 @@ pub(super) fn has_legal_company_suffix(words: &[&str]) -> bool {
             | "AB"
             | "Oy"
             | "SARL"
+            | "Sàrl"
+            | "SàRL"
+            | "Sarl"
             | "Stiftung"
     )
 }
@@ -998,6 +1039,12 @@ pub(super) fn is_non_entity_german_label(first_word: &str) -> bool {
             | "Empfänger"
             | "Ansprechpartner"
             | "Ansprechpartnerin"
+            | "Mitarbeiter"
+            | "Mitarbeiterin"
+            | "Bearbeiter"
+            | "Bearbeiterin"
+            | "Sachbearbeiter"
+            | "Sachbearbeiterin"
             | "Kunde"
             | "Kundin"
             | "Mandant"

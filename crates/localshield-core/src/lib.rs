@@ -42,7 +42,9 @@ pub mod vault;
 pub use audit::{
     AuditAction, AuditError, AuditEvent, AuditFinding, AuditSink, EventId, HashPrefix,
 };
-pub use detector::{ContentHint, Detector, DetectorError, ScanInput, validate_findings};
+pub use detector::{
+    ContentHint, Detector, DetectorError, ScalarKind, ScanInput, validate_findings,
+};
 pub use entity::{EntityCategory, EntityType};
 pub use error::{PipelineStage, ShieldError};
 pub use finding::{Confidence, DetectorStage, Finding, RuleId};

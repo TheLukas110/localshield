@@ -832,8 +832,14 @@ impl FailClosedPipeline {
                 };
                 let gate = input.gate;
                 let hint = input.hint;
+                let scalar = input.scalar;
                 return guard_stage_with_timeout(PipelineStage::Detect, timeout, move || {
-                    let owned_input = ScanInput::new(&text, gate).with_hint(hint);
+                    let owned_input = ScanInput {
+                        text: &text,
+                        gate,
+                        hint,
+                        scalar,
+                    };
                     let found = det.detect(&owned_input)?;
                     validate_findings(det.as_ref(), &owned_input, &found)?;
                     Ok::<Vec<Finding>, DetectorError>(found)

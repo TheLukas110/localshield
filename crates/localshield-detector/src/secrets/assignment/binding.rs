@@ -2,17 +2,26 @@
 //! the initializer. All positions are relative to the original UTF-8 input.
 //! The HTTP and MCP adapters reuse the same label classification.
 
-use super::{SPACE, command, scalar, sql, starts_literal, structured, syntax, types};
+use super::{SPACE, command, connection, scalar, sql, starts_literal, structured, syntax, types};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Key {
     Aws,
     Credential,
+    AuthAlias,
+    ConnectionPassword,
     Authorization,
     Generic,
 }
 
-fn keyword_suffix(key: &str, suffix: &str) -> bool {
+fn keyword_suffix(key: &str, suffix: &str, extended: bool) -> bool {
+    let key = if extended {
+        key.strip_suffix(|c: char| c.is_ascii_digit())
+            .map(|rest| rest.strip_suffix(['_', '-']).unwrap_or(rest))
+            .unwrap_or(key)
+    } else {
+        key
+    };
     let Some((prefix, word)) = key.split_at_checked(key.len().saturating_sub(suffix.len())) else {
         return false;
     };
@@ -20,7 +29,13 @@ fn keyword_suffix(key: &str, suffix: &str) -> bool {
         && (prefix.is_empty()
             || prefix.ends_with(['_', '-'])
             || (prefix.ends_with(|c: char| c.is_ascii_lowercase())
-                && word.starts_with(|c: char| c.is_ascii_uppercase())))
+                && word.starts_with(|c: char| c.is_ascii_uppercase()))
+            || (extended
+                && (prefix.ends_with(|c: char| c.is_ascii_uppercase())
+                    || prefix.ends_with(|c: char| c.is_ascii_digit())
+                        && prefix.bytes().any(|b| b.is_ascii_alphabetic()))
+                && word.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                && word.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase)))
 }
 
 pub(super) fn classify(key: &str) -> Option<Key> {
@@ -40,25 +55,36 @@ pub(super) fn classify(key: &str) -> Option<Key> {
         "secret",
         "token",
         "password",
+        "passwords",
+        "passwort",
         "passphrase",
+        "passphrases",
         "passwd",
+        "pgpassword",
+        "rediscli_auth",
         "api_key",
+        "api_keys",
         "api-key",
+        "api-keys",
         "apikey",
+        "apikeys",
         "private_key",
+        "private_keys",
         "private-key",
+        "private-keys",
         "privatekey",
+        "privatekeys",
         "database_url",
         "database-url",
         "databaseurl",
     ]
     .iter()
-    .any(|suffix| keyword_suffix(key, suffix))
+    .any(|suffix| keyword_suffix(key, suffix, true))
     {
         Some(Key::Credential)
-    } else if keyword_suffix(key, "authorization") {
+    } else if keyword_suffix(key, "authorization", false) {
         Some(Key::Authorization)
-    } else if keyword_suffix(key, "key") || keyword_suffix(key, "credential") {
+    } else if keyword_suffix(key, "key", false) || keyword_suffix(key, "credential", false) {
         Some(Key::Generic)
     } else {
         None
@@ -147,7 +173,12 @@ impl<'a> Binding<'a> {
             if quoted {
                 from = text[..from].strip_suffix(&left[left.len() - 1..])?.len();
             }
-            (name, classify(name)?, from)
+            let key = if !colon && !quoted {
+                connection::key(name, &text[..from], tail).or_else(|| classify(name))?
+            } else {
+                classify(name)?
+            };
+            (name, key, from)
         };
         if bracket && !(quoted && text[..from].trim_end().ends_with('[')) {
             return None;

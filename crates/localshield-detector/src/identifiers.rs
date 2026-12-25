@@ -174,28 +174,51 @@ fn vat(text: &str, prefix: &str) -> Option<(usize, SensitiveString)> {
 }
 
 // ELSTER Länder formats include NRW's FFF/BBBB/UUUP.
-fn tax_number(text: &str) -> Option<&str> {
-    let first = text.as_bytes().iter().take(4).position(|&b| b == b'/')?;
-    let a = &text[..first];
-    let rest = &text[first + 1..];
-    let second = rest.as_bytes().iter().take(5).position(|&b| b == b'/')?;
-    let b = &rest[..second];
-    let rest = &rest[second + 1..];
-    let len = match (a.len(), b.len()) {
+// Allow spaces around `/` (`143 / 123 / 45678`) only with explicit tax context.
+fn tax_number(text: &str, before: &str) -> Option<(usize, String)> {
+    let a_len = text.bytes().take(4).take_while(u8::is_ascii_digit).count();
+    if !(2..=3).contains(&a_len) {
+        return None;
+    }
+    let a = &text[..a_len];
+    let after_a = &text[a_len..];
+    let trimmed_a = after_a.trim_start_matches([' ', '\t']);
+    let spaced = trimmed_a.len() != after_a.len();
+    let after_slash1 = trimmed_a.strip_prefix('/')?;
+    let before_b = after_slash1.trim_start_matches([' ', '\t']);
+    let spaced = spaced || before_b.len() != after_slash1.len();
+    let b_len = before_b
+        .bytes()
+        .take(5)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let c_len = match (a_len, b_len) {
         (2 | 3, 3) => 5,
         (3, 4) => 4,
         _ => return None,
     };
-    if rest.as_bytes().get(len).is_some_and(u8::is_ascii_digit)
-        || !a
-            .bytes()
-            .chain(b.bytes())
-            .chain(rest.get(..len)?.bytes())
-            .all(|b| b.is_ascii_digit())
+    let b = &before_b[..b_len];
+    let after_b = &before_b[b_len..];
+    let trimmed_b = after_b.trim_start_matches([' ', '\t']);
+    let spaced = spaced || trimmed_b.len() != after_b.len();
+    let after_slash2 = trimmed_b.strip_prefix('/')?;
+    let before_c = after_slash2.trim_start_matches([' ', '\t']);
+    let spaced = spaced || before_c.len() != after_slash2.len();
+    if spaced && !elster_context(before) {
+        return None;
+    }
+    let c = before_c.get(..c_len)?;
+    if !c.bytes().all(|b| b.is_ascii_digit())
+        || before_c
+            .as_bytes()
+            .get(c_len)
+            .is_some_and(u8::is_ascii_digit)
     {
         return None;
     }
-    text.get(..a.len() + b.len() + 2 + len)
+    let span_len = text.len() - before_c.len() + c_len;
+    let normalized = format!("{a}/{b}/{c}");
+    Some((span_len, normalized))
 }
 
 fn elster_context(before: &str) -> bool {
@@ -205,10 +228,13 @@ fn elster_context(before: &str) -> bool {
         .any(|word| {
             [
                 "steuernummer",
+                "steuernr",
+                "steuer-nr",
+                "steuer_nr",
                 "st.-nr",
                 "stnr",
                 "st-nr",
-                "steuer_nr",
+                "st_nr",
                 "elster",
             ]
             .iter()
@@ -216,28 +242,61 @@ fn elster_context(before: &str) -> bool {
         })
 }
 
-// A grouped BBAN can itself satisfy Luhn. Do not reinterpret a suffix
-// of an IBAN-shaped number as a separate card if the IBAN check fails.
-fn iban_suffix(before: &str, digits: usize) -> bool {
-    let mut prefix = before.chars().rev().filter(|&c| !separator(c));
-    let mut count = digits;
-    while let Some(c) = prefix.next() {
-        if c.is_ascii_digit() {
-            count += 1;
-            if count > 29 {
-                return false;
+fn iban_shape(text: &str, code: &[u8]) -> Option<usize> {
+    let len = iban_len(code)?;
+    let mut chars = text
+        .char_indices()
+        .filter(|&(_, c)| !separator(c) && !matches!(c, '\r' | '\n'));
+    let mut end = 0;
+    for index in 0..len {
+        let (offset, c) = chars.next()?;
+        let gap = &text[end..offset];
+        if gap.contains(['\n', '\r'])
+            && (index < 4 || index % 4 != 0 || gap.matches('\n').count() != 1)
+        {
+            return None;
+        }
+        let alpha_only = (4..8).contains(&index) && code == b"NL";
+        let numeric = matches!(index, 2 | 3)
+            || index >= 4 && matches!(code, b"AT" | b"DE" | b"ES" | b"SE")
+            || (4..9).contains(&index) && code == b"CH"
+            || index >= 8 && code == b"NL";
+        if !c.is_ascii_alphanumeric()
+            || (numeric && !c.is_ascii_digit())
+            || (alpha_only && !c.is_ascii_alphabetic())
+        {
+            return None;
+        }
+        end = offset + 1;
+    }
+    (!text.as_bytes().get(end).is_some_and(u8::is_ascii_digit)).then_some(end)
+}
+
+// An invalid IBAN's BBAN or check+BBAN substring can accidentally satisfy
+// Luhn, SVNR Mod-11, or phone patterns. Never reinterpret bytes inside an
+// IBAN-shaped span as a different identifier when the IBAN check fails.
+pub(crate) fn in_iban_shaped_span(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let min_i = start.saturating_sub(44);
+    for i in min_i..start {
+        if !text.is_char_boundary(i) || i + 2 >= bytes.len() {
+            continue;
+        }
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let (a, b) = (bytes[i], bytes[i + 1]);
+        if !a.is_ascii_alphabetic()
+            || !b.is_ascii_alphabetic()
+            || bytes[i + 2].is_ascii_alphabetic()
+        {
+            continue;
+        }
+        let code = [a.to_ascii_uppercase(), b.to_ascii_uppercase()];
+        if let Some(span_len) = iban_shape(&text[i..], &code) {
+            if i + span_len >= end {
+                return true;
             }
-        } else if c.is_ascii_alphabetic() {
-            return count >= digits + 2
-                && prefix.next().is_some_and(|first| {
-                    first.is_ascii_alphabetic()
-                        && iban_len(&[
-                            first.to_ascii_uppercase() as u8,
-                            c.to_ascii_uppercase() as u8,
-                        ]) == Some(count + 2)
-                });
-        } else {
-            return false;
         }
     }
     false
@@ -262,7 +321,8 @@ fn identifier(d: &[u8], raw: &str, before: &str) -> Option<(EntityType, &'static
             (EntityType::AhvCh, "ch.ahv")
         }
         13 if raw.len() == 13 && elster_context(before) => (EntityType::Steuernummer, "de.elster"),
-        13..=19 if !raw.contains('.') && luhn(d) && !iban_suffix(before, n) => {
+        // Never reinterpret a 13-digit Swiss AHV (`756...`) with a flipped check digit as a card.
+        13..=19 if !raw.contains('.') && !(n == 13 && d.starts_with(&[7, 5, 6])) && luhn(d) => {
             (EntityType::CreditCard, "payment.luhn")
         }
         _ => return None,
@@ -274,13 +334,13 @@ fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<
         return Ok(());
     }
     let text = &scan.text[start..];
-    if let Some(raw) = tax_number(text) {
+    if let Some((len, normalized)) = tax_number(text, &scan.text[..start]) {
         scan.push(
             EntityType::Steuernummer,
             "de.tax_number",
             start,
-            start + raw.len(),
-            raw,
+            start + len,
+            normalized,
         )?;
     }
     let mut digits = [0; 19];
@@ -327,6 +387,7 @@ fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<
         return Ok(());
     };
     if numbers::radix_literal(scan.text, start, start + end)
+        || in_iban_shaped_span(scan.text, start, start + end)
         || kind.0 == EntityType::SvnrAt
             && raw.contains('.')
             && crate::contacts::across_oid_arcs(scan.text, start, start + end)

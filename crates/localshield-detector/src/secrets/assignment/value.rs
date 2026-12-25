@@ -129,7 +129,18 @@ impl<'a> Value<'a> {
         Self::span(text, rhs, line[..n].trim_end().len())
     }
 
-    fn quoted(text: &'a str, start: usize, hashes: usize) -> Result<Self, DetectorError> {
+    pub(super) fn quoted(
+        text: &'a str,
+        start: usize,
+        hashes: usize,
+    ) -> Result<Self, DetectorError> {
+        Self::quoted_token(text, start, hashes)
+            .ok_or_else(|| failure("unterminated credential assignment"))
+    }
+
+    // A speculative source token can be cut off by an excerpt. Parsing a
+    // credential itself must use quoted() and reject an incomplete value.
+    pub(super) fn quoted_token(text: &'a str, start: usize, hashes: usize) -> Option<Self> {
         let tail = &text[start..];
         let quote = tail.as_bytes()[0];
         let width = if hashes == 0 && tail.as_bytes().starts_with(&[quote; 3]) {
@@ -149,7 +160,7 @@ impl<'a> Value<'a> {
                     .is_some_and(|s| s.iter().all(|&b| b == b'#'))
             {
                 let end = start + offset;
-                return Ok(Self {
+                return Some(Self {
                     raw: &tail[width..offset],
                     start: start + width,
                     end,
@@ -158,7 +169,7 @@ impl<'a> Value<'a> {
             }
             escaped = hashes == 0 && b == b'\\' && !escaped;
         }
-        Err(failure("unterminated credential assignment"))
+        None
     }
 }
 
@@ -191,15 +202,24 @@ pub(super) fn expression<'a>(
     text: &'a str,
     binding: &Binding<'a>,
 ) -> Result<Expression<'a>, DetectorError> {
-    scan_expression(text, binding.rhs, Some(binding))
+    scan_expression(text, binding.rhs, Some(binding), false)
 }
 
 pub(super) fn argument<'a>(
     text: &'a str,
     rhs: &'a str,
 ) -> Result<(&'a str, Option<Value<'a>>), DetectorError> {
-    let result = scan_expression(text, rhs, None)?;
+    let result = scan_expression(text, rhs, None, false)?;
     Ok((result.source, result.literal))
+}
+
+// Within a recognized format call the argument ends at a delimiter.
+// Comments and line breaks can separate parts of the same expression.
+pub(super) fn format_argument<'a>(
+    text: &'a str,
+    rhs: &'a str,
+) -> Result<Expression<'a>, DetectorError> {
+    scan_expression(text, rhs, None, true)
 }
 
 // A search tool can return independent matches on adjacent lines. An
@@ -250,6 +270,7 @@ fn scan_expression<'a>(
     text: &'a str,
     rhs: &'a str,
     binding: Option<&Binding<'_>>,
+    format_argument: bool,
 ) -> Result<Expression<'a>, DetectorError> {
     let enclosing = binding.and_then(|b| b.enclosing);
     let env = binding.is_some_and(|b| b.env);
@@ -288,7 +309,8 @@ fn scan_expression<'a>(
                 if callback && depth >= 2 && separate_excerpt(text, base, next) {
                     break;
                 }
-                if !(depth > 0
+                if !(format_argument
+                    || depth > 0
                     || next.starts_with("??")
                     || next.starts_with("||")
                     || (credential_code || branches)
@@ -342,7 +364,10 @@ fn scan_expression<'a>(
                 }
             }
             b',' | b'}' | b')' | b']' if depth == 0 => break,
-            b'/' if depth == 0 && (rhs[i..].starts_with("//") || rhs[i..].starts_with("/*")) => {
+            b'/' if depth == 0
+                && !format_argument
+                && (rhs[i..].starts_with("//") || rhs[i..].starts_with("/*")) =>
+            {
                 if !credential_code {
                     break;
                 }

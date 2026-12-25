@@ -17,17 +17,34 @@ fn address_label(before: &str) -> bool {
         .find(|s| !s.is_empty())
         .unwrap_or_default();
     [
-        "ip", "ipv6", "address", "addr", "peer", "remote", "server", "host", "gateway", "endpoint",
+        "ip",
+        "ipv6",
+        "address",
+        "addr",
+        "peer",
+        "remote",
+        "server",
+        "host",
+        "gateway",
+        "endpoint",
         "socket",
+        "client",
+        "src",
+        "source",
+        "dst",
+        "dest",
+        "destination",
+        "origin",
     ]
     .iter()
     .any(|label| name.eq_ignore_ascii_case(label))
 }
 
-// In "IPv6:dead::beef", the tokenizer also consumed the final '6' of
-// the label. An unlabelled leading '::' is part of the address itself.
+// In "IPv6:dead::beef" or "src:2a01:04f8:...", the tokenizer may consume
+// trailing hex letters/digits of the label. An unlabelled leading '::' is
+// part of the address itself.
 pub(super) fn compact_label(text: &str, start: usize, raw: &str) -> Option<usize> {
-    if !raw.contains("::") {
+    if !raw.contains("::") && raw.matches(':').count() < 7 {
         return None;
     }
     let colon = raw.find(':')?;
@@ -428,6 +445,50 @@ pub(crate) fn across_oid_arcs(text: &str, start: usize, end: usize) -> bool {
     typed_oid(&text[from..at], &text[at..end], &text[end..])
 }
 
+// Four-part version numbers such as `assemblyVersion = "1.2.3.4"` or
+// `Microsoft.NETCore.App 8.0.13.1`, never an IPv4 with port or CIDR.
+fn version_number(left: &str, right: &str) -> bool {
+    if right
+        .strip_prefix([':', '/'])
+        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    let trimmed = left.trim_end_matches([' ', '\t', '"', '\'']);
+    if let Some(before_op) = trimmed
+        .strip_suffix(['=', ':', '('])
+        .map(|s| s.trim_end_matches([' ', '\t', '"', '\'']))
+    {
+        let key = before_op
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'))
+            .next()
+            .unwrap_or_default();
+        if crate::numbers::is_version_key(key) {
+            return true;
+        }
+    }
+    // Dotted PascalCase assembly/framework name directly before a space:
+    // e.g. `Microsoft.NETCore.App 8.0.13.1`.
+    if left.ends_with([' ', '\t']) {
+        let package = left
+            .trim_end_matches([' ', '\t'])
+            .rsplit(char::is_whitespace)
+            .next()
+            .unwrap_or_default();
+        let mut segments = package.split('.');
+        let count = segments.clone().count();
+        if count >= 3
+            && segments.all(|seg| {
+                seg.starts_with(|c: char| c.is_ascii_uppercase())
+                    && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn source_reference(left: &str, raw: &str, right: &str) -> bool {
     // All suffix checks need just the local statement. Keep scanning linear
     // even on long, minified input containing many ambiguous path segments.
@@ -438,6 +499,8 @@ pub(super) fn source_reference(left: &str, raw: &str, right: &str) -> bool {
     if raw.contains(':') {
         module_path(left, raw, right)
     } else {
-        section_number(left, right) || object_identifier(left, raw, right)
+        section_number(left, right)
+            || object_identifier(left, raw, right)
+            || version_number(left, right)
     }
 }

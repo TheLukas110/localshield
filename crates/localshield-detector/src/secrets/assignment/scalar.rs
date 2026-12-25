@@ -224,7 +224,7 @@ pub(super) fn value<'a>(text: &'a str, binding: &Binding<'a>) -> Option<Value<'a
     Some(scalar)
 }
 
-fn indented<'a>(text: &'a str, body: &'a str, indent: usize, plain: bool) -> Value<'a> {
+pub(super) fn indented<'a>(text: &'a str, body: &'a str, indent: usize, plain: bool) -> Value<'a> {
     let mut at = 0;
     let mut start = None;
     let mut end = 0;
@@ -316,6 +316,50 @@ pub(super) fn node_property(rhs: &str) -> bool {
     name.is_some_and(|s| s != "mut") && !value.is_empty() && !value.starts_with(['=', ','])
 }
 
+// Pure template variable reference with optional zero-argument formatting
+// filters (`quote`, `trim`, `b64enc`, ...). Any filter with arguments
+// (such as `default "literal"`) or concatenation outside `{{ ... }}` fails.
+fn is_pure_template_ref(expr: &str, allow_helm: bool) -> bool {
+    let Some(inner) = expr
+        .strip_prefix("{{")
+        .and_then(|v| v.strip_suffix("}}"))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    let mut parts = inner.split('|').map(str::trim);
+    let Some(root) = parts.next() else {
+        return false;
+    };
+    let valid_root = root.strip_prefix("vault_").is_some_and(syntax::ident)
+        || root
+            .strip_prefix("vault.")
+            .is_some_and(|rest| !rest.is_empty() && rest.split('.').all(syntax::ident))
+        || allow_helm
+            && root
+                .strip_prefix(".Values.")
+                .is_some_and(|rest| !rest.is_empty() && rest.split('.').all(syntax::ident));
+    if !valid_root {
+        return false;
+    }
+    parts.all(|filter| {
+        matches!(
+            filter,
+            "quote"
+                | "squote"
+                | "trim"
+                | "b64enc"
+                | "upper"
+                | "lower"
+                | "string"
+                | "toJson"
+                | "toYaml"
+                | "chomp"
+                | "strip"
+        )
+    })
+}
+
 // YAML node properties precede the value. They are never themselves the
 // password. Retain the original source offsets, including for block scalars.
 pub(super) fn decorated<'a>(
@@ -331,24 +375,21 @@ pub(super) fn decorated<'a>(
         return Ok(false);
     };
     let mut rhs = binding.rhs;
-    if !rhs.starts_with(['!', '&', '*', '"', '\'']) {
+    if !rhs.starts_with(['!', '&', '*', '"', '\'', '{']) {
         return Ok(false);
     }
     let line = inline(rhs.lines().next().unwrap_or_default());
+    if line.starts_with("{{") {
+        // Unquoted Helm/Jinja YAML template expression (`password: {{ .Values.password | quote }}`).
+        return Ok(!binding.json_field && is_pure_template_ref(line, true));
+    }
     if let Some(q) = line.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        // Only a whole, explicitly vault-scoped template expression.
-        // Defaults, filters, concatenation and JSON strings remain data.
+        // Only a whole, explicitly vault- or Helm-scoped template expression.
+        // Defaults, fallbacks, concatenation and JSON strings remain data.
         return Ok(!binding.json_field
             && line[1..]
                 .strip_suffix(q)
-                .and_then(|v| v.strip_prefix("{{"))
-                .and_then(|v| v.strip_suffix("}}"))
-                .map(str::trim)
-                .is_some_and(|v| {
-                    v.strip_prefix("vault_")
-                        .or_else(|| v.strip_prefix("vault."))
-                        .is_some_and(syntax::ident)
-                }));
+                .is_some_and(|v| is_pure_template_ref(v, true)));
     }
     let text = scan.text;
     if let Some(alias) = line.strip_prefix('*').filter(|s| anchor(s)) {

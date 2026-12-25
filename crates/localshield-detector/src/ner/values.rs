@@ -30,12 +30,44 @@ pub fn is_contact_key(label: &str) -> bool {
         "Ansprechpartner",
         "Ansprechpartnerin",
         "Contact",
+        "contactName",
+        "contact_name",
+        "contactPerson",
+        "contact_person",
         "Name",
         "fullName",
         "full_name",
+        "billingName",
+        "billing_name",
+        "customerName",
+        "customer_name",
+        "clientName",
+        "client_name",
+        "employeeName",
+        "employee_name",
+        "Mitarbeiter",
+        "Mitarbeiterin",
+        "Bearbeiter",
+        "Bearbeiterin",
+        "Sachbearbeiter",
+        "Sachbearbeiterin",
+        "Author",
+        "Autor",
+        "Autorin",
+        "Co-authored-by",
+        "Signed-off-by",
+        "Reviewed-by",
+        "Acked-by",
+        "Committed-by",
+        "Reported-by",
+        "Tested-by",
     ]
     .iter()
     .any(|term| label.eq_ignore_ascii_case(term))
+}
+
+fn explicit_contact_key(label: &str) -> bool {
+    is_contact_key(label) && !label.eq_ignore_ascii_case("name")
 }
 
 /// Whether a decoded field label can provide the context for a postal address.
@@ -85,12 +117,150 @@ fn field_key(prefix: &str) -> Option<&str> {
     let prefix = prefix.trim_end_matches([' ', '\t', '"', '\'', '`']);
     let key = prefix.strip_suffix([':', '='])?;
     let key = key.trim_end_matches([' ', '\t', '"', '\'', '`']);
-    key.rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+    key.rsplit(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
         .next()
 }
 
 fn explicit_contact(prefix: &str) -> bool {
-    field_key(prefix).is_some_and(|key| is_contact_key(key) && !key.eq_ignore_ascii_case("name"))
+    field_key(prefix).is_some_and(explicit_contact_key)
+}
+
+// Explicit contact fields may format a name as `Last, First` (single surname +
+// given name) rather than `First Last`. Multi-person lists (`A B, C D`) are
+// handled earlier by `contacts()`.
+fn comma_inverted_name(value: &str) -> bool {
+    let Some((last, first)) = value.split_once(',') else {
+        return false;
+    };
+    if first.contains(',') {
+        return false;
+    }
+    let last_words: Vec<_> = last.split_whitespace().collect();
+    let first_words: Vec<_> = first.split_whitespace().collect();
+    (1..=2).contains(&last_words.len())
+        && (1..=2).contains(&first_words.len())
+        && name_words(&last_words)
+        && name_words(&first_words)
+        && !has_legal_company_suffix(&last_words)
+        && !has_legal_company_suffix(&first_words)
+}
+
+// Explicit contact fields (never bare `name:` or unlabelled prose) may contain
+// all-lowercase personal names such as `Kontakt: liora fiktiva`.
+fn lowercase_contact_name(value: &str) -> bool {
+    let words: Vec<_> = value.split_whitespace().collect();
+    if !(2..=3).contains(&words.len()) {
+        return false;
+    }
+    words.iter().all(|w| {
+        let mut chars = w.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        let mut letter_count = usize::from(first.is_lowercase());
+        if letter_count == 0 {
+            return false;
+        }
+        let mut prev_letter = true;
+        for c in chars {
+            if matches!(c, '\u{300}'..='\u{36f}') {
+                if !prev_letter {
+                    return false;
+                }
+                continue;
+            }
+            if c.is_lowercase() {
+                letter_count += 1;
+                prev_letter = true;
+            } else if matches!(c, '-' | '\'' | '’') && prev_letter {
+                prev_letter = false;
+            } else {
+                return false;
+            }
+        }
+        letter_count >= 2
+            && !matches!(
+                *w,
+                "none"
+                    | "null"
+                    | "nil"
+                    | "unknown"
+                    | "default"
+                    | "missing"
+                    | "required"
+                    | "optional"
+                    | "empty"
+                    | "true"
+                    | "false"
+                    | "not"
+                    | "available"
+                    | "set"
+                    | "pending"
+                    | "todo"
+                    | "tbd"
+                    | "no"
+                    | "yes"
+                    | "ja"
+                    | "nein"
+                    | "see"
+                    | "below"
+                    | "above"
+                    | "unbekannt"
+                    | "keine"
+                    | "kein"
+                    | "angabe"
+                    | "nicht"
+                    | "angegeben"
+                    | "siehe"
+                    | "unten"
+                    | "oben"
+                    | "oder"
+                    | "und"
+                    | "and"
+                    | "or"
+                    | "the"
+                    | "for"
+                    | "with"
+                    | "from"
+                    | "this"
+                    | "that"
+                    | "here"
+                    | "there"
+                    | "test"
+                    | "example"
+                    | "sample"
+                    | "dummy"
+                    | "admin"
+                    | "root"
+                    | "user"
+                    | "guest"
+                    | "support"
+                    | "info"
+                    | "sales"
+                    | "billing"
+                    | "contact"
+                    | "name"
+                    | "value"
+                    | "string"
+                    | "number"
+                    | "error"
+                    | "failed"
+                    | "invalid"
+                    | "valid"
+                    | "active"
+                    | "inactive"
+                    | "enabled"
+                    | "disabled"
+                    | "rotate"
+                    | "monthly"
+                    | "daily"
+                    | "weekly"
+            )
+    })
+}
+
+pub(super) fn explicit_contact_name(prefix: &str, value: &str) -> bool {
+    explicit_contact(prefix) && (comma_inverted_name(value) || lowercase_contact_name(value))
 }
 
 // Resolve a disagreement between the isolated field and the sequence model
@@ -190,21 +360,34 @@ pub(super) fn postal_address(value: &str) -> bool {
     })
 }
 
-fn form(value: &str, contact: bool, address: bool) -> Option<Form> {
+fn form(value: &str, contact: bool, explicit: bool, address: bool) -> Option<Form> {
     let words: Vec<_> = value.split_whitespace().take(11).collect();
     if !(2..=10).contains(&words.len()) {
         return None;
     }
-    if has_legal_company_suffix(&words)
-        && words[0].starts_with(char::is_uppercase)
-        && words[..words.len() - 1]
-            .iter()
-            .all(|w| *w == "&" || name_words(&[w]))
-    {
-        return Some(Form::Field(EntityType::Organization));
+    if has_legal_company_suffix(&words) {
+        let suffix_len = if words.len() >= 3
+            && matches!(
+                words[words.len() - 2..],
+                ["UG" | "Unternehmergesellschaft", "(haftungsbeschränkt)"]
+            ) {
+            2
+        } else {
+            1
+        };
+        if words[0].starts_with(char::is_uppercase)
+            && words[..words.len() - suffix_len]
+                .iter()
+                .all(|w| *w == "&" || name_words(&[w]))
+        {
+            return Some(Form::Field(EntityType::Organization));
+        }
     }
     if address_shape(value, &words, address) {
         return Some(Form::Field(EntityType::Location));
+    }
+    if explicit && (comma_inverted_name(value) || lowercase_contact_name(value)) {
+        return Some(Form::Field(EntityType::Person));
     }
     if !name_words(&words) {
         return None;
@@ -218,14 +401,29 @@ fn form(value: &str, contact: bool, address: bool) -> Option<Form> {
     }
 }
 
+fn prev_line_is_signoff(text: &str, base: usize) -> bool {
+    let Some(before) = text[..base].strip_suffix('\n') else {
+        return false;
+    };
+    let prev = before
+        .strip_suffix('\r')
+        .unwrap_or(before)
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default();
+    super::phrases::is_closing_signoff(prev)
+}
+
 fn fragment<'a>(text: &str, at: usize, line: &'a str) -> Option<(usize, &'a str, Form)> {
     if line.len() > 256 {
         return None;
     }
+    let signoff_follow = !line.contains(':') && prev_line_is_signoff(text, at);
     let mut value = line.rsplit_once(':').map_or(line, |(_, after)| after);
     value = value.trim_start_matches(|c: char| !c.is_alphanumeric());
     let prefix = &text[..at + line.len() - value.len()];
-    let mut contact = field_key(prefix).is_some_and(is_contact_key);
+    let explicit = explicit_contact(prefix);
+    let mut contact = signoff_follow || field_key(prefix).is_some_and(is_contact_key);
     let address = address_field(prefix);
     if let Some((first, rest)) = value.split_once(char::is_whitespace) {
         if salutation(first) {
@@ -234,9 +432,26 @@ fn fragment<'a>(text: &str, at: usize, line: &'a str) -> Option<(usize, &'a str,
         }
     }
     let start = at + line.len() - value.len();
-    value = value.trim_end_matches(|c: char| {
-        !c.is_alphanumeric() && !matches!(c, '.' | '\u{300}'..='\u{36f}')
-    });
+    // Git author trailers keep the address as a separate entity.
+    if explicit {
+        if let Some((name, mail)) = value
+            .trim_end()
+            .strip_suffix('>')
+            .and_then(|s| s.rsplit_once(" <"))
+        {
+            if mail.contains('@') && !mail.contains(char::is_whitespace) {
+                value = name.trim_end();
+            }
+        }
+    }
+    let trimmed_ws = value.trim_end();
+    if trimmed_ws.ends_with("(haftungsbeschränkt)") {
+        value = trimmed_ws;
+    } else {
+        value = value.trim_end_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '.' | '\u{300}'..='\u{36f}')
+        });
+    }
     if ![
         "Inc.", "Ltd.", "Corp.", "e.K.", "e.V.", "S.L.", "S.A.", "B.V.", "N.V.", " St.", " Rd.",
         " Ave.",
@@ -246,7 +461,7 @@ fn fragment<'a>(text: &str, at: usize, line: &'a str) -> Option<(usize, &'a str,
     {
         value = value.trim_end_matches('.');
     }
-    Some((start, value, form(value, contact, address)?))
+    Some((start, value, form(value, contact, explicit, address)?))
 }
 
 // Keep commas in street addresses and whitespace inside names. A new
@@ -289,6 +504,8 @@ pub(super) fn recover(
     let score = Confidence::from_basis_points(FIELD_SCORE_BP)
         .map_err(|_| failed("invalid structured field score"))?;
     let mut seen: HashSet<_> = findings.iter().map(|f| f.span).collect();
+    recover_structured_contacts(detector, text, ctx, score, &mut seen, findings)?;
+    recover_prose_cues(detector, text, ctx, score, &mut seen, findings)?;
     ctx.visit_values(text, |mut at, region| {
         for line in region.split_inclusive('\n').flat_map(fields) {
             let base = at;
@@ -368,19 +585,146 @@ pub(super) fn recover(
     })
 }
 
-/// Only technical word pairs in an explicitly marked UI action lose the
-/// additional name-field signal. The standalone scan remains mandatory.
+/// Whether a sibling `kind` field denotes a UI element or workflow action
+/// rather than a contact or person record.
+pub fn is_ui_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ui_action" | "menu" | "menuitem" | "button" | "action" | "command" | "toolbar"
+    )
+}
+
+/// Only technical word pairs in an explicitly marked UI action or workflow
+/// step lose the additional name-field signal. The standalone scan remains mandatory.
 pub fn is_ui_label(value: &str) -> bool {
     let mut parts = value.split_whitespace();
     let (Some(first), Some(last), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
+    if (first, last) == ("Checkout", "Repository") {
+        return true;
+    }
     matches!(
         first,
-        "Open" | "Save" | "Close" | "New" | "Edit" | "Delete" | "Select" | "Show" | "Hide"
+        "Open"
+            | "Save"
+            | "Close"
+            | "New"
+            | "Edit"
+            | "Delete"
+            | "Select"
+            | "Show"
+            | "Hide"
+            | "Clear"
+            | "Export"
+            | "Import"
+            | "Run"
+            | "Build"
+            | "Test"
+            | "Deploy"
+            | "Lint"
+            | "Check"
+            | "Format"
+            | "Publish"
+            | "Release"
+            | "Install"
+            | "Update"
+            | "Create"
+            | "Remove"
+            | "Reset"
+            | "Refresh"
+            | "Reload"
+            | "Copy"
+            | "Paste"
+            | "Toggle"
+            | "Enable"
+            | "Disable"
+            | "Print"
+            | "Share"
+            | "Sync"
+            | "Send"
+            | "Submit"
+            | "Cancel"
+            | "Apply"
+            | "Confirm"
+            | "Add"
+            | "Upload"
+            | "Download"
+            | "Search"
+            | "Filter"
+            | "Sort"
+            | "View"
+            | "Preview"
+            | "Start"
+            | "Stop"
+            | "Restart"
     ) && matches!(
         last,
-        "File" | "Folder" | "Project" | "Window" | "Tab" | "Document" | "Settings"
+        "File"
+            | "Files"
+            | "Folder"
+            | "Project"
+            | "Window"
+            | "Tab"
+            | "Document"
+            | "Documentation"
+            | "Docs"
+            | "Settings"
+            | "Changes"
+            | "Cache"
+            | "Report"
+            | "Tests"
+            | "Test"
+            | "Build"
+            | "Artifacts"
+            | "Logs"
+            | "History"
+            | "Data"
+            | "Config"
+            | "Configuration"
+            | "Workspace"
+            | "Branch"
+            | "Code"
+            | "Dependencies"
+            | "Packages"
+            | "Images"
+            | "Container"
+            | "Server"
+            | "Service"
+            | "Database"
+            | "Schema"
+            | "Migration"
+            | "Checks"
+            | "Linter"
+            | "Benchmarks"
+            | "Coverage"
+            | "Pipeline"
+            | "Workflow"
+            | "Action"
+            | "Menu"
+            | "Dialog"
+            | "Panel"
+            | "Sidebar"
+            | "View"
+            | "Theme"
+            | "Layout"
+            | "Session"
+            | "Token"
+            | "Key"
+            | "Keys"
+            | "Secrets"
+            | "Export"
+            | "Output"
+            | "Input"
+            | "Buffer"
+            | "Selection"
+            | "Items"
+            | "List"
+            | "Table"
+            | "Graph"
+            | "Chart"
+            | "Index"
+            | "Audit"
     ) || first == "Sign" && matches!(last, "In" | "Out" | "Up")
         || matches!(
             first,
@@ -437,7 +781,15 @@ pub(super) fn ui_name(prefix: &str, surface: &str, after: &str) -> bool {
     let kind = |field: &str| {
         field.split_once(':').is_some_and(|(key, value)| {
             key.trim().trim_matches(['"', '\'']) == "kind"
-                && value.trim().trim_matches(['"', '\'']) == "ui_action"
+                && is_ui_kind(value.trim().trim_matches(['"', '\'']))
+        })
+    };
+    let workflow_sibling = |line: &str| {
+        line.split_once(':').is_some_and(|(key, _)| {
+            matches!(
+                key.trim().trim_start_matches("- ").trim(),
+                "on" | "run" | "uses" | "runs-on" | "steps" | "jobs"
+            )
         })
     };
     // Only inspect siblings of this field. Do not inherit the kind from
@@ -456,7 +808,12 @@ pub(super) fn ui_name(prefix: &str, surface: &str, after: &str) -> bool {
         let tail = after[..end].split(['{', '}']).next().unwrap_or_default();
         head.split(',').chain(tail.split(',')).any(kind)
     } else {
-        before.lines().rev().nth(1).is_some_and(kind)
+        let prev_line = before.lines().rev().nth(1);
+        let next_line = after
+            .split_once('\n')
+            .and_then(|(_, rest)| rest.lines().next());
+        prev_line.is_some_and(kind)
+            || next_line.is_some_and(|line| kind(line) || workflow_sibling(line))
     }
 }
 
@@ -484,7 +841,7 @@ fn contacts(text: &str, base: usize, line: &str) -> Option<Vec<Span>> {
         let (end, skip) = sep.unwrap_or((rest.len(), 0));
         let part = rest[..end].trim_end();
         if !matches!(
-            form(part, true, false),
+            form(part, true, false, false),
             Some(Form::Field(EntityType::Person))
         ) {
             return None;
@@ -501,9 +858,13 @@ fn contacts(text: &str, base: usize, line: &str) -> Option<Vec<Span>> {
 }
 
 pub(super) fn locality(line: &str) -> bool {
-    let Some((postcode, town)) = line.trim().split_once(char::is_whitespace) else {
+    let Some((raw_postcode, town)) = line.trim().split_once(char::is_whitespace) else {
         return false;
     };
+    let postcode = ["D-", "DE-", "A-", "AT-", "CH-", "FL-", "LI-", "L-", "LU-"]
+        .iter()
+        .find_map(|prefix| raw_postcode.strip_prefix(prefix))
+        .unwrap_or(raw_postcode);
     if !(4..=5).contains(&postcode.len()) || !postcode.bytes().all(|c| c.is_ascii_digit()) {
         return false;
     }
@@ -527,4 +888,634 @@ fn address_continuation(text: &str, start: usize, end: usize) -> usize {
     } else {
         end
     }
+}
+
+fn push_person_span(
+    detector: &Stage2NerDetector,
+    text: &str,
+    ctx: &CodeContext,
+    score: Confidence,
+    (start, end): (usize, usize),
+    seen: &mut HashSet<Span>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), DetectorError> {
+    if start >= end {
+        return Ok(());
+    }
+    let span =
+        Span::within(text, start, end).map_err(|_| failed("invalid structured contact span"))?;
+    if !seen.insert(span) || findings.iter().any(|f| f.span.overlaps(&span)) {
+        return Ok(());
+    }
+    if let Some(finding) = checked_finding(
+        text,
+        span,
+        EntityType::Person,
+        score,
+        ctx,
+        &detector.config,
+        &detector.tech_allowlist_lower,
+    )? {
+        findings.push(finding);
+    }
+    Ok(())
+}
+
+// Lightweight line classifiers used by `code_awareness::analyze_raw_code` so
+// explicit contact XML/CSV/prose snippets remain protected under ContentHint::Code.
+pub(super) fn xml_contact_line(line: &str) -> bool {
+    if !line.contains('<') || !line.contains("</") {
+        return false;
+    }
+    let mut rest = line;
+    while let Some((_, after)) = rest.split_once('<') {
+        rest = after;
+        let tag_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+            .count();
+        if tag_len == 0 || tag_len > 48 {
+            continue;
+        }
+        let tag = &after[..tag_len];
+        let local = tag.rsplit(':').next().unwrap_or(tag);
+        if !explicit_contact_key(local) {
+            continue;
+        }
+        let Some((_, body_rest)) = after[tag_len..].split_once('>') else {
+            continue;
+        };
+        if let Some((body, _)) = body_rest.split_once(&format!("</{tag}>")) {
+            let trimmed = body.trim();
+            if !trimmed.contains('<')
+                && matches!(
+                    form(trimmed, true, true, false),
+                    Some(Form::Field(EntityType::Person))
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn csv_contact_header(line: &str) -> Option<(char, Vec<bool>)> {
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() || line.starts_with([' ', '\t']) {
+        return None;
+    }
+    for delim in [',', ';', '\t'] {
+        if !line.contains(delim) {
+            continue;
+        }
+        let mut flags = Vec::new();
+        let mut valid = true;
+        for part in line.split(delim) {
+            let col = part.trim().trim_start_matches('\u{feff}').trim_matches('"');
+            if col.is_empty()
+                || col.len() > 48
+                || !col
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                valid = false;
+                break;
+            }
+            let leaf = col.rsplit('.').next().unwrap_or(col);
+            flags.push(explicit_contact_key(leaf));
+        }
+        if valid && flags.len() >= 2 && flags.iter().any(|&b| b) {
+            return Some((delim, flags));
+        }
+    }
+    None
+}
+
+pub(super) fn prose_cue_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains([';', '{', '}', '(', ')'])
+        || trimmed.contains("=>")
+        || trimmed.contains("::")
+    {
+        return false;
+    }
+    find_prose_cue_spans(trimmed).next().is_some()
+}
+
+fn recover_structured_contacts(
+    detector: &Stage2NerDetector,
+    text: &str,
+    ctx: &CodeContext,
+    score: Confidence,
+    seen: &mut HashSet<Span>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), DetectorError> {
+    // 1. XML tags with explicit contact names (`<fullName>Liora Fiktiva</fullName>`).
+    if text.contains('<') && text.contains("</") {
+        for (lt, _) in text.match_indices('<') {
+            let after = &text[lt + 1..];
+            let tag_len = after
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
+                .count();
+            if tag_len == 0 || tag_len > 48 {
+                continue;
+            }
+            let tag = &after[..tag_len];
+            let local = tag.rsplit(':').next().unwrap_or(tag);
+            if !explicit_contact_key(local) {
+                continue;
+            }
+            let after_tag = &after[tag_len..];
+            let Some(gt) = after_tag.find('>') else {
+                continue;
+            };
+            if gt > 128 || after_tag[..gt].contains('<') || after_tag[..gt].ends_with('/') {
+                continue;
+            }
+            let body_offset = lt + 1 + tag_len + gt + 1;
+            let body_rest = &text[body_offset..];
+            let limit = body_rest.len().min(128);
+            let limit = (limit.saturating_sub(3)..=limit)
+                .rev()
+                .find(|&n| body_rest.is_char_boundary(n))
+                .unwrap_or(0);
+            let close = format!("</{tag}>");
+            let Some(close_idx) = body_rest[..limit].find(&close) else {
+                continue;
+            };
+            let body = &body_rest[..close_idx];
+            if body.contains('<') {
+                continue;
+            }
+            let lead = body.len() - body.trim_start().len();
+            let trimmed = body.trim();
+            if matches!(
+                form(trimmed, true, true, false),
+                Some(Form::Field(EntityType::Person))
+            ) {
+                push_person_span(
+                    detector,
+                    text,
+                    ctx,
+                    score,
+                    (body_offset + lead, body_offset + lead + trimmed.len()),
+                    seen,
+                    findings,
+                )?;
+            }
+        }
+    }
+
+    // 2. SQL `INSERT INTO <table> (<cols>) VALUES (<vals>)` with explicit contact columns.
+    if text.contains('(') {
+        for (pos, _) in text.match_indices('(') {
+            let start = (pos.saturating_sub(256)..=pos)
+                .find(|&at| text.is_char_boundary(at))
+                .unwrap_or(pos);
+            let mut words = text[start..pos].split_ascii_whitespace().rev();
+            let Some(table) = words.next() else {
+                continue;
+            };
+            if table.contains(['(', ')', ';']) {
+                continue;
+            }
+            if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("into"))
+                || !words
+                    .next()
+                    .is_some_and(|w| w.eq_ignore_ascii_case("insert"))
+            {
+                continue;
+            }
+            let Some((cols_str, after_cols)) = text[pos + 1..].split_once(')') else {
+                continue;
+            };
+            if cols_str.len() > 1024 {
+                continue;
+            }
+            let cols: Vec<bool> = cols_str
+                .split(',')
+                .map(|c| {
+                    let name = c.trim().trim_matches(['"', '`', '[', ']']);
+                    explicit_contact_key(name)
+                })
+                .collect();
+            if cols.is_empty() || !cols.iter().any(|&b| b) {
+                continue;
+            }
+            let after_ws = after_cols.trim_start();
+            let Some(rest) = after_ws
+                .get(..6)
+                .filter(|w| w.eq_ignore_ascii_case("values"))
+                .map(|_| &after_ws[6..])
+            else {
+                continue;
+            };
+            let mut cur = rest.trim_start();
+            while let Some(tuple_body) = cur.strip_prefix('(') {
+                let Some((cells, after_tuple)) = parse_sql_tuple(text, tuple_body) else {
+                    break;
+                };
+                if cells.len() == cols.len() {
+                    for (&is_contact, (c_start, c_end)) in cols.iter().zip(cells.iter()) {
+                        if !is_contact || c_start >= c_end {
+                            continue;
+                        }
+                        let raw = text[*c_start..*c_end].trim();
+                        if raw.len() < 4 {
+                            continue;
+                        }
+                        let quote = raw.as_bytes()[0];
+                        if !matches!(quote, b'\'' | b'"') || raw.as_bytes()[raw.len() - 1] != quote
+                        {
+                            continue;
+                        }
+                        let inner_start = *c_start
+                            + (text[*c_start..*c_end].len()
+                                - text[*c_start..*c_end].trim_start().len())
+                            + 1;
+                        let inner = &raw[1..raw.len() - 1];
+                        let lead = inner.len() - inner.trim_start().len();
+                        let trimmed = inner.trim();
+                        if matches!(
+                            form(trimmed, true, true, false),
+                            Some(Form::Field(EntityType::Person))
+                        ) {
+                            push_person_span(
+                                detector,
+                                text,
+                                ctx,
+                                score,
+                                (inner_start + lead, inner_start + lead + trimmed.len()),
+                                seen,
+                                findings,
+                            )?;
+                        }
+                    }
+                }
+                let Some(next) = after_tuple.trim_start().strip_prefix(',') else {
+                    break;
+                };
+                cur = next.trim_start();
+            }
+        }
+    }
+
+    // 3. CSV / TSV exports with explicit contact header columns (`id,contact\n7,Liora Fiktiva`).
+    if text.contains('\n') && text.contains([',', ';', '\t']) {
+        let mut offset = 0usize;
+        let mut active_csv: Option<(char, Vec<bool>)> = None;
+        for raw_line in text.split_inclusive('\n') {
+            let line_start = offset;
+            offset += raw_line.len();
+            let line = raw_line.trim_end_matches(['\r', '\n']);
+            if line.trim().is_empty() {
+                active_csv = None;
+                continue;
+            }
+            if let Some((delim, flags)) = &active_csv {
+                let cells = split_csv_cells(line, *delim);
+                if cells.len() == flags.len() {
+                    for (&is_contact, (c_start, c_end)) in flags.iter().zip(cells.iter()) {
+                        if !is_contact {
+                            continue;
+                        }
+                        let raw = &line[*c_start..*c_end];
+                        let trimmed_outer = raw.trim();
+                        let outer_lead = raw.len() - raw.trim_start().len();
+                        let (inner, quote_pad) = if trimmed_outer.len() >= 2
+                            && trimmed_outer.starts_with('"')
+                            && trimmed_outer.ends_with('"')
+                        {
+                            (&trimmed_outer[1..trimmed_outer.len() - 1], 1usize)
+                        } else {
+                            (trimmed_outer, 0usize)
+                        };
+                        let inner_lead = inner.len() - inner.trim_start().len();
+                        let val = inner.trim();
+                        if matches!(
+                            form(val, true, true, false),
+                            Some(Form::Field(EntityType::Person))
+                        ) {
+                            let abs_start =
+                                line_start + c_start + outer_lead + quote_pad + inner_lead;
+                            push_person_span(
+                                detector,
+                                text,
+                                ctx,
+                                score,
+                                (abs_start, abs_start + val.len()),
+                                seen,
+                                findings,
+                            )?;
+                        }
+                    }
+                    continue;
+                }
+            }
+            active_csv = csv_contact_header(line);
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_sql_tuple<'a>(
+    full_text: &'a str,
+    tuple_body: &'a str,
+) -> Option<(Vec<(usize, usize)>, &'a str)> {
+    let base = full_text.len() - tuple_body.len();
+    let mut cells = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    let mut bytes = tuple_body.bytes().enumerate().peekable();
+    while let Some((i, b)) = bytes.next() {
+        if let Some(q) = quote {
+            if b == b'\\' {
+                bytes.next();
+            } else if b == q {
+                if bytes.peek().is_some_and(|&(_, next)| next == q) {
+                    bytes.next();
+                } else {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                cells.push((base + start, base + i));
+                return Some((cells, &tuple_body[i + 1..]));
+            }
+            b',' if depth == 0 => {
+                cells.push((base + start, base + i));
+                start = i + 1;
+            }
+            _ => (),
+        }
+    }
+    None
+}
+
+fn split_csv_cells(line: &str, delim: char) -> Vec<(usize, usize)> {
+    let mut cells = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek().is_some_and(|&(_, next)| next == '"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+        } else if c == '"' && line[start..i].trim().is_empty() {
+            in_quotes = true;
+        } else if c == delim {
+            cells.push((start, i));
+            start = i + c.len_utf8();
+        }
+    }
+    cells.push((start, line.len()));
+    cells
+}
+
+fn strip_phrase_ci<'a>(s: &'a str, phrase: &str) -> Option<&'a str> {
+    let mut s_chars = s.char_indices();
+    for p in phrase.chars() {
+        let (_, sc) = s_chars.next()?;
+        let matches = if p == 'ß' {
+            matches!(sc, 'ß' | 'ẞ')
+        } else if p.is_ascii() {
+            sc.is_ascii() && sc.eq_ignore_ascii_case(&p)
+        } else {
+            sc == p
+        };
+        if !matches {
+            return None;
+        }
+    }
+    let consumed = s_chars.next().map_or(s.len(), |(idx, _)| idx);
+    Some(&s[consumed..])
+}
+
+fn is_nobiliary_particle(word: &str) -> bool {
+    matches!(
+        word,
+        "van"
+            | "der"
+            | "von"
+            | "vom"
+            | "zu"
+            | "zur"
+            | "den"
+            | "de"
+            | "di"
+            | "du"
+            | "del"
+            | "da"
+            | "dos"
+            | "das"
+            | "la"
+            | "le"
+            | "al"
+            | "bin"
+    )
+}
+
+fn is_prose_trailing_stopword(word: &str) -> bool {
+    matches!(
+        word,
+        "Monday"
+            | "Tuesday"
+            | "Wednesday"
+            | "Thursday"
+            | "Friday"
+            | "Saturday"
+            | "Sunday"
+            | "Montag"
+            | "Dienstag"
+            | "Mittwoch"
+            | "Donnerstag"
+            | "Freitag"
+            | "Samstag"
+            | "Sonntag"
+            | "Today"
+            | "Tomorrow"
+            | "Yesterday"
+            | "Heute"
+            | "Morgen"
+            | "Gestern"
+    )
+}
+
+fn extract_prose_name_span(text: &str, cue_end: usize) -> Option<(usize, usize)> {
+    let rest = &text[cue_end..];
+    let ws = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    if ws == 0 {
+        return None;
+    }
+    let after_ws = &rest[ws..];
+    let (backtick, body_start_offset) = if after_ws.starts_with('`') {
+        (true, cue_end + ws + 1)
+    } else {
+        (false, cue_end + ws)
+    };
+    let line_rest = &text[body_start_offset..];
+    let line = line_rest.split(['\n', '\r']).next().unwrap_or_default();
+    let scan_slice = if backtick {
+        line.split_once('`')?.0
+    } else {
+        line
+    };
+    let mut words: Vec<&str> = Vec::new();
+    let mut end_rel = 0usize;
+    let mut pos = 0usize;
+    while pos < scan_slice.len() && words.len() < 5 {
+        if pos > 0 {
+            let space_run = scan_slice[pos..].bytes().take_while(|&b| b == b' ').count();
+            if space_run == 0 {
+                break;
+            }
+            pos += space_run;
+        }
+        let tok_len = scan_slice[pos..]
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(scan_slice.len() - pos);
+        if tok_len == 0 {
+            break;
+        }
+        let raw_tok = &scan_slice[pos..pos + tok_len];
+        let honorific = matches!(raw_tok, "Dr." | "Prof.");
+        let clean = if honorific {
+            raw_tok
+        } else {
+            raw_tok.trim_end_matches(['.', ',', ';', '!', '?', ':', ')', ']', '"', '\''])
+        };
+        let had_punct = clean.len() < raw_tok.len();
+        if clean.is_empty() {
+            break;
+        }
+        if !words.is_empty() && !had_punct && is_nobiliary_particle(clean) {
+            // Only accept a particle if the following token is a capitalized name word.
+            let next_pos = pos + tok_len;
+            let next_trimmed = scan_slice[next_pos..].trim_start_matches(' ');
+            let next_tok = next_trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches(['.', ',', ';', '!', '?', ':', ')', ']', '"', '\'']);
+            if !next_tok.is_empty() && name_words(&[next_tok]) {
+                words.push(clean);
+                pos += tok_len;
+                end_rel = pos;
+                continue;
+            }
+            break;
+        }
+        if words.len() >= 2 && is_prose_trailing_stopword(clean) {
+            break;
+        }
+        if !name_words(&[clean]) {
+            break;
+        }
+        words.push(clean);
+        end_rel = pos + clean.len();
+        pos += tok_len;
+        if had_punct {
+            break;
+        }
+    }
+    if backtick && end_rel != scan_slice.len() {
+        return None;
+    }
+    if words.len() < 2 || has_legal_company_suffix(&words) {
+        return None;
+    }
+    Some((body_start_offset, body_start_offset + end_rel))
+}
+
+fn find_prose_cue_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    const CI_PHRASES: &[&str] = &[
+        "ich heiße",
+        "ich heisse",
+        "mein name ist",
+        "der name lautet",
+        "ihr name lautet",
+        "sein name lautet",
+        "my name is",
+        "the name is",
+        "please contact",
+        "signed by",
+        "authored by",
+    ];
+    const CASE_SALUTATIONS: &[&str] = &[
+        "Herrn", "Herr", "Frau", "Mrs.", "Mrs", "Mr.", "Mr", "Ms.", "Ms",
+    ];
+
+    text.char_indices().filter_map(|(i, c)| {
+        let boundary = i == 0
+            || text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|prev| !prev.is_alphanumeric() && prev != '_');
+        if !boundary {
+            return None;
+        }
+        let rest = &text[i..];
+        let cue_end = match c {
+            'i' | 'I' | 'm' | 'M' | 'd' | 'D' | 's' | 'S' | 't' | 'T' | 'p' | 'P' | 'a' | 'A' => {
+                CI_PHRASES
+                    .iter()
+                    .find_map(|phrase| {
+                        strip_phrase_ci(rest, phrase).map(|tail| text.len() - tail.len())
+                    })
+                    .or_else(|| {
+                        if c == 'M' {
+                            CASE_SALUTATIONS.iter().find_map(|sal| {
+                                rest.strip_prefix(sal).map(|tail| text.len() - tail.len())
+                            })
+                        } else {
+                            None
+                        }
+                    })
+            }
+            'H' | 'F' => CASE_SALUTATIONS
+                .iter()
+                .find_map(|sal| rest.strip_prefix(sal).map(|tail| text.len() - tail.len())),
+            _ => None,
+        }?;
+        let (start, end) = extract_prose_name_span(text, cue_end)?;
+        if text[..cue_end]
+            .get(cue_end.saturating_sub("please contact".len())..)
+            .is_some_and(|s| s.eq_ignore_ascii_case("please contact"))
+            && text[start..end].eq_ignore_ascii_case("Customer Support")
+        {
+            return None;
+        }
+        Some((start, end))
+    })
+}
+
+fn recover_prose_cues(
+    detector: &Stage2NerDetector,
+    text: &str,
+    ctx: &CodeContext,
+    score: Confidence,
+    seen: &mut HashSet<Span>,
+    findings: &mut Vec<Finding>,
+) -> Result<(), DetectorError> {
+    for range in find_prose_cue_spans(text) {
+        push_person_span(detector, text, ctx, score, range, seen, findings)?;
+    }
+    Ok(())
 }

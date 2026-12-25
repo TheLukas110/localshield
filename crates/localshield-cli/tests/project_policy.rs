@@ -279,7 +279,7 @@ async fn proxy_dictionary_all_gates_stable_placeholders_and_secret_block() {
     fs::write(fixture.global(), format!("dictionary = ['{GLOBAL_TERM}', 'SynthAlphaBeta', 'BetaGammaSynth', 'sk-ant-api03-FakeLocalShieldSyntheticTestKey']")).unwrap();
     fs::write(
         fixture.project().join(".localshield.toml"),
-        format!("dictionary = ['{PROJECT_TERM}']"),
+        format!("dictionary = ['{PROJECT_TERM}', '1767657600', '1073741824', '4.2.3.0']"),
     )
     .unwrap();
     let captured = Arc::new(Mutex::new(Vec::new()));
@@ -366,8 +366,46 @@ async fn proxy_dictionary_all_gates_stable_placeholders_and_secret_block() {
         .unwrap();
     assert_eq!(response.status(), 503);
     assert!(captured.lock().unwrap().is_empty());
+
+    // Technical field context may disambiguate a Stage 1 checksum or IP.
+    // An independent project dictionary must still see the entire scalar.
+    for (field, value) in [
+        ("timestamp", serde_json::json!(1767657600)),
+        ("size", serde_json::json!(1073741824)),
+        ("assemblyVersion", serde_json::json!("4.2.3.0")),
+    ] {
+        let body = serde_json::json!({
+            "messages":[{"role":"assistant","content":[
+                {"type":"tool_use","id":"tool_synth","name":"lookup","input":{(field):value}}
+            ]}]
+        })
+        .to_string();
+        let response = client
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        if value.is_string() {
+            assert_eq!(response.status(), 200);
+            let sent = captured.lock().unwrap().pop().unwrap();
+            assert_eq!(sent, body.replace("4.2.3.0", "<KUNDE_3>").as_bytes());
+        } else {
+            assert_eq!(response.status(), 422);
+        }
+        assert!(captured.lock().unwrap().is_empty());
+    }
     let on_disk = fs::read_to_string(&audit).unwrap();
-    for value in [GLOBAL_TERM, PROJECT_TERM, secret] {
+    let protected = [
+        GLOBAL_TERM,
+        PROJECT_TERM,
+        secret,
+        "1767657600",
+        "1073741824",
+        "4.2.3.0",
+    ];
+    for value in protected {
         assert!(!on_disk.contains(value));
     }
     assert!(localshield_audit::verify_file(&audit).is_ok());
@@ -384,7 +422,7 @@ async fn proxy_dictionary_all_gates_stable_placeholders_and_secret_block() {
     }
     drop(proxy);
     let logs = fs::read_to_string(fixture.0.join("proxy.stderr")).unwrap();
-    for value in [GLOBAL_TERM, PROJECT_TERM, secret] {
+    for value in protected {
         assert!(!logs.contains(value));
     }
     server.abort();

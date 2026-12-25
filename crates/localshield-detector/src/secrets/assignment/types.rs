@@ -50,6 +50,9 @@ pub(super) fn after_type(text: &str) -> Option<&str> {
             }
             b'\'' if depth > 0 || text[..i].ends_with('&') || text[..i].ends_with("+ ") => (),
             b' ' | b'\t' | b'_' | b'?' => (),
+            b'!' if text.as_bytes().get(i + 1).is_none_or(|b| {
+                matches!(b, b' ' | b'\t' | b'}' | b')' | b',' | b']' | b'\n' | b'\r')
+            }) => {}
             _ if b.is_ascii_alphanumeric() => (),
             _ => break,
         }
@@ -85,41 +88,50 @@ pub(super) fn after_type(text: &str) -> Option<&str> {
             .split("::")
             .all(|part| ident(part.trim()))
         && (initializer || rest.starts_with([',', ';', ')', '}', '{']));
-    let primitive = matches!(
-        ty.strip_suffix('?').unwrap_or(ty),
-        "str"
-            | "String"
-            | "string"
-            | "bytes"
-            | "number"
-            | "bool"
-            | "boolean"
-            | "int"
-            | "uint"
-            | "usize"
-            | "isize"
-            | "f32"
-            | "f64"
-            | "char"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "c_char"
-            | "c_int"
-            | "c_void"
-            | "c_uint"
-            | "c_long"
-            | "c_ulong"
-            | "passwd"
-    );
-    let nominal = (initializer || rest.starts_with([',', ')', ';', '{', '`']))
+    let graphql = ty
+        .strip_suffix('!')
+        .is_some_and(|base| matches!(base, "String" | "Int" | "Float" | "Boolean" | "ID"));
+    let primitive = graphql
+        || matches!(
+            ty.strip_suffix('?').unwrap_or(ty),
+            "str"
+                | "String"
+                | "string"
+                | "bytes"
+                | "number"
+                | "bool"
+                | "boolean"
+                | "Boolean"
+                | "int"
+                | "Int"
+                | "Float"
+                | "ID"
+                | "uint"
+                | "usize"
+                | "isize"
+                | "f32"
+                | "f64"
+                | "char"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "c_char"
+                | "c_int"
+                | "c_void"
+                | "c_uint"
+                | "c_long"
+                | "c_ulong"
+                | "passwd"
+        );
+    let nominal = !ty.ends_with('!')
+        && (initializer || rest.starts_with([',', ')', ';', '{', '`']))
         && (ty.starts_with(|c: char| c.is_ascii_uppercase()) || ty.starts_with("__"))
         && ident(ty);
     (complex || path || primitive || nominal).then_some(rest)

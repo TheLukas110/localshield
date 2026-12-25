@@ -3,7 +3,7 @@
 //! A header, type, checksum collision or content hint alone is insufficient.
 
 use crate::Scan;
-use localshield_core::EntityType;
+use localshield_core::{EntityType, ScalarKind};
 
 mod ordinals;
 mod series;
@@ -219,6 +219,193 @@ fn context(text: &str, at: usize) -> Option<(&str, &str, &str)> {
     Some((&text[lo..start], line, after))
 }
 
+fn is_timestamp_var(lower: &str) -> bool {
+    matches!(
+        lower,
+        "timestamp"
+            | "timestamp_s"
+            | "timestamp_sec"
+            | "timestamp_secs"
+            | "timestamp_ms"
+            | "timestamp_us"
+            | "timestamp_ns"
+            | "timestamp_utc"
+            | "timestamp_utc_ms"
+            | "timestampms"
+            | "epoch"
+            | "epoch_s"
+            | "epoch_ms"
+            | "epochms"
+            | "unix_time"
+            | "unix_ts"
+            | "unix_timestamp"
+            | "unix_epoch"
+            | "unixtimestamp"
+            | "ts_ms"
+            | "created_at"
+            | "createdat"
+            | "updated_at"
+            | "updatedat"
+            | "expires_at"
+            | "expiresat"
+            | "issued_at"
+            | "issuedat"
+            | "not_before"
+            | "not_after"
+            | "mtime"
+            | "ctime"
+            | "atime"
+    ) || lower.ends_with("_timestamp")
+        || lower.ends_with("_timestamp_ms")
+        || lower.ends_with("_epoch")
+}
+
+fn is_size_var(lower: &str) -> bool {
+    matches!(
+        lower,
+        "size"
+            | "bytes"
+            | "byte_size"
+            | "bytesize"
+            | "buf_size"
+            | "bufsize"
+            | "buffer_size"
+            | "buffersize"
+            | "chunk_size"
+            | "chunksize"
+            | "page_size"
+            | "pagesize"
+            | "block_size"
+            | "blocksize"
+            | "max_size"
+            | "maxsize"
+            | "min_size"
+            | "minsize"
+            | "file_size"
+            | "filesize"
+            | "mem_size"
+            | "memsize"
+            | "memory_size"
+            | "memorysize"
+            | "stack_size"
+            | "stacksize"
+            | "heap_size"
+            | "heapsize"
+            | "window_size"
+            | "windowsize"
+            | "frame_size"
+            | "framesize"
+            | "payload_size"
+            | "payloadsize"
+            | "capacity"
+            | "max_bytes"
+            | "maxbytes"
+            | "limit_bytes"
+            | "alignment"
+            | "align"
+            | "stride"
+            | "pow2"
+            | "power_of_two"
+    ) || lower.ends_with("_size")
+        || lower.ends_with("_bytes")
+        || lower.ends_with("_capacity")
+}
+
+// Bare ungrouped numeric literals under explicit timestamp/epoch or size/capacity
+// bindings can accidentally satisfy AT-SVNR Mod-11 or Luhn check digits.
+// Never suppresses formatted values (with spaces/dashes), comments, or unrelated names.
+fn typed_numeric_binding(line: &str, digits: &str, kind: &EntityType) -> bool {
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let line_start = line.as_ptr() as usize;
+    let digits_start = digits.as_ptr() as usize;
+    let Some(offset) = digits_start.checked_sub(line_start) else {
+        return false;
+    };
+    if offset + digits.len() > line.len() {
+        return false;
+    }
+    let after = &line[offset + digits.len()..];
+    let suffix_len = after
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    if !super::integer_suffix(&after.as_bytes()[..suffix_len]) {
+        return false;
+    }
+    let tail = after[suffix_len..].trim_start();
+    if !tail.is_empty()
+        && !tail.starts_with([';', ',', '}', ')', '\r', '#'])
+        && !tail.starts_with("//")
+    {
+        return false;
+    }
+    let before = line[..offset].trim_end();
+    let Some(lhs) = before
+        .strip_suffix('=')
+        .or_else(|| before.strip_suffix(':'))
+    else {
+        return false;
+    };
+    if lhs.ends_with(['=', '!', '<', '>', ':']) {
+        return false;
+    }
+    let lhs = lhs.trim_end();
+    // Strip optional inline type annotation (`let size: usize = ...`).
+    let lhs = lhs
+        .rsplit_once(':')
+        .filter(|(_, ty)| {
+            let ty = ty.trim();
+            !ty.is_empty()
+                && ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':'))
+        })
+        .map_or(lhs, |(head, _)| head.trim_end());
+    let raw_name = lhs
+        .trim_end_matches(['"', '\''])
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    numeric_kind(raw_name).is_some_and(|context| numeric_value(context, digits, kind))
+}
+
+pub(super) fn numeric_kind(raw_name: &str) -> Option<ScalarKind> {
+    if raw_name.is_empty() || data_name(&raw_name.to_ascii_uppercase()) {
+        return None;
+    }
+    let lower = raw_name.to_ascii_lowercase();
+    if is_timestamp_var(&lower) {
+        Some(ScalarKind::Timestamp)
+    } else {
+        is_size_var(&lower).then_some(ScalarKind::Size)
+    }
+}
+
+pub(super) fn numeric_value(context: ScalarKind, digits: &str, kind: &EntityType) -> bool {
+    if !matches!(kind, EntityType::SvnrAt | EntityType::CreditCard)
+        || digits.starts_with('0')
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    let Ok(val) = digits.parse::<u128>() else {
+        return false;
+    };
+    if context == ScalarKind::Timestamp {
+        return match (kind, digits.len()) {
+            (EntityType::SvnrAt, 10) => (1_000_000_000..=2_500_000_000).contains(&val),
+            (EntityType::CreditCard, 13) => (1_000_000_000_000..=2_500_000_000_000).contains(&val),
+            (EntityType::CreditCard, 16) => {
+                (1_000_000_000_000_000..=2_500_000_000_000_000).contains(&val)
+            }
+            _ => false,
+        };
+    }
+    context == ScalarKind::Size && val.is_power_of_two()
+}
+
 pub(super) fn filter(scan: &mut Scan<'_>) {
     ordinals::feedback(scan);
     let generated = scan
@@ -241,7 +428,8 @@ pub(super) fn filter(scan: &mut Scan<'_>) {
         !(generated && series::verified(before, line, after, digits)
             || f.entity_type == EntityType::SvnrAt
                 && binding(before, line, after, digits, generated)
-            || type_level(before, line, after, digits))
+            || type_level(before, line, after, digits)
+            || typed_numeric_binding(line, digits, &f.entity_type))
     });
 }
 

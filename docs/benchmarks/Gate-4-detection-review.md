@@ -210,8 +210,26 @@ Anfrage nicht. Die konkrete Fehlerklasse wurde hier nicht protokolliert.
 Eine Zeitüberschreitung ist deshalb nur eine mögliche Erklärung. Der
 Release-Lauf und der separate Debug-Lauf bestanden diesen Test.
 Fünf weitere isolierte Debug-Wiederholungen bestanden mit 100/100 Prüfungen.
-Den Befund bei Bedarf mit Metadaten zum Fehlercode und zur Anzahl der
-Mock-Aufrufe weiter untersuchen. Die bestehenden Zeitlimits blieben unverändert.
+
+**Nachmessung am 25.12.2026.** Bei einem weiteren Debug-Lauf mit
+`nice -n 19` unter hoher Build-Last lieferten die Paare `(0, 0)` und
+`(0, 1)` jeweils HTTP 503 mit `localshield_timeout`. Beide Male erhielt
+der Mock **null Anfragen**. Die ursprünglich beobachteten drei Antworten
+lassen sich mangels Fehlercode nicht rückwirkend zuordnen.
+
+Eine separate Messkopie erfasste nur Stufe, Laufzeit, Wartezeit und
+Fehlerstatus. Auf einem CPU-Kern bestanden ohne Konkurrenz alle 20 Prüfungen
+in 0,58 s. Mit zwei konkurrierenden Prozessen auf demselben Kern und
+gleichzeitigem Release-Build brachen die beiden Anfragen erneut vor dem
+Versand ab. Das äußere Zwei-Sekunden-Limit griff nach 2.021 ms im
+[HTTP-Worker](../../crates/localshield-proxy/src/http.rs#L78) und nach
+2.137 ms im [MCP-Worker](../../crates/localshield-mcp/src/lib.rs#L201).
+Die Stufenbezeichnungen `Parse` und `Detect` beziehen sich jeweils auf die
+gesamte Aufbereitung der Anfrage. Die Worker beendeten ihre lokale Arbeit
+später und konnten selbst keine Verbindung aufbauen. Die Zeitlimits
+blieben unverändert. Bei fünf Wiederholungen mit `nice -n 19` während
+des Release-Builds ohne zusätzliche Last auf einem festgelegten Kern
+bestanden alle 100 Prüfungen.
 
 ```sh
 cargo test --offline --locked -p localshield-cli --test code_safety -- labeled_contacts_keep_stricter_one_way_neighbors --nocapture
@@ -235,4 +253,9 @@ After a fix, keep the input and goal, remove its resolved TSV entry and rerun
 strict mode. Debug and release produced identical strict reports. A separate
 low-priority debug run under concurrent load returned three unexpected 503s
 in an existing contact test. Five isolated repeats passed all 100 checks.
-This review left the detector and proxy logic unchanged.
+On 25 December a separate timing probe reproduced two request timeouts
+under severe CPU contention. The outer HTTP and MCP worker deadlines fired
+before either request reached the mock. The original three failures lack
+the diagnostic data needed to classify them retrospectively. Five more
+low-priority runs during a release build without extra processes pinned
+to the same CPU passed all 100 checks.

@@ -210,6 +210,25 @@ fn expected_hex(text: &str, at: usize) -> Option<Range<usize>> {
     None
 }
 
+fn labeled_indices(line: &str) -> bool {
+    let Some((label, rest)) = line.split_once(':') else {
+        return false;
+    };
+    if !matches!(
+        label.trim().to_ascii_lowercase().as_str(),
+        "indices" | "indexes" | "columns" | "positions"
+    ) {
+        return false;
+    }
+    let items: Vec<_> = rest.split_ascii_whitespace().collect();
+    items.len() >= 8
+        && items
+            .iter()
+            .copied()
+            .map(decimal)
+            .eq((0..items.len() as u32).map(Some))
+}
+
 fn ranges(text: &str) -> Vec<Range<usize>> {
     let mut verified = Vec::new();
     let mut base = 0;
@@ -242,7 +261,11 @@ fn ranges(text: &str) -> Vec<Range<usize>> {
         previous = None;
         if let Some(len) = macro_indices(line, &text[base..]) {
             verified.push(base..base + len);
-        } else if counted_indices(body) || bit_columns(body) || index_columns(body) {
+        } else if counted_indices(body)
+            || bit_columns(body)
+            || index_columns(body)
+            || labeled_indices(body)
+        {
             verified.push(start..base);
         } else if comment && body.starts_with('0') {
             if diagram(body, &text[base..]) {

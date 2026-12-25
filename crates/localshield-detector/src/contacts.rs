@@ -39,26 +39,149 @@ fn mailbox<'a>(before: &'a str, after: &str) -> &'a str {
     if after.starts_with('|') {
         local = local.rsplit('|').next().unwrap_or_default();
     }
+    let mut from_query = false;
+    if let Some((head, tail)) = local.rsplit_once(['?', '&']) {
+        if tail.contains('=') && (head.is_empty() || head.contains('=') || after.starts_with('&')) {
+            local = tail;
+            from_query = true;
+        }
+    }
     if let Some((key, value)) = local.split_once('=') {
-        if value.starts_with('\'')
-            || ["email", "mail", "user", "username", "login", "to", "from"]
-                .iter()
-                .any(|label| key.eq_ignore_ascii_case(label))
+        let query_key = from_query
+            && !key.is_empty()
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if query_key
+            || value.starts_with('\'')
+            || [
+                "email",
+                "e-mail",
+                "mail",
+                "user",
+                "username",
+                "login",
+                "to",
+                "from",
+                "cc",
+                "bcc",
+                "recipient",
+                "sender",
+                "account",
+                "contact",
+                "owner",
+                "author",
+                "reply_to",
+                "reply-to",
+                "addr",
+                "address",
+            ]
+            .iter()
+            .any(|label| key.eq_ignore_ascii_case(label))
         {
             local = value;
         }
     }
-    for mark in ["**", "__", "*", "'", "~"] {
+    for mark in ["**", "__", "*", "_", "'", "~"] {
         if after.starts_with(mark) {
             if let Some(inner) = local.strip_prefix(mark) {
                 return inner;
             }
         }
     }
+    // Strip unified-diff line prefix (`+` / `-`) only at column 0 of a line.
+    if local.len() > 1
+        && local.starts_with(['+', '-'])
+        && before
+            .len()
+            .checked_sub(local.len())
+            .is_some_and(|pos| pos == 0 || before.as_bytes()[pos - 1] == b'\n')
+    {
+        return &local[1..];
+    }
     local
 }
 
+// Distinguish SSH/Git remote connection targets (`ssh://git@host/repo`,
+// `git@host:org/repo.git`, `ssh -p 2222 deploy@host`) from email addresses.
+fn is_ssh_or_git_target(text: &str, start: usize, end: usize, local: &str) -> bool {
+    let before = &text[..start];
+    let after = &text[end..];
+    // 1. Explicit `ssh://` or `git+ssh://` URI scheme directly before user@host.
+    if before
+        .as_bytes()
+        .last_chunk::<6>()
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(b"ssh://"))
+    {
+        return true;
+    }
+    // 2. SCP-style Git/SSH target `user@host:path/to/repo.git` (colon followed by
+    //    a non-whitespace path, not a port or prose colon).
+    if let Some(rest) = after.strip_prefix(':') {
+        let path = rest
+            .split(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';')
+            })
+            .next()
+            .unwrap_or_default();
+        if !path.is_empty()
+            && !path.bytes().all(|b| b.is_ascii_digit())
+            && (local.eq_ignore_ascii_case("git") || path.ends_with(".git") || path.contains('/'))
+        {
+            let line_before = before.rsplit('\n').next().unwrap_or(before);
+            if local.eq_ignore_ascii_case("git")
+                || path.ends_with(".git")
+                || line_before
+                    .split_whitespace()
+                    .any(|w| matches!(w, "git" | "scp" | "rsync" | "sftp" | "ssh"))
+            {
+                return true;
+            }
+        }
+    }
+    // 3. Explicit `ssh` / `scp` / `sftp` / `rsync` command immediately preceding flags + target.
+    let line_before = before.rsplit('\n').next().unwrap_or(before);
+    let segment = line_before
+        .rsplit([';', '|', '&'])
+        .next()
+        .unwrap_or(line_before)
+        .trim_start()
+        .trim_start_matches(['$', '#'])
+        .trim_start();
+    let mut tokens = segment.split_whitespace();
+    let Some(cmd) = tokens.next() else {
+        return false;
+    };
+    let tool = cmd.rsplit('/').next().unwrap_or(cmd);
+    if !matches!(tool, "ssh" | "scp" | "sftp" | "rsync") {
+        return false;
+    }
+    // Every intermediate token before `user@host` must be a CLI option or option value.
+    let mut expect_opt_arg = false;
+    for tok in tokens {
+        if expect_opt_arg {
+            expect_opt_arg = false;
+            continue;
+        }
+        if tok.starts_with('-') {
+            // Options like `-p`, `-i`, `-o`, `-l`, `-F`, `-J`, `-P` take a following argument.
+            if matches!(
+                tok,
+                "-p" | "-P" | "-i" | "-o" | "-l" | "-F" | "-J" | "-c" | "-b" | "-e"
+            ) {
+                expect_opt_arg = true;
+            }
+            continue;
+        }
+        return false;
+    }
+    !expect_opt_arg
+}
+
 fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
+    if scan.template_host_separators.contains(&at) {
+        return Ok(());
+    }
     let domain = scan.text[at + 1..]
         .split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '\u{300}'..='\u{36f}'))
         .next()
@@ -69,7 +192,19 @@ fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
     };
     let end = at + 1 + domain.len();
     let local = mailbox(&scan.text[..at], &scan.text[end..]);
+    // Reject pure template placeholders like `${DB_PASSWORD}@host` or `{pass}@host`.
+    let template_local = local
+        .strip_prefix("${")
+        .or_else(|| local.strip_prefix('{'))
+        .and_then(|s| s.strip_suffix('}'))
+        .is_some_and(|inner| {
+            !inner.is_empty()
+                && inner
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+        });
     if local.is_empty()
+        || template_local
         || local == "\"\""
         || local.starts_with('.')
         || local.ends_with('.')
@@ -83,6 +218,9 @@ fn email(scan: &mut Scan<'_>, at: usize) -> Result<(), DetectorError> {
         return Ok(());
     }
     let start = at - local.len();
+    if is_ssh_or_git_target(scan.text, start, end, local) {
+        return Ok(());
+    }
     let mut normalized = String::with_capacity(end - start);
     normalized.push_str(local);
     normalized.push('@');
@@ -157,6 +295,21 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
     Ok(())
 }
 
+fn dd_mm_yyyy(raw: &str) -> bool {
+    let mut parts = raw.split('.');
+    let (Some(d), Some(m), Some(y), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    if d.len() != 2 || m.len() != 2 || y.len() != 4 {
+        return false;
+    }
+    matches!(d.parse::<u8>(), Ok(1..=31))
+        && matches!(m.parse::<u8>(), Ok(1..=12))
+        && matches!(y.parse::<u16>(), Ok(1900..=2099))
+}
+
 fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
     if numbers::in_date_run(scan.text, start) {
         return Ok(());
@@ -169,29 +322,55 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
         if !matches!(tail.get(..2), Some("49" | "43" | "41")) {
             return Ok(());
         }
+    } else if let Some(inner) = text.strip_prefix('(') {
+        // Parenthesized national area code like `(030) 5550184`, never `call(0305550184)`.
+        let area_digits = inner.bytes().take_while(u8::is_ascii_digit).count();
+        let Some(after_paren) = inner.get(area_digits..).and_then(|s| s.strip_prefix(')')) else {
+            return Ok(());
+        };
+        if !(2..=6).contains(&area_digits)
+            || !after_paren
+                .trim_start_matches([' ', '\t', '\u{a0}', '\u{202f}', '-', '/', '.'])
+                .starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Ok(());
+        }
+        tail = inner;
     }
     let mut count = 0;
+    let mut extension = "";
     let mut end = 0;
     for (i, c) in tail.char_indices() {
         if c.is_ascii_digit() {
             let position = text.len() - tail.len() + i;
-            if position > end
-                && (numbers::date_run(scan.text, start + position)
-                    || count >= if international { 9 } else { 8 }
-                        && numbers::column_break(
-                            &text[..end],
-                            &text[end..position],
-                            &text[position..],
-                        ))
-            {
-                break;
+            if position > end {
+                if numbers::date_run(scan.text, start + position) {
+                    break;
+                }
+                if count >= if international { 9 } else { 8 } {
+                    let gap = &text[end..position];
+                    let next = &text[position..];
+                    // An attached extension can look like a year. Validate
+                    // the subscriber number independently if the extension
+                    // would exceed its digit limit.
+                    if gap == "-"
+                        && next.bytes().take(5).take_while(u8::is_ascii_digit).count() == 4
+                    {
+                        if count + 4 > if international { 15 } else { 13 } {
+                            extension = &text[end..position + 4];
+                            break;
+                        }
+                    } else if numbers::column_break(&text[..end], gap, next) {
+                        break;
+                    }
+                }
             }
             count += 1;
             if count > 16 {
                 return Ok(());
             }
             end = text.len() - tail.len() + i + 1;
-        } else if !(international
+        } else if !((international || count >= 2)
             && c == '.'
             && tail.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
             && !matches!(
@@ -202,10 +381,13 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
             break;
         }
     }
-    if count < 8 || numbers::radix_literal(scan.text, start, start + end) {
+    if count < 8
+        || numbers::radix_literal(scan.text, start, start + end)
+        || crate::identifiers::in_iban_shaped_span(scan.text, start, start + end)
+    {
         return Ok(());
     }
-    let digits = if international {
+    let mut digits = if international {
         let national = tail[2..]
             .chars()
             .filter(char::is_ascii_digit)
@@ -240,6 +422,17 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
                 .get(before.len().saturating_sub(s.len())..)
                 .is_some_and(|v| v.eq_ignore_ascii_case(s))
         });
+        if raw.contains('.') {
+            if dd_mm_yyyy(raw) {
+                return Ok(());
+            }
+            let two_part_phone = raw.split_once('.').is_some_and(|(a, b)| {
+                a.len() >= 2 && b.len() >= 6 && b.bytes().all(|c| c.is_ascii_digit())
+            });
+            if !context && !two_part_phone {
+                return Ok(());
+            }
+        }
         let ambiguous =
             text.starts_with("01") && !matches!(text.as_bytes()[2], b'5'..=b'7') && count == end;
         let continuation = before.ends_with(|c: char| c.is_ascii_digit())
@@ -253,6 +446,8 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
         value.extend(text[..end].chars().filter(char::is_ascii_digit));
         value
     };
+    digits.push_str(extension);
+    end += extension.len();
     scan.push(
         EntityType::Phone,
         "contact.dach_phone",
@@ -268,6 +463,11 @@ pub(super) fn scan(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorErro
         match b {
             b'@' => email(scan, i)?,
             b'+' | b'0' if i == 0 || !bytes[i - 1].is_ascii_digit() => phone(scan, i)?,
+            b'(' if bytes.get(i + 1) == Some(&b'0')
+                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) =>
+            {
+                phone(scan, i)?
+            }
             _ => {}
         }
     }

@@ -10,7 +10,7 @@ use super::{Key, Scan, Value, failure, record_at, structured, syntax};
 #[derive(Clone, Copy, PartialEq)]
 enum Format {
     Sql,
-    Csv,
+    Csv(u8),
     Copy,
 }
 
@@ -27,7 +27,7 @@ fn row(input: &str, format: Format) -> Result<(Vec<Range<usize>>, &str), Detecto
     let mut quote = None;
     let mut bytes = input.bytes().enumerate().peekable();
     while let Some((i, b)) = bytes.next() {
-        if format != Format::Csv && b == b'\\' {
+        if !matches!(format, Format::Csv(_)) && b == b'\\' {
             bytes.next();
             continue;
         }
@@ -43,14 +43,21 @@ fn row(input: &str, format: Format) -> Result<(Vec<Range<usize>>, &str), Detecto
         }
         match (format, b) {
             (Format::Sql, b'\'' | b'"' | b'`') => quote = Some(b),
-            (Format::Csv, b'"') if input[start..i].trim().is_empty() => quote = Some(b),
+            (Format::Csv(_), b'"') if input[start..i].trim().is_empty() => quote = Some(b),
             (Format::Sql, b'(') => depth += 1,
             (Format::Sql, b')') if depth > 0 => depth -= 1,
-            (Format::Sql, b')') | (Format::Csv | Format::Copy, b'\n') => {
+            (Format::Sql, b')') | (Format::Csv(_) | Format::Copy, b'\n') => {
                 fields.push(start..i);
                 return Ok((fields, &input[i + 1..]));
             }
-            (Format::Csv | Format::Sql, b',') | (Format::Copy, b'\t') if depth == 0 => {
+            (Format::Csv(delim), b) if b == delim && depth == 0 => {
+                if fields.len() >= 4096 {
+                    return Err(invalid());
+                }
+                fields.push(start..i);
+                start = i + 1;
+            }
+            (Format::Sql, b',') | (Format::Copy, b'\t') if depth == 0 => {
                 if fields.len() >= 4096 {
                     return Err(invalid());
                 }
@@ -143,22 +150,83 @@ fn rows<'a>(
 }
 
 fn column(label: &str) -> &str {
-    label.trim().trim_matches(['"', '`', '[', ']'])
+    label
+        .trim()
+        .trim_start_matches('\u{feff}')
+        .trim_matches(['"', '`', '[', ']'])
+}
+
+fn csv_header_cell(raw: &str) -> Option<(&str, bool)> {
+    let trimmed = raw.trim().trim_start_matches('\u{feff}');
+    let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
+    let inner = if quoted {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if inner.is_empty() || inner.len() > 64 {
+        return None;
+    }
+    let words: Vec<&str> = inner.split(' ').collect();
+    if words.len() > 3
+        || !words.iter().all(|w| {
+            !w.is_empty()
+                && w.split(['.', ':', '-']).all(|part| {
+                    part.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                        && part.chars().all(|c| {
+                            c == '_' || c.is_alphanumeric() || matches!(c, '\u{0300}'..='\u{036f}')
+                        })
+                })
+        })
+    {
+        return None;
+    }
+    let extended = (!quoted && words.len() > 1) || inner.contains(['.', ':', '-']);
+    Some((inner, extended))
+}
+
+fn csv_header(line: &str, next: &str) -> Option<(u8, Vec<Option<Key>>)> {
+    let line = line.trim_end_matches('\r');
+    let indented = line.starts_with([' ', '\t']);
+    for delim in *b",;\t" {
+        let ch = char::from(delim);
+        if !line.contains(ch) {
+            continue;
+        }
+        let mut columns = Vec::new();
+        let mut extended = false;
+        let mut valid = true;
+        for part in line.split(ch) {
+            let Some((name, ext)) = csv_header_cell(part) else {
+                valid = false;
+                break;
+            };
+            extended |= ext;
+            columns.push(structured::named_key(name));
+        }
+        if !valid || columns.len() < 2 || !columns.iter().any(Option::is_some) {
+            continue;
+        }
+        // Require non-indented header and a matching delimiter on the immediately
+        // following data row when a header relies on extended cell syntax (spaces,
+        // dotted/colon names) or non-comma separators, avoiding false positives
+        // on prose, code arguments (`state.token, status`), or semicolon statements.
+        if (extended || delim != b',')
+            && (indented || !next.lines().next().is_some_and(|row| row.contains(ch)))
+        {
+            continue;
+        }
+        return Some((delim, columns));
+    }
+    None
 }
 
 fn csv(scan: &mut Scan<'_>, known: &HashSet<(usize, usize)>) -> Result<(), DetectorError> {
     let mut rest = scan.text;
     while let Some((line, after)) = rest.split_once('\n') {
         rest = after;
-        if !line.contains(',') || !line.split(',').all(|s| syntax::ident(column(s))) {
-            continue;
-        }
-        let columns: Vec<_> = line
-            .split(',')
-            .map(|s| structured::named_key(column(s)))
-            .collect();
-        if columns.iter().any(Option::is_some) {
-            rest = rows(scan, rest, &columns, Format::Csv, known)?;
+        if let Some((delim, columns)) = csv_header(line, rest) {
+            rest = rows(scan, rest, &columns, Format::Csv(delim), known)?;
         }
     }
     Ok(())
@@ -174,7 +242,7 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
-    if text.contains(',') && text.contains('\n') {
+    if text.contains([',', ';', '\t']) && text.contains('\n') {
         csv(scan, known)?;
     }
     for (pos, _) in text.match_indices('(') {

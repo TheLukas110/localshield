@@ -1300,3 +1300,179 @@ async fn credential_pairs_and_qualified_keys_cover_only_the_bound_value() {
         }
     }
 }
+
+#[tokio::test]
+async fn astra_gate_consistency_over_http_and_mcp() {
+    let http = Wire::start(None).await;
+    let mcp = Wire::start(Some("ok".into())).await;
+
+    // 1. Blocked credentials across HTTP tool JSON & MCP (header selector, CLI array, auth.pwd, SSE data:).
+    for (i, data) in [
+        json!({"headers":[{"header":"Authorization","value":"Bearer AstraFake!72z"}]}),
+        json!({"args":["--password","AstraFake!72z"]}),
+        json!({"auth":{"username":"qa","pwd":"AstraFake!72z"}}),
+        json!({"credentials":{"user":"qa","pass":"AstraFake!72z"}}),
+        json!({"sse":"data: password=AstraFake!72z"}),
+        json!({"source":"\"args\":\n  - --password\n  - \"AstraFake!72z\""}),
+        json!({"source":"command:\n  - --password # flag\n  - '#AstraFake!72z'"}),
+        json!({"source":"- 'run': docker login -u qa -p AstraFake!72z registry.example.test"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (p, (route, body)) in tool_payloads(data).into_iter().enumerate() {
+            let wire = if route == "/mcp" { &mcp } else { &http };
+            let (status, reply) = wire.post(route, &body).await;
+            assert_eq!(status, 422, "expected block for case {i}/{p}: {reply}");
+            assert!(reply.contains("localshield_blocked"), "{i}/{p}");
+            assert!(!reply.contains("AstraFake"), "{i}/{p}");
+            assert!(wire.sent.lock().unwrap().is_empty(), "{i}/{p}");
+        }
+    }
+
+    // 2. Clean structured controls across HTTP & MCP (SSE JSON `data:`, ADR-003 placeholder,
+    //    multi-sentinel tokenizer config, UI menu label).
+    for (i, data) in [
+        json!({"sse":"data: {\"ok\":true}"}),
+        json!({"password":"<ENV_SECRET_7>"}),
+        json!({"bos_token":"<s>","eos_token":"</s>","pad_token":"[PAD]"}),
+        json!({"kind":"menu","name":"Export Report"}),
+        json!({"source":"args:\n  - --password # flag\nother:\n  - harmless"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (p, (route, body)) in tool_payloads(data).into_iter().enumerate() {
+            let wire = if route == "/mcp" { &mcp } else { &http };
+            let (status, reply) = wire.post(route, &body).await;
+            assert_eq!(status, 200, "expected clean 200 for case {i}/{p}: {reply}");
+            assert!(wire.exact_request(route, &body), "{i}/{p}");
+            wire.sent.lock().unwrap().clear();
+        }
+    }
+
+    // 3. Expanded structured NER contact keys (`contactName`, `billing_name`) redact cleanly over HTTP & MCP.
+    for (i, data) in [
+        json!({"contactName":"Liora Fiktiva"}),
+        json!({"billing_name":"Liora Fiktiva"}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        for (p, (route, body)) in tool_payloads(data).into_iter().enumerate() {
+            let wire = if route == "/mcp" { &mcp } else { &http };
+            let (status, reply) = wire.post(route, &body).await;
+            assert_eq!(
+                status, 200,
+                "expected redacted 200 for NER case {i}/{p}: {reply}"
+            );
+            let sent: String = wire
+                .sent
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                !sent.contains("Liora Fiktiva"),
+                "plaintext leaked upstream {i}/{p}"
+            );
+            assert!(
+                sent.contains("<PERSON_"),
+                "missing placeholder upstream {i}/{p}"
+            );
+            wire.sent.lock().unwrap().clear();
+        }
+    }
+
+    http.check_audit();
+    mcp.check_audit();
+}
+
+#[tokio::test]
+async fn recheck_json_scalar_context_is_local_to_one_value() {
+    let http = Wire::start(None).await;
+    let mcp = Wire::start(Some("ok".into())).await;
+    let log = json!({"timestamp":1767657600,"size":1073741824,"assemblyVersion":"4.2.3.0"});
+    let lines = format!("{log}\n{log}\n");
+    let mut cases = tool_payloads(&log);
+    cases.extend(ROUTES.map(|route| (route, tool_result(route, &lines))));
+    for (route, body) in cases {
+        let wire = if route == "/mcp" { &mcp } else { &http };
+        assert_eq!(wire.post(route, &body).await.0, 200);
+        assert!(wire.exact_request(route, &body));
+    }
+    for data in [
+        json!({"timestamp":1767657600, "other":1767657600}),
+        json!({"size":[1073741824]}),
+        json!({"timestamp":4111111111111111u64}),
+        json!({"password":1767657600}),
+        json!({"size":1073741824, "token":"AstraFake!72z"}),
+        json!({"credential":{"host":"local","pwd":"FixturePwd!42"}}),
+    ] {
+        for (route, body) in tool_payloads(&data) {
+            let wire = if route == "/mcp" { &mcp } else { &http };
+            assert_eq!(wire.post(route, &body).await.0, 422);
+            assert!(wire.sent.lock().unwrap().is_empty());
+        }
+    }
+    for data in [
+        json!({"assemblyVersion":"4.2.3.0","peer":"4.2.3.0"}),
+        json!({"assemblyVersion":"4.2.3.0:1234"}),
+        json!({"assemblyVersion":["4.2.3.0"]}),
+        json!({"conversion":"4.2.3.0"}),
+    ] {
+        for (route, body) in tool_payloads(&data) {
+            let wire = if route == "/mcp" { &mcp } else { &http };
+            assert_eq!(wire.post(route, &body).await.0, 200);
+            let mut sent = wire.sent.lock().unwrap();
+            assert_eq!(sent.len(), 1);
+            assert!(String::from_utf8_lossy(&sent[0].1).contains("<IP_"));
+            sent.clear();
+        }
+    }
+    http.check_audit();
+    mcp.check_audit();
+}
+
+#[tokio::test]
+async fn recheck_formatted_dsns_replace_only_the_password_argument() {
+    let standard = Wire::start(None).await;
+    let redact = Wire::one_way(None).await;
+    let mcp = Wire::one_way(Some("ok".into())).await;
+    for code in [
+        r#"let url = format!("postgres://{}:{}@{}/db", user, "FixturePwd!42", host);"#,
+        r#"let url = format!("postgres://{0}:{1}@db", "qa", "FixturePwd!42");"#,
+        r#"let url = format!("postgres://{user}:{pw}@db", pw = "FixturePwd!42");"#,
+        r#"dsn := fmt.Sprintf("%s:%s@tcp(%s:3306)/%s", user, "FixturePwd!42", host, db)"#,
+        r#"let url = format!("postgres://{}:{}@db.example.test/app", user, "FixturePwd!42");"#,
+        r#"url := fmt.Sprintf("https://%s:%s@svc.example.test", user, "FixturePwd!42")"#,
+        r#"let url = format!("postgres://{user}:{pw}@db/app", pw /* source */ = "FixturePwd!42");"#,
+        r#"dsn := fmt.Sprintf(/* template */ "%s:%s@tcp(%s)/db", user, "FixturePwd!42", host)"#,
+        "let site = \"http://docs.example.test\"; let url = format!( // note\n  \"postgres://{}:{}@db/app\", user, \"FixturePwd!42\");",
+        "dsn := fmt.Sprintf( /* see\n http://docs.example.test */\n \"%s:%s@tcp(%s)/db\", user, \"FixturePwd!42\", host)",
+    ] {
+        let expected = if code.contains("https://") {
+            "<BASIC_AUTH_URL_1>"
+        } else {
+            "<DB_URI_1>"
+        };
+        for (route, body) in tool_payloads(&json!({"source":code})) {
+            let wire = if route == "/mcp" {
+                &mcp
+            } else {
+                assert_eq!(standard.post(route, &body).await.0, 422);
+                assert!(standard.sent.lock().unwrap().is_empty());
+                &redact
+            };
+            let (status, reply) = wire.post(route, &body).await;
+            assert_eq!(status, 200);
+            assert!(!reply.contains("FixturePwd"));
+            assert!(wire.exact_request(route, &body.replace("FixturePwd!42", expected)));
+        }
+    }
+    for wire in [standard, redact, mcp] {
+        wire.check_audit();
+    }
+}

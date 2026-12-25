@@ -33,12 +33,17 @@ fn login_password<'a>(path: &str, args: &'a str) -> Option<&'a str> {
         "Login::new"
             | "BasicAuth::new"
             | "Credentials::new"
+            | "NetworkCredential"
             | "basic_auth"
             | "SetBasicAuth"
             | "HTTPBasicAuth"
     ) {
         return None;
     }
+    second_pair_arg(args)
+}
+
+fn second_pair_arg(args: &str) -> Option<&str> {
     let rest = match args.chars().next()? {
         quote @ ('"' | '\'') => args[1..].split_once(quote)?.1,
         _ => args.trim_start_matches(|c: char| {
@@ -46,6 +51,13 @@ fn login_password<'a>(path: &str, args: &'a str) -> Option<&'a str> {
         }),
     };
     rest.trim_start().strip_prefix(',').map(str::trim_start)
+}
+
+// Keyword argument auth=(user, password) or session.auth = (...).
+fn auth_tuple(head: &str) -> bool {
+    head.strip_suffix('=')
+        .and_then(|s| s.trim_end().strip_suffix("auth"))
+        .is_some_and(|s| s.trim_end().ends_with([',', '(', '.']))
 }
 
 fn paired_call(path: &str) -> bool {
@@ -238,6 +250,17 @@ pub(super) fn inspect(
     budget: &mut usize,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
+    if text.as_bytes()[at] == b'(' && auth_tuple(text[..at].trim_end()) {
+        // A username can itself be a call with quoted arguments.
+        let args = text[at + 1..].trim_start();
+        let (user, _) = value::argument(text, args)?;
+        *budget = budget
+            .checked_sub(user.len())
+            .ok_or_else(|| failure("credential argument budget exceeded"))?;
+        if let Some(rhs) = args[user.len()..].trim_start().strip_prefix(',') {
+            return protect(scan, Key::Credential, rhs.trim_start(), known, budget);
+        }
+    }
     let Some((key, rhs)) = argument(text, at) else {
         return Ok(());
     };

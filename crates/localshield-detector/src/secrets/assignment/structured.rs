@@ -10,16 +10,84 @@ use zeroize::Zeroizing;
 
 use super::{Binding, Key, Value, failure};
 
+/// Container labels shared by raw JSON and decoded protocol fields.
+pub fn is_auth_container_key(key: &str) -> bool {
+    ["credentials", "credential", "auth", "authentication"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// A direct sibling can disambiguate a short password label.
+pub fn is_login_key(key: &str) -> bool {
+    ["username", "user", "login"]
+        .iter()
+        .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+fn decode_label(left: &str) -> Option<(&str, &str, Option<Zeroizing<String>>)> {
+    let (prefix, name) = left.strip_suffix('"')?.rsplit_once('"')?;
+    let decoded = if name.contains(r"\u") {
+        Some(Zeroizing::new(
+            serde_json::from_str::<String>(&left[prefix.len()..]).ok()?,
+        ))
+    } else {
+        None
+    };
+    Some((prefix, name, decoded))
+}
+
+// Walk direct members only, skipping nested values and escaped braces.
+// Do not deserialize or retain the contents of any sibling value.
+pub(super) fn in_auth_object(
+    text: &str,
+    from: usize,
+    budget: &mut usize,
+) -> Result<bool, DetectorError> {
+    let start = super::pairs::object_start(&text[..from], budget)?;
+    let Some(head) = text[..start].strip_suffix('{') else {
+        return Ok(false);
+    };
+    if let Some((_, name, decoded)) = head
+        .trim_end()
+        .strip_suffix(':')
+        .and_then(|s| decode_label(s.trim_end()))
+    {
+        if is_auth_container_key(decoded.as_ref().map_or(name, |v| v.as_str())) {
+            return Ok(true);
+        }
+    }
+    let mut fields = &text[start..];
+    let invalid = || failure("invalid credential object");
+    let mut login = false;
+    loop {
+        let (value, key) = super::pairs::json_field(fields.trim_start())?;
+        login |= is_login_key(&key);
+        let mut stream = serde_json::Deserializer::from_str(value).into_iter::<IgnoredAny>();
+        stream.next().and_then(Result::ok).ok_or_else(invalid)?;
+        let rest = value[stream.byte_offset()..].trim_start();
+        *budget = budget
+            .checked_sub(fields.len() - rest.len())
+            .ok_or_else(|| failure("credential object budget exceeded"))?;
+        if rest.starts_with('}') {
+            return Ok(login);
+        }
+        fields = rest.strip_prefix(',').ok_or_else(invalid)?;
+    }
+}
+
 // Decode only the label for classification. Offsets and replacement always
 // refer to the unmodified source, even for an entirely escaped field name.
 pub(super) fn label(left: &str) -> Option<(&str, Key, usize)> {
-    let (prefix, name) = left.strip_suffix('"')?.rsplit_once('"')?;
-    let key = if name.contains("\\u") {
-        let decoded = Zeroizing::new(serde_json::from_str::<String>(&left[prefix.len()..]).ok()?);
-        super::classify(decoded.rsplit(['.', ':']).next()?)?
-    } else {
-        super::classify(name.rsplit(['.', ':']).next()?)?
-    };
+    let (prefix, name, decoded) = decode_label(left)?;
+    let field = decoded
+        .as_ref()
+        .map_or(name, |v| v.as_str())
+        .rsplit(['.', ':'])
+        .next()?;
+    let key = super::classify(field).or_else(|| {
+        (field.eq_ignore_ascii_case("pass") || field.eq_ignore_ascii_case("pwd"))
+            .then_some(Key::AuthAlias)
+    })?;
     Some((name, key, prefix.len()))
 }
 
@@ -67,7 +135,9 @@ pub fn names_credential(key: &str, name: &str) -> bool {
 }
 
 pub(super) fn selector(key: &str) -> bool {
-    key.eq_ignore_ascii_case("name") || key.eq_ignore_ascii_case("key")
+    key.eq_ignore_ascii_case("name")
+        || key.eq_ignore_ascii_case("key")
+        || key.eq_ignore_ascii_case("header")
 }
 
 pub(super) fn named_key(name: &str) -> Option<Key> {
@@ -165,4 +235,16 @@ pub(super) fn read_value<'a>(
         .ok_or_else(|| failure("invalid structured credential field"))?;
     let len = stream.byte_offset();
     Ok((&rhs[len..], present.then(|| Value::span(text, rhs, len))))
+}
+
+// Only called on a complete JSON token returned by read_value. Preserve
+// the source escapes, as spans are applied before decoding the snippet.
+pub(super) fn unquote<'a>(text: &'a str, mut value: Value<'a>) -> Value<'a> {
+    if value.raw.starts_with('"') {
+        value.start += 1;
+        value.end -= 1;
+        value.after = value.end;
+        value.raw = &text[value.start..value.end];
+    }
+    value
 }

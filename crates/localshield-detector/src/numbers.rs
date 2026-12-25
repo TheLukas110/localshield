@@ -6,8 +6,44 @@ pub(crate) use bindings::platform_sequence;
 mod powers;
 mod tables;
 
-use localshield_core::EntityType;
+use localshield_core::{EntityType, ScalarKind};
 use std::ops::Range;
+
+/// Classify a direct JSON field without carrying untrusted key bytes into
+/// the scalar scan. Numeric exceptions apply only to unquoted integers.
+pub fn scalar_kind(key: &str, quoted: bool) -> Option<ScalarKind> {
+    if !key
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        return None;
+    }
+    if quoted {
+        return is_version_key(key).then_some(ScalarKind::Version);
+    }
+    bindings::numeric_kind(key)
+}
+
+// Require a distinct word in snake_case, kebab-case or camelCase.
+// A coincidental suffix such as "conversion" is not version metadata.
+pub(crate) fn is_version_key(key: &str) -> bool {
+    let Some((head, tail)) = key.split_at_checked(key.len().saturating_sub("version".len())) else {
+        return false;
+    };
+    tail.eq_ignore_ascii_case("version")
+        && (head.is_empty()
+            || head.ends_with(['_', '-'])
+            || tail.starts_with('V') && head.ends_with(|c: char| c.is_ascii_lowercase()))
+}
+
+pub(super) fn scalar_matches(context: ScalarKind, raw: &str, kind: &EntityType) -> bool {
+    match context {
+        ScalarKind::Version => {
+            *kind == EntityType::IpAddress && raw.parse::<std::net::Ipv4Addr>().is_ok()
+        }
+        _ => bindings::numeric_value(context, raw, kind),
+    }
+}
 
 fn decimal(s: &str) -> Option<u32> {
     if (s.starts_with('0') && s.len() > 1) || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -162,26 +198,67 @@ pub(super) fn after_date_run(text: &str, start: usize) -> bool {
     previous_date(before) && date_run(text, before.trim_end().len() - 10)
 }
 
-// A period followed by whitespace ends a sentence. An isolated tab or
-// widened space can start a table cell. The same whitespace may be used
-// throughout a number, so check for an amount or unit on the right too.
-pub(super) fn column_break(prefix: &str, gap: &str, next: &str) -> bool {
-    if gap.starts_with('.') && gap[1..].starts_with(char::is_whitespace) {
-        return true;
-    }
-    if !gap.contains('\t') && !gap.contains("  ") {
+fn has_unit(next: &str) -> bool {
+    let rest = next.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
+    if rest.len() == next.len() {
         return false;
     }
-    if !prefix.contains(gap) {
-        return true;
-    }
-    let rest = next.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | ','));
     let unit = rest.trim_start_matches([' ', '\t']);
     unit.starts_with(['€', '$', '£', '%'])
         || unit.split_whitespace().next().is_some_and(|s| {
             matches!(
-                s,
-                "EUR" | "CHF" | "GBP" | "USD" | "kg" | "g" | "km" | "m" | "Stk."
+                s.trim_end_matches(['.', ',', ';', ')']),
+                "EUR" | "CHF" | "GBP" | "USD" | "kg" | "g" | "km" | "m" | "Stk" | "Stk."
             )
         })
+}
+
+fn expiry_date(next: &str) -> bool {
+    let bytes = next.as_bytes();
+    if bytes.len() < 5
+        || bytes[2] != b'/'
+        || !bytes[0].is_ascii_digit()
+        || !bytes[1].is_ascii_digit()
+    {
+        return false;
+    }
+    let month = (bytes[0] - b'0') * 10 + (bytes[1] - b'0');
+    if !(1..=12).contains(&month) {
+        return false;
+    }
+    let year_len = bytes[3..].iter().take_while(|b| b.is_ascii_digit()).count();
+    matches!(year_len, 2 | 4) && bytes.get(3 + year_len) != Some(&b'/')
+}
+
+fn standalone_year(next: &str) -> bool {
+    let len = next.bytes().take_while(u8::is_ascii_digit).count();
+    if len != 4 {
+        return false;
+    }
+    let Ok(year) = next[..4].parse::<u16>() else {
+        return false;
+    };
+    if !(1900..=2099).contains(&year) {
+        return false;
+    }
+    let rest = &next[4..];
+    let trimmed = rest.trim_start_matches([' ', '\t', '-', '.']);
+    trimmed.len() == rest.len() || !trimmed.starts_with(|c: char| c.is_ascii_digit())
+}
+
+// A period followed by whitespace ends a sentence. An isolated tab or
+// widened space can start a table cell. Even a single space separates a
+// complete identifier from an amount/unit, expiry date, year, or after a
+// different internal separator (such as '.' or '-').
+pub(super) fn column_break(prefix: &str, gap: &str, next: &str) -> bool {
+    if gap.starts_with('.') && gap[1..].starts_with(char::is_whitespace) {
+        return true;
+    }
+    if has_unit(next) || expiry_date(next) || standalone_year(next) {
+        return true;
+    }
+    if gap.contains('\t') || gap.contains("  ") {
+        return !prefix.contains(gap);
+    }
+    gap == " " && !prefix.contains(' ') && prefix.contains(['.', '-'])
 }

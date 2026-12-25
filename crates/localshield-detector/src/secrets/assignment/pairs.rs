@@ -30,7 +30,7 @@ fn charge(budget: &mut usize, bytes: usize) -> Result<(), DetectorError> {
 
 // The value may precede the name. Work back from the selector to its nearest
 // enclosing object, ignoring braces in escaped strings and nested objects.
-fn object_start(before: &str, budget: &mut usize) -> Result<usize, DetectorError> {
+pub(super) fn object_start(before: &str, budget: &mut usize) -> Result<usize, DetectorError> {
     let mut level = 0;
     let mut quote = None;
     let mut last = before.len();
@@ -102,6 +102,16 @@ fn source_value<'a>(
     Ok((after, Some(Value::span(text, rhs, expr.len()))))
 }
 
+pub(super) fn json_field(input: &str) -> Result<(&str, Zeroizing<String>), DetectorError> {
+    let mut labels = serde_json::Deserializer::from_str(input).into_iter::<String>();
+    let label = Zeroizing::new(labels.next().and_then(Result::ok).ok_or_else(invalid)?);
+    let rest = input[labels.byte_offset()..]
+        .trim_start()
+        .strip_prefix(':')
+        .ok_or_else(invalid)?;
+    Ok((rest.trim_start(), label))
+}
+
 fn field(input: &str, source: bool) -> Result<(&str, bool), DetectorError> {
     let (rest, slot) = if source && !input.starts_with('"') {
         let (key, rest) = input.split_once(':').ok_or_else(invalid)?;
@@ -111,12 +121,7 @@ fn field(input: &str, source: bool) -> Result<(&str, bool), DetectorError> {
         }
         (rest, structured::is_entry_value_key(key))
     } else {
-        let mut labels = serde_json::Deserializer::from_str(input).into_iter::<String>();
-        let label = Zeroizing::new(labels.next().and_then(Result::ok).ok_or_else(invalid)?);
-        let rest = input[labels.byte_offset()..]
-            .trim_start()
-            .strip_prefix(':')
-            .ok_or_else(invalid)?;
+        let (rest, label) = json_field(input)?;
         (rest, structured::is_entry_value_key(&label))
     };
     Ok((rest.trim_start(), slot))
@@ -147,11 +152,8 @@ fn object(
         };
         charge(budget, fields.len() - after.len())?;
         if let Some(mut value) = value.filter(|_| slot) {
-            if !source && value.raw.starts_with('"') {
-                value.start += 1;
-                value.end -= 1;
-                value.after = value.end;
-                value.raw = &text[value.start..value.end];
+            if !source {
+                value = structured::unquote(text, value);
             }
             protect(scan, key, value, known)?;
         }
@@ -194,22 +196,60 @@ fn object_key(left: &str, tail: &str) -> Result<Option<(usize, Key, bool)>, Dete
         return Ok(None);
     }
     let rhs = tail.trim_start();
-    let Some(quote) = rhs.chars().next().filter(|&q| matches!(q, '"' | '\'')) else {
-        return Ok(None);
-    };
-    let Some((name, _)) = rhs[1..].split_once(quote) else {
-        return Ok(None);
-    };
-    let unescaped;
-    let name = if name.contains("\\u") && !name.ends_with('\\') && quote == '"' {
-        unescaped = Zeroizing::new(
-            serde_json::from_str::<String>(&rhs[..name.len() + 2]).map_err(|_| invalid())?,
+    if let Some(quote) = rhs.chars().next().filter(|&q| matches!(q, '"' | '\'')) {
+        let Some((name, _)) = rhs[1..].split_once(quote) else {
+            return Ok(None);
+        };
+        let unescaped;
+        let name = if name.contains("\\u") && !name.ends_with('\\') && quote == '"' {
+            unescaped = Zeroizing::new(
+                serde_json::from_str::<String>(&rhs[..name.len() + 2]).map_err(|_| invalid())?,
+            );
+            &*unescaped
+        } else {
+            name
+        };
+        return Ok(
+            structured::named_key(name).map(|key| (before.len(), key, source || quote == '\''))
         );
-        &*unescaped
-    } else {
-        name
+    }
+    // Unquoted YAML flow-mapping selector value: `{name: DB_PASSWORD, value: '...'}`
+    if left.ends_with(['"', '\'']) {
+        return Ok(None);
+    }
+    let len = rhs
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        .count();
+    let name = &rhs[..len];
+    let after = rhs[len..].trim_start();
+    if name.is_empty() || !after.starts_with([',', '}']) {
+        return Ok(None);
+    }
+    // Require a complete same-line flow object (`{...}`) with a sibling value key
+    // so ordinary code objects or truncated fragments do not enter the pair parser.
+    let before_line = before.rsplit('\n').next().unwrap_or(before);
+    let Some((_, open_tail)) = before_line.rsplit_once('{') else {
+        return Ok(None);
     };
-    Ok(structured::named_key(name).map(|key| (before.len(), key, source || quote == '\'')))
+    if open_tail.contains('}') {
+        return Ok(None);
+    }
+    let after_line = after.split('\n').next().unwrap_or(after);
+    let Some((close_head, _)) = after_line.split_once('}') else {
+        return Ok(None);
+    };
+    let has_value_sibling = [open_tail, close_head].iter().any(|part| {
+        part.split(',').any(|entry| {
+            entry.split_once(':').is_some_and(|(k, _)| {
+                structured::is_entry_value_key(k.trim().trim_matches(['"', '\'']))
+            })
+        })
+    });
+    if !has_value_sibling {
+        return Ok(None);
+    }
+    Ok(structured::named_key(name).map(|key| (before.len(), key, true)))
 }
 
 pub(super) fn inspect(

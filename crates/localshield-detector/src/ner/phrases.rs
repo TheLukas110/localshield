@@ -217,6 +217,58 @@ pub(super) const BUILTIN_TECH_ALLOWLIST: &[&str] = &[
     "request timeout",
 ];
 
+pub(super) fn is_closing_signoff(line: &str) -> bool {
+    let trimmed = line.trim().trim_end_matches([',', '!', '.']);
+    if trimmed.is_empty() || trimmed.len() > 48 {
+        return false;
+    }
+    let lower = localshield_core::SensitiveString::new(trimmed.to_lowercase());
+    matches!(
+        lower.expose(),
+        "viele grüße"
+            | "viele gruesse"
+            | "mit freundlichen grüßen"
+            | "mit freundlichen gruessen"
+            | "freundliche grüße"
+            | "freundliche gruesse"
+            | "beste grüße"
+            | "beste gruesse"
+            | "liebe grüße"
+            | "liebe gruesse"
+            | "herzliche grüße"
+            | "herzliche gruesse"
+            | "schöne grüße"
+            | "schoene gruesse"
+            | "best regards"
+            | "kind regards"
+            | "warm regards"
+            | "yours sincerely"
+            | "yours faithfully"
+            | "sincerely"
+            | "regards"
+            | "vielen dank"
+            | "besten dank"
+            | "herzlichen dank"
+    )
+}
+
+pub(super) fn is_signoff_or_greeting(lower: &str) -> bool {
+    is_closing_signoff(lower)
+        || matches!(
+            lower.trim_end_matches([',', '!', '.']),
+            "guten tag"
+                | "guten morgen"
+                | "guten abend"
+                | "sehr geehrte"
+                | "sehr geehrter"
+                | "hallo welt"
+                | "hello world"
+                | "good morning"
+                | "good afternoon"
+                | "good evening"
+        )
+}
+
 // A model can select only part of a larger term. Do not allowlist the
 // fragment itself: the same words can be a valid name in another field.
 pub(super) fn technical_fragment(before: &str, words: &[&str], after: &str) -> bool {
@@ -437,6 +489,7 @@ fn technical_pair(lower: &str) -> bool {
         "header",
         "tool",
         "cli",
+        "dependency",
     ];
     const TAILS: &[&str] = &[
         "name",
@@ -476,6 +529,7 @@ fn technical_pair(lower: &str) -> bool {
         "input",
         "header",
         "profile",
+        "graph",
     ];
     HEADS.contains(&head) && TAILS.contains(&tail)
         || matches!(head, "my" | "new" | "example" | "demo" | "test")

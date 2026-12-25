@@ -300,6 +300,8 @@ mod access;
 mod addresses;
 #[path = "code_safety/assignments.rs"]
 mod assignments;
+#[path = "code_safety/astra.rs"]
+mod astra;
 #[path = "code_safety/coefficients.rs"]
 mod coefficients;
 #[path = "code_safety/commands.rs"]

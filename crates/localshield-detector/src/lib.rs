@@ -8,14 +8,15 @@ pub mod ner;
 pub use dictionary::DictionaryDetector;
 pub use ner::{
     BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, Stage2NerDetector, is_address_key,
-    is_contact_key, is_ui_label,
+    is_contact_key, is_ui_kind, is_ui_label,
 };
 mod identifiers;
 mod numbers;
+pub use numbers::scalar_kind;
 mod secrets;
 pub use secrets::{
-    credential_field, is_credential_key, is_entry_value_key, is_pair_collection, is_value_key,
-    names_credential,
+    cli_flag_key, credential_field, is_auth_container_key, is_credential_key, is_entry_value_key,
+    is_login_key, is_pair_collection, is_tokenizer_sentinel, is_value_key, names_credential,
 };
 
 use std::cmp::Reverse;
@@ -71,6 +72,7 @@ impl Detector for Stage1Detector {
         let mut scan = Scan {
             text: input.text,
             findings: Vec::new(),
+            template_host_separators: HashSet::new(),
             // Bound pre-resolution memory for nested credentials. Allow up
             // to eight full passes' worth of overlapping candidate spans.
             remaining_bytes: input.text.len().saturating_mul(8),
@@ -79,6 +81,13 @@ impl Detector for Stage1Detector {
         identifiers::scan(&mut scan)?;
         contacts::scan(&mut scan, self.ip_mode)?;
         numbers::filter_source_literals(&mut scan);
+        if let Some(context) = input.scalar {
+            scan.findings.retain(|f| {
+                f.span.start() != 0
+                    || f.span.end() != input.text.len()
+                    || !numbers::scalar_matches(context, input.text, &f.entity_type)
+            });
+        }
         validate_findings(self, input, &scan.findings)?;
         // An allowed container must not hide a different, nested secret.
         scan.findings.retain(|f| {
@@ -101,6 +110,9 @@ fn failure(reason: &'static str) -> DetectorError {
 struct Scan<'a> {
     text: &'a str,
     findings: Vec<Finding>,
+    // Positions of '@' after recognized URL substitutions. Never exclude
+    // a mailbox just because its local part looks like a format field.
+    template_host_separators: HashSet<usize>,
     remaining_bytes: usize,
 }
 

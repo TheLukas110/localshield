@@ -97,7 +97,63 @@ fn delimiter_pattern(method: &str, pattern: &str) -> bool {
     }
 }
 
-fn tokenizer_marker(binding: &super::Binding<'_>, value: &super::Value<'_>) -> bool {
+/// Whether `(key, value)` is a standard HuggingFace/WordPiece special-token
+/// sentinel pair such as `("bos_token", "<s>")` or `("pad_token", "[PAD]")`.
+pub fn is_tokenizer_sentinel(key: &str, value: &str) -> bool {
+    let Some(label) = key.strip_suffix("_token") else {
+        return false;
+    };
+    let lower = label.to_ascii_lowercase();
+    match lower.as_str() {
+        "bos" => matches!(
+            value,
+            "<s>" | "[BOS]" | "<bos>" | "<|begin_of_text|>" | "<|startoftext|>"
+        ),
+        "eos" => matches!(
+            value,
+            "</s>" | "[EOS]" | "<eos>" | "<|end_of_text|>" | "<|endoftext|>"
+        ),
+        "pad" => matches!(value, "[PAD]" | "<pad>" | "<|pad|>"),
+        "unk" => matches!(value, "[UNK]" | "<unk>" | "<|unk|>"),
+        "cls" => matches!(value, "[CLS]" | "<cls>"),
+        "sep" => matches!(value, "[SEP]" | "<sep>"),
+        "mask" => matches!(value, "[MASK]" | "<mask>"),
+        _ => false,
+    }
+}
+
+fn json_tokenizer_object(text: &str, binding: &super::Binding<'_>, raw: &str) -> bool {
+    if !binding.json_field || !is_tokenizer_sentinel(binding.name, raw) {
+        return false;
+    }
+    let before = &text[..binding.from];
+    let Some(open) = before.rfind('{') else {
+        return false;
+    };
+    if before[open + 1..].contains('}') {
+        return false;
+    }
+    let tail = &text[open..];
+    let mut de = serde_json::Deserializer::from_str(tail);
+    let Ok(map) =
+        <std::collections::BTreeMap<String, serde_json::Value> as serde::Deserialize>::deserialize(
+            &mut de,
+        )
+    else {
+        return false;
+    };
+    // Require at least two distinct corroborated special-token sentinels in the
+    // same JSON object, keeping isolated `{"pad_token":"[PAD]"}` blocked.
+    map.iter()
+        .filter(|(k, v)| v.as_str().is_some_and(|s| is_tokenizer_sentinel(k, s)))
+        .count()
+        >= 2
+}
+
+fn tokenizer_marker(text: &str, binding: &super::Binding<'_>, value: &super::Value<'_>) -> bool {
+    if json_tokenizer_object(text, binding, value.raw) {
+        return true;
+    }
     if !binding.field || binding.json_field || !binding.rhs.starts_with('"') {
         return false;
     }
@@ -120,6 +176,149 @@ fn tokenizer_marker(binding: &super::Binding<'_>, value: &super::Value<'_>) -> b
         })
 }
 
+fn is_lexer_token_kind(raw: &str) -> bool {
+    matches!(
+        raw,
+        "NEWLINE"
+            | "INDENT"
+            | "DEDENT"
+            | "ENDMARKER"
+            | "EOF"
+            | "IDENTIFIER"
+            | "KEYWORD"
+            | "OPERATOR"
+            | "PUNCTUATION"
+            | "WHITESPACE"
+            | "COMMENT"
+            | "NUMBER"
+            | "STRING"
+            | "LITERAL"
+            | "Identifier"
+            | "Keyword"
+            | "Operator"
+            | "Punctuation"
+            | "Whitespace"
+            | "Comment"
+            | "Number"
+            | "String"
+            | "Literal"
+            | "Newline"
+            | "Eof"
+    )
+}
+
+fn is_language_keyword(raw: &str) -> bool {
+    matches!(
+        raw,
+        "if" | "else"
+            | "while"
+            | "match"
+            | "for"
+            | "let"
+            | "fn"
+            | "return"
+            | "struct"
+            | "enum"
+            | "break"
+            | "continue"
+            | "loop"
+            | "pub"
+            | "mod"
+            | "use"
+            | "impl"
+            | "trait"
+            | "const"
+            | "static"
+            | "type"
+            | "where"
+            | "async"
+            | "await"
+            | "move"
+            | "in"
+            | "as"
+            | "ref"
+            | "mut"
+            | "self"
+            | "super"
+            | "crate"
+            | "unsafe"
+            | "extern"
+            | "dyn"
+            | "true"
+            | "false"
+            | "function"
+            | "class"
+            | "switch"
+            | "case"
+            | "default"
+            | "import"
+            | "export"
+    )
+}
+
+// TypeScript/JS lexer token object literal: `const token: Token = { kind: "Identifier", text: "return" };`
+pub(super) fn lexer_token_object(binding: &super::Binding<'_>, expr: &str) -> bool {
+    let typed_token = binding.name.eq_ignore_ascii_case("token")
+        && binding.annotation.trim().rsplit("::").next() == Some("Token");
+    let at_equals = binding.name == "Token"
+        && binding
+            .prefix
+            .trim_end()
+            .strip_suffix(':')
+            .and_then(|s| s.split_whitespace().next_back())
+            .is_some_and(|w| w.eq_ignore_ascii_case("token"));
+    if !typed_token && !at_equals {
+        return false;
+    }
+    let Some(body) = expr
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if body.is_empty() {
+        return false;
+    }
+    let mut saw_kind = false;
+    for entry in body.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = entry.split_once(':') else {
+            return false;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        let unquoted = val
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '"' | '\''))
+            .and_then(|q| val[1..].strip_suffix(q));
+        match key {
+            "kind" | "type" | "tag" => {
+                saw_kind = true;
+                if !unquoted.is_some_and(is_lexer_token_kind) {
+                    return false;
+                }
+            }
+            "text" | "lexeme" => {
+                if !unquoted.is_some_and(|s| is_language_keyword(s) || is_lexer_token_kind(s)) {
+                    return false;
+                }
+            }
+            "line" | "col" | "column" | "pos" | "start" | "end" => {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    saw_kind
+}
+
 // Symbol descriptions repeat the binding's name. Lexer constructors
 // have a different grammar and only apply to the unqualified local "token".
 pub(super) fn symbol(binding: &super::Binding<'_>, expr: &str, raw: &str) -> bool {
@@ -137,20 +336,26 @@ pub(super) fn symbol(binding: &super::Binding<'_>, expr: &str, raw: &str) -> boo
         return false;
     }
     match (binding.prefix.trim(), ctor) {
-        ("const", "Symbol" | "Symbol.for") => raw.eq_ignore_ascii_case(binding.name),
+        ("const", "Symbol" | "Symbol.for") => {
+            raw.eq_ignore_ascii_case(binding.name)
+                || binding.name.eq_ignore_ascii_case("token")
+                    && matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "identifier"
+                            | "number"
+                            | "string"
+                            | "keyword"
+                            | "operator"
+                            | "punctuation"
+                            | "whitespace"
+                            | "newline"
+                            | "comment"
+                            | "eof"
+                            | "literal"
+                    )
+        }
         ("let", "Token::new" | "Token::from") if binding.name == "token" => {
-            matches!(
-                raw,
-                "if" | "else"
-                    | "while"
-                    | "match"
-                    | "for"
-                    | "let"
-                    | "fn"
-                    | "return"
-                    | "struct"
-                    | "enum"
-            )
+            is_language_keyword(raw)
         }
         _ => false,
     }
@@ -221,9 +426,26 @@ fn typed_registry_path(binding: &super::Binding<'_>, raw: &str) -> bool {
 // Keep registry paths and NUL-terminated option names distinct from keys.
 // Only a generic 'key' in source syntax is eligible, never a credential,
 // a literal with an opaque component, or an external data field.
-pub(super) fn literal(binding: &super::Binding<'_>, value: &super::Value<'_>) -> bool {
-    if tokenizer_marker(binding, value) {
+pub(super) fn literal(text: &str, binding: &super::Binding<'_>, value: &super::Value<'_>) -> bool {
+    if tokenizer_marker(text, binding, value) {
         return true;
+    }
+    // Python/code lexer token kind constant corroborated by an inline lexer/parser comment.
+    if binding.name == "token"
+        && !binding.field
+        && !binding.json_field
+        && is_lexer_token_kind(value.raw)
+    {
+        let rest_of_line = text[value.after..].lines().next().unwrap_or_default();
+        if let Some((_, comment)) = rest_of_line
+            .split_once('#')
+            .or_else(|| rest_of_line.split_once("//"))
+        {
+            let lower = comment.to_ascii_lowercase();
+            if lower.contains("lexer") || lower.contains("parser") || lower.contains("tokenize") {
+                return true;
+            }
+        }
     }
     if binding.key != super::Key::Generic || !binding.code {
         return false;

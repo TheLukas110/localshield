@@ -93,6 +93,31 @@ pub(super) fn declaration(prefix: &str, name: &str) -> bool {
         || lead.ends_with('>')
 }
 
+// A semicolon can separate two source statements instead of DSN fields.
+// Only recognize a complete zero-argument call after a declaration on
+// the same line. Quoted initializers may themselves contain a DSN.
+pub(super) fn call_after_declaration(binding: &super::Binding<'_>, expr: &str) -> bool {
+    if binding.field
+        || binding.env
+        || binding.query
+        || binding.enclosing.is_some()
+        || !expr.strip_suffix("()").is_some_and(ident)
+        || !binding.rhs[expr.len()..].trim_start().starts_with(';')
+    {
+        return false;
+    }
+    let Some(previous) = binding.prefix.trim().strip_suffix(';') else {
+        return false;
+    };
+    previous.split_once('=').is_some_and(|(decl, initial)| {
+        let mut words = decl.split_ascii_whitespace();
+        matches!(words.next(), Some("let" | "const" | "var"))
+            && words.next().is_some_and(ident)
+            && words.next().is_none()
+            && ident(initial.trim())
+    })
+}
+
 // Only skip leading comments at a source initializer. A plain environment
 // value can itself start with slashes. The outer scanner still visits each
 // assignment and provider pattern inside a comment.
@@ -570,6 +595,142 @@ fn variant_number(line: &str) -> Option<u32> {
         return None;
     }
     discriminant(value.trim())
+}
+
+// Unquoted JS/Mongoose/Vue schema descriptor `{ type: String, required: true }`
+// containing only schema metadata keys and primitive/boolean/integer values.
+pub(super) fn schema_object(expr: &str) -> bool {
+    let Some(body) = expr
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if body.is_empty() || body.contains(['"', '\'', '`', '{', '}']) {
+        return false;
+    }
+    let mut saw_type = false;
+    let mut count = 0usize;
+    for entry in body.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((key, val)) = entry.split_once(':') else {
+            return false;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if !matches!(
+            key,
+            "type"
+                | "required"
+                | "minLength"
+                | "maxLength"
+                | "min"
+                | "max"
+                | "nullable"
+                | "optional"
+                | "unique"
+                | "index"
+                | "select"
+                | "trim"
+                | "readonly"
+                | "writeOnly"
+        ) {
+            return false;
+        }
+        let valid_val = if key == "type" {
+            saw_type = true;
+            matches!(
+                val,
+                "String"
+                    | "Number"
+                    | "Boolean"
+                    | "Buffer"
+                    | "Date"
+                    | "string"
+                    | "number"
+                    | "boolean"
+            )
+        } else {
+            matches!(val, "true" | "false")
+                || (!val.is_empty() && val.len() <= 6 && val.bytes().all(|b| b.is_ascii_digit()))
+        };
+        if !valid_val {
+            return false;
+        }
+        count += 1;
+    }
+    saw_type && count >= 1
+}
+
+// Validation errors (`raise ValueError("Invalid password: too short")`) and
+// password policy prose (`Password: must contain at least 12 characters.`).
+pub(super) fn prose_validation(binding: &super::Binding<'_>) -> bool {
+    let line = binding.rhs.lines().next().unwrap_or_default();
+    if let Some(q) = binding.enclosing {
+        let Some((body, _)) = line.split_once(q) else {
+            return false;
+        };
+        let Some((_, before_name)) = binding.prefix.rsplit_once(q) else {
+            return false;
+        };
+        let err_prefix = [
+            "invalid",
+            "missing",
+            "empty",
+            "weak",
+            "wrong",
+            "incorrect",
+            "bad",
+        ]
+        .iter()
+        .any(|adj| {
+            before_name
+                .trim_end()
+                .rsplit(|c: char| !c.is_ascii_alphabetic())
+                .next()
+                .is_some_and(|w| w.eq_ignore_ascii_case(adj))
+        });
+        if !err_prefix {
+            return false;
+        }
+        let words: Vec<&str> = body.split_whitespace().collect();
+        return (2..=8).contains(&words.len())
+            && words.iter().all(|w| {
+                let w = w.trim_end_matches(['.', ',', '!']);
+                !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase())
+            });
+    }
+    if !binding.prefix.trim().is_empty() {
+        return false;
+    }
+    let trimmed = line.trim();
+    let starts_modal = [
+        "must ",
+        "should ",
+        "cannot ",
+        "may not ",
+        "needs to ",
+        "muss ",
+        "darf ",
+        "sollte ",
+    ]
+    .iter()
+    .any(|verb| trimmed.starts_with(verb));
+    if !starts_modal {
+        return false;
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    words.len() >= 4
+        && words.iter().all(|w| {
+            let w = w.trim_end_matches(['.', ',', ';']);
+            !w.is_empty()
+                && (w.bytes().all(|b| b.is_ascii_lowercase())
+                    || (w.len() <= 2 && w.bytes().all(|b| b.is_ascii_digit())))
+        })
 }
 
 // An anchored JavaScript assignment matcher consisting of one character

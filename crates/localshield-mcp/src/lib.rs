@@ -129,6 +129,49 @@ fn object(node: &Node<'_>) -> Result<()> {
     }
 }
 
+fn is_data_uri(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    let Some(rest) = trimmed
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("data:"))
+        .map(|_| &trimmed[5..])
+    else {
+        return false;
+    };
+    let Some((header, _)) = rest.split_once(',') else {
+        return false;
+    };
+    if header.is_empty() {
+        return true;
+    }
+    if header.starts_with(char::is_whitespace) || header.contains(['\r', '\n', '{', '}']) {
+        return false;
+    }
+    let mut parts = header.split(';');
+    let first = parts.next().unwrap_or_default();
+    let media_ok = first.is_empty()
+        || first.split_once('/').is_some_and(|(ty, sub)| {
+            !ty.is_empty()
+                && !sub.is_empty()
+                && ty
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+                && sub
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'.'))
+        });
+    media_ok
+        && parts.all(|param| {
+            param.eq_ignore_ascii_case("base64")
+                || param.split_once('=').is_some_and(|(k, v)| {
+                    !k.is_empty()
+                        && !v.is_empty()
+                        && !k.contains(char::is_whitespace)
+                        && !v.contains(char::is_whitespace)
+                })
+        })
+}
+
 fn reject_binary(node: &Node<'_>) -> Result<()> {
     match node {
         Node::Object(fields) => {
@@ -146,12 +189,7 @@ fn reject_binary(node: &Node<'_>) -> Result<()> {
                 reject_binary(v)?;
             }
         }
-        Node::Text(_, v)
-            if v.expose()
-                .trim_start()
-                .get(..5)
-                .is_some_and(|p| p.eq_ignore_ascii_case("data:")) =>
-        {
+        Node::Text(_, v) if is_data_uri(v.expose()) => {
             return Err(invalid());
         }
         _ => (),

@@ -22,7 +22,9 @@ pub(super) fn assignment(
         return Ok(false);
     }
     let left = left.trim_end_matches(super::SPACE);
-    if !left.ends_with(|c: char| c == ')' || c == '}' || c.is_ascii_alphanumeric() || c == '_') {
+    if !left.ends_with(|c: char| {
+        c == ')' || c == '}' || c == ']' || c.is_ascii_alphanumeric() || c == '_'
+    }) {
         return Ok(false);
     }
     // A long generated line must not be rescanned at every '='.
@@ -61,14 +63,23 @@ pub(super) fn assignment(
         return Ok(false);
     }
     let targets = targets
-        .strip_prefix("var ")
+        .strip_prefix("const ")
+        .or_else(|| targets.strip_prefix("var "))
         .or_else(|| targets.strip_prefix("let "))
         .unwrap_or(targets)
         .trim_start();
-    let targets = targets
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(targets);
+    let (targets, bracketed) =
+        if let Some(inner) = targets.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            (inner, true)
+        } else {
+            (
+                targets
+                    .strip_prefix('(')
+                    .and_then(|s| s.strip_suffix(')'))
+                    .unwrap_or(targets),
+                false,
+            )
+        };
     let names = targets.split(',').map(str::trim);
     if !names.clone().all(|n| n.split('.').all(syntax::ident)) {
         return Ok(false);
@@ -78,8 +89,13 @@ pub(super) fn assignment(
         return Ok(false);
     }
     let mut args = rhs.trim_start();
-    // In "(f()), value" the parentheses belong to the first operand.
-    if let Some(inner) = args.strip_prefix('(') {
+    if bracketed {
+        let Some(inner) = args.strip_prefix('[') else {
+            return Ok(false);
+        };
+        args = inner.trim_start();
+    } else if let Some(inner) = args.strip_prefix('(') {
+        // In "(f()), value" the parentheses belong to the first operand.
         let (first, _) = value::argument(text, inner)?;
         if inner[first.len()..].trim_start().starts_with(',') {
             args = inner.trim_start();

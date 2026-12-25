@@ -18,6 +18,18 @@ pub(super) fn continuation(input: &str) -> &str {
     next.trim_start_matches(SPACE)
 }
 
+pub(super) fn is_cat_secret_sub(word: &str) -> bool {
+    word.strip_prefix("$(")
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|cmd| cmd.strip_prefix("cat "))
+        .is_some_and(|file| {
+            (file.starts_with("./") || file.starts_with('/'))
+                && file
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        })
+}
+
 fn variable(word: &str) -> bool {
     if syntax::shell_reference(word) {
         return true;
@@ -73,6 +85,110 @@ fn strong_label(name: &str) -> Option<Key> {
     classify(name).filter(|k| *k != Key::Generic)
 }
 
+/// Returns the credential field name for a standalone long CLI flag
+/// (such as `--password` or `--oauth2-bearer`) in an argument array.
+pub fn cli_flag_key(flag: &str) -> Option<&str> {
+    let name = flag.strip_prefix("--")?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    if name.eq_ignore_ascii_case("oauth2-bearer") {
+        return Some("authorization");
+    }
+    strong_label(name).map(|_| name)
+}
+
+fn unquote(data: &str) -> &str {
+    data.chars()
+        .next()
+        .filter(|c| matches!(c, '"' | '\''))
+        .and_then(|q| data[1..].strip_suffix(q))
+        .unwrap_or(data)
+}
+
+fn long_flag(word: &str) -> bool {
+    word.starts_with("--")
+        && word.len() > 2
+        && word[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+// Array-style command arguments such as `args: ["--password", "..."]` or
+// `{"args":["--password","..."]}`. Require an enclosing `[...]`, never `(...)`.
+fn array_flag(
+    scan: &mut Scan<'_>,
+    at: usize,
+    known: &HashSet<(usize, usize)>,
+) -> Result<(), DetectorError> {
+    let text = scan.text;
+    let Some(&open_byte) = at.checked_sub(1).and_then(|i| text.as_bytes().get(i)) else {
+        return Ok(());
+    };
+    if !matches!(open_byte, b'"' | b'\'') {
+        return Ok(());
+    }
+    let quote = char::from(open_byte);
+    let before = &text[..at - 1];
+    let trimmed_before = before.trim_end();
+    if !trimmed_before.ends_with(['[', ',']) {
+        return Ok(());
+    }
+    if trimmed_before.ends_with(',') {
+        let start = (before.len().saturating_sub(256)..=before.len())
+            .find(|&n| before.is_char_boundary(n))
+            .unwrap_or(before.len());
+        let window = &before[start..];
+        let last_bracket = window.rfind('[');
+        let last_paren = window.rfind('(');
+        let last_close = window.rfind(']');
+        if last_bracket.is_none()
+            || last_close.is_some_and(|c| last_bracket.is_some_and(|b| c > b))
+            || last_paren.is_some_and(|p| last_bracket.is_some_and(|b| p > b))
+        {
+            return Ok(());
+        }
+    }
+    let Some((flag, after_flag)) = text[at..].split_once(quote) else {
+        return Ok(());
+    };
+    let Some(key_name) = cli_flag_key(flag) else {
+        return Ok(());
+    };
+    let Some(key) = classify(key_name) else {
+        return Ok(());
+    };
+    let Some(next) = after_flag.trim_start().strip_prefix(',') else {
+        return Ok(());
+    };
+    let next = next.trim_start();
+    let Some(val_quote) = next.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return Ok(());
+    };
+    let body = &next[1..];
+    let mut escaped = false;
+    let mut end = None;
+    for (idx, c) in body.char_indices() {
+        if !escaped && c == val_quote {
+            end = Some(idx);
+            break;
+        }
+        escaped = val_quote == '"' && c == '\\' && !escaped;
+    }
+    let Some(end) = end else {
+        return Err(super::failure("unterminated credential argument"));
+    };
+    let raw = &body[..end];
+    if raw.is_empty() || long_flag(raw) || (val_quote != '\'' && symbolic(raw)) {
+        return Ok(());
+    }
+    literal(scan, key, raw, known)
+}
+
 // Bare scheme names and documentation such as "Bearer token" are common.
 // In the absence of an Authorization label require an entire isolated line
 // and a mixed, opaque payload. Known providers still have priority.
@@ -124,6 +240,51 @@ fn separated(
         first_word(rhs)
     };
     let usage = text[..at].rsplit('\n').next().unwrap_or_default();
+    if !docker {
+        let before_flag = text[..at.saturating_sub(2)].trim_end();
+        let prev_word = before_flag
+            .split_whitespace()
+            .next_back()
+            .unwrap_or_default();
+        let flag_mention = ["option", "flag", "parameter", "argument", "switch"]
+            .iter()
+            .any(|w| prev_word.eq_ignore_ascii_case(w));
+        if flag_mention
+            && matches!(
+                arg,
+                "und"
+                    | "oder"
+                    | "ist"
+                    | "sind"
+                    | "wird"
+                    | "hat"
+                    | "kann"
+                    | "für"
+                    | "mit"
+                    | "ohne"
+                    | "von"
+                    | "in"
+                    | "and"
+                    | "or"
+                    | "is"
+                    | "are"
+                    | "to"
+                    | "for"
+                    | "with"
+                    | "without"
+                    | "from"
+                    | "as"
+                    | "takes"
+                    | "accepts"
+                    | "requires"
+                    | "sets"
+                    | "reads"
+                    | "works"
+            )
+        {
+            return Ok(());
+        }
+    }
     if !docker
         && usage.contains("Usage:")
         && arg
@@ -154,10 +315,15 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
-    config(scan, known)?;
+    let commented_flags = config(scan, known)?;
     for (at, _) in text.match_indices("--") {
+        if commented_flags.contains(&at) {
+            continue;
+        }
         if at == 0 || text[..at].ends_with(char::is_whitespace) {
             separated(scan, at + 2, false, known)?;
+        } else {
+            array_flag(scan, at, known)?;
         }
     }
     if text.contains("ENV") || text.contains(['B', 'b']) {
@@ -229,6 +395,31 @@ pub(super) fn handled(
     if b.field || b.query || b.enclosing.is_some() {
         return Ok(false);
     }
+    // A shell environment prefix needs a command on this same line.
+    // Do not infer expansion from the variable name or quotes alone.
+    if prefix.is_empty()
+        && matches!(b.name, "PGPASSWORD" | "REDISCLI_AUTH")
+        && text[b.from..text.len() - rhs.len()].strip_suffix('=') == Some(b.name)
+    {
+        let word = first_word(rhs);
+        let command = rhs[word.len()..].trim_start_matches(SPACE);
+        let program = first_word(command).rsplit('/').next();
+        let reference = word
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(word);
+        if syntax::shell_reference(reference)
+            && matches!(
+                (b.name, program),
+                (
+                    "PGPASSWORD",
+                    Some("psql" | "pg_dump" | "pg_restore" | "pg_isready")
+                ) | ("REDISCLI_AUTH", Some("redis-cli"))
+            )
+        {
+            return Ok(true);
+        }
+    }
     let explicit = matches!(prefix, "ENV" | "ARG")
         || b.name.starts_with("--")
         || prefix.is_empty()
@@ -260,6 +451,24 @@ fn curl(
     while !args.is_empty() {
         let flag = first_word(args);
         args = args[flag.len()..].trim_start();
+        if flag == "--oauth2-bearer" {
+            let token = first_word(args);
+            args = args[token.len()..].trim_start();
+            let single = token.starts_with('\'');
+            let token = unquote(token);
+            if single || !symbolic(token) {
+                literal(scan, Key::Authorization, token, known)?;
+            }
+            continue;
+        }
+        if let Some(token) = flag.strip_prefix("--oauth2-bearer=") {
+            let single = token.starts_with('\'');
+            let token = unquote(token);
+            if single || !symbolic(token) {
+                literal(scan, Key::Authorization, token, known)?;
+            }
+            continue;
+        }
         let data = if matches!(flag, "-u" | "--user" | "--proxy-user" | "-U") {
             first_word(args)
         } else if let Some(data) = flag
@@ -273,12 +482,7 @@ fn curl(
             continue;
         };
         let single = data.starts_with('\'');
-        let data = data
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '"' | '\''))
-            .and_then(|q| data[1..].strip_suffix(q))
-            .unwrap_or(data);
+        let data = unquote(data);
         if let Some((_, password)) = data.split_once(':') {
             if single || !symbolic(password) {
                 literal(scan, Key::Credential, password, known)?;
@@ -288,8 +492,102 @@ fn curl(
     Ok(())
 }
 
+fn redis_cli(
+    scan: &mut Scan<'_>,
+    mut args: &str,
+    known: &HashSet<(usize, usize)>,
+) -> Result<(), DetectorError> {
+    while !args.is_empty() {
+        let flag = first_word(args);
+        args = args[flag.len()..].trim_start();
+        let data = if matches!(flag, "-a" | "--pass") {
+            let value = first_word(args);
+            args = args[value.len()..].trim_start();
+            value
+        } else if let Some(value) = flag.strip_prefix("--pass=").or_else(|| {
+            flag.strip_prefix("-a")
+                .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        }) {
+            value
+        } else {
+            continue;
+        };
+        let single = data.starts_with('\'');
+        let password = unquote(data);
+        if single || !symbolic(password) {
+            literal(scan, Key::Credential, password, known)?;
+        }
+    }
+    Ok(())
+}
+
+// MySQL/MariaDB only treat `-p<password>` (no space) as an inline password.
+// Bare `-p` prompts interactively and the next argument is the database name.
+fn mysql_cli(
+    scan: &mut Scan<'_>,
+    mut args: &str,
+    known: &HashSet<(usize, usize)>,
+) -> Result<(), DetectorError> {
+    while !args.is_empty() {
+        let flag = first_word(args);
+        args = args[flag.len()..].trim_start();
+        let Some(data) = flag
+            .strip_prefix("-p")
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        else {
+            continue;
+        };
+        let single = data.starts_with('\'');
+        let password = unquote(data);
+        if single || !symbolic(password) {
+            literal(scan, Key::Credential, password, known)?;
+        }
+    }
+    Ok(())
+}
+
+// Only `docker login -p <password>` carries a credential; `docker run -p` maps ports.
+fn docker_login(
+    scan: &mut Scan<'_>,
+    mut args: &str,
+    known: &HashSet<(usize, usize)>,
+) -> Result<(), DetectorError> {
+    while !args.is_empty() {
+        let flag = first_word(args);
+        args = args[flag.len()..].trim_start();
+        let data = if flag == "-p" {
+            let value = first_word(args);
+            args = args[value.len()..].trim_start();
+            value
+        } else if let Some(value) = flag
+            .strip_prefix("-p")
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+        {
+            value
+        } else {
+            continue;
+        };
+        let single = data.starts_with('\'');
+        let password = unquote(data);
+        if single || !symbolic(password) {
+            literal(scan, Key::Credential, password, known)?;
+        }
+    }
+    Ok(())
+}
+
 // The raw slice comes directly from a borrowed line. There is no decoding
 // or normalization before calculating its source interval.
+fn source_tail<'a>(text: &'a str, raw: &str) -> Result<&'a str, DetectorError> {
+    let invalid = || super::failure("invalid credential argument");
+    let start = (raw.as_ptr() as usize)
+        .checked_sub(text.as_ptr() as usize)
+        .ok_or_else(invalid)?;
+    text.get(start..)
+        .filter(|s| s.starts_with(raw))
+        .ok_or_else(invalid)
+}
+
 fn literal(
     scan: &mut Scan<'_>,
     key: Key,
@@ -299,17 +597,9 @@ fn literal(
     if raw.is_empty() || matches!(raw, "\"\"" | "''") {
         return Ok(());
     }
-    let invalid = || super::failure("invalid credential argument");
-    let start = (raw.as_ptr() as usize)
-        .checked_sub(scan.text.as_ptr() as usize)
-        .ok_or_else(invalid)?;
-    let tail = scan
-        .text
-        .get(start..)
-        .filter(|s| s.starts_with(raw))
-        .ok_or_else(invalid)?;
+    let tail = source_tail(scan.text, raw)?;
     let value = Value::span(scan.text, tail, raw.len());
-    record_at(scan, key, start, false, value, true, known)
+    record_at(scan, key, value.start, false, value, true, known)
 }
 
 fn netrc(
@@ -332,18 +622,169 @@ fn netrc(
     Ok(())
 }
 
-fn config(scan: &mut Scan<'_>, known: &HashSet<(usize, usize)>) -> Result<(), DetectorError> {
+// Match an entire YAML key. Quotes around the key and whitespace before
+// the colon are presentation details, not part of the command name.
+fn command_field(line: &str) -> Option<(&str, &str)> {
+    let (key, value) = line.split_once(':')?;
+    if !value.is_empty() && !value.starts_with(SPACE) {
+        return None;
+    }
+    Some((unquote(key.trim_end()), value.trim_start()))
+}
+
+// Strip only explicit CI command labels and the container/option
+// prefix of an exec command. A port mapping on docker run is not login.
+fn command_line(line: &str) -> &str {
+    let candidate = line.strip_prefix("- ").unwrap_or(line).trim_start();
+    let line = match command_field(candidate) {
+        Some(("run", value)) if value.starts_with(['"', '\'']) => unquote(scalar::inline(value)),
+        Some(("run", value)) => value,
+        _ => line,
+    };
+    let first = first_word(line);
+    if !matches!(
+        first.rsplit('/').next(),
+        Some("docker" | "podman" | "nerdctl")
+    ) {
+        return line;
+    }
+    let Some(mut tail) = line[first.len()..]
+        .trim_start()
+        .strip_prefix("exec")
+        .filter(|s| s.starts_with(SPACE))
+        .map(str::trim_start)
+    else {
+        return line;
+    };
+    while !tail.is_empty() {
+        let word = first_word(tail);
+        tail = tail[word.len()..].trim_start();
+        if !word.starts_with('-') {
+            return tail;
+        }
+        // A final -u, -w or -e consumes the next word even in a short
+        // option group such as -itu. An attached value consumes no word.
+        let short_arg = word
+            .strip_prefix('-')
+            .and_then(|opts| opts.strip_suffix(['u', 'w', 'e']))
+            .is_some_and(|flags| flags.bytes().all(|b| matches!(b, b'i' | b't' | b'd')));
+        if short_arg
+            || matches!(
+                word,
+                "--user" | "--env" | "--env-file" | "--workdir" | "--detach-keys"
+            )
+        {
+            tail = tail[first_word(tail).len()..].trim_start();
+        }
+    }
+    line
+}
+
+// Only adjacent siblings of an args/command sequence form a flag/value
+// pair. Kubernetes supplies literal arguments, including dollar signs.
+#[derive(Default)]
+struct ArgumentList {
+    indent: Option<usize>,
+    pending: Option<(usize, Key)>,
+    commented_flags: HashSet<usize>,
+}
+
+impl ArgumentList {
+    fn item<'a>(
+        &mut self,
+        text: &'a str,
+        line: &'a str,
+    ) -> Result<Option<(Key, &'a str)>, DetectorError> {
+        let body = line.trim_start();
+        let width = line.len() - body.len();
+        if body.is_empty() || body.starts_with('#') {
+            return Ok(None);
+        }
+        let previous = self.pending.take();
+        if self.indent.is_some_and(|indent| width >= indent) {
+            if let Some(item) = body.strip_prefix("- ") {
+                let source = item.trim_start();
+                let item = scalar::inline(source);
+                let raw = unquote(item);
+                if let Some((_, key)) = previous.filter(|(level, _)| *level == width) {
+                    if item.starts_with(['"', '\'']) {
+                        if raw == item {
+                            return Err(super::failure("incomplete credential argument"));
+                        }
+                        return Ok(Some((key, raw)));
+                    }
+                    // A plain or folded YAML scalar may span several lines.
+                    // Stop before a sibling flag or a new mapping.
+                    let tail = source_tail(text, item)?;
+                    if let Some((_, rest)) = tail.split_once('\n') {
+                        let next = scalar::indented(text, rest, width, false);
+                        if !next.raw.is_empty() {
+                            let start = text.len() - tail.len();
+                            return Ok(Some((key, &text[start..next.end])));
+                        }
+                    }
+                    return Ok(Some((key, raw)));
+                }
+                self.pending = cli_flag_key(raw).and_then(classify).map(|key| (width, key));
+                // In a YAML argument list, the next sibling holds the value.
+                // Do not also read a standalone comment marker as a shell
+                // argument. Keep hash-prefixed tokens and other flags subject
+                // to the normal scan, including credentials in the comment.
+                if self.pending.is_some()
+                    && item.starts_with("--")
+                    && first_word(source[item.len()..].trim_start()) == "#"
+                {
+                    self.commented_flags
+                        .insert(text.len() - source_tail(text, item)?.len());
+                }
+                return Ok(None);
+            }
+        }
+        let header = body.strip_prefix("- ").unwrap_or(body).trim_start();
+        self.indent = match command_field(header) {
+            Some(("args" | "command", tail)) if tail.is_empty() || tail.starts_with('#') => {
+                Some(line.len() - header.len())
+            }
+            _ => None,
+        };
+        Ok(None)
+    }
+}
+
+fn config(
+    scan: &mut Scan<'_>,
+    known: &HashSet<(usize, usize)>,
+) -> Result<HashSet<usize>, DetectorError> {
     let mut machine = false;
     let mut variable = None;
     let mut credentials = false;
     let mut continued_curl = false;
+    let mut list = ArgumentList::default();
     for line in scan.text.lines() {
-        let line = line.trim();
+        if let Some((key, raw)) = list.item(scan.text, line)? {
+            literal(scan, key, raw, known)?;
+        }
+        let line = command_line(line.trim());
         let mut words = line.split_ascii_whitespace();
         let Some(first) = words.next() else { continue };
         if continued_curl || first == "curl" || first.ends_with("/curl") {
             curl(scan, line, known)?;
             continued_curl = line.ends_with('\\');
+        }
+        let tool = first.rsplit('/').next().unwrap_or(first);
+        let rest_args = line[first.len()..].trim_start();
+        if tool == "redis-cli" {
+            redis_cli(scan, rest_args, known)?;
+        } else if matches!(tool, "mysql" | "mariadb" | "mysqldump" | "mysqladmin") {
+            mysql_cli(scan, rest_args, known)?;
+        } else if matches!(tool, "docker" | "podman" | "nerdctl")
+            && words.clone().next() == Some("login")
+        {
+            let after_login = rest_args
+                .strip_prefix("login")
+                .map(str::trim_start)
+                .unwrap_or_default();
+            docker_login(scan, after_login, known)?;
         }
         if first == "machine" || first == "default" && words.clone().next() == Some("login") {
             machine = true;
@@ -431,5 +872,5 @@ fn config(scan: &mut Scan<'_>, known: &HashSet<(usize, usize)>) -> Result<(), De
         };
         literal(scan, key, raw, known)?;
     }
-    Ok(())
+    Ok(list.commented_flags)
 }

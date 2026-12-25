@@ -6,11 +6,13 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use localshield_core::placeholder::find_placeholders;
 use localshield_core::{
-    Action, EntityCategory, EntityType, Gate, Placeholder, ScanInput, SensitiveString, VaultError,
+    Action, EntityCategory, EntityType, Gate, Placeholder, ScalarKind, ScanInput, SensitiveString,
+    VaultError,
 };
 use localshield_detector::{
-    credential_field, is_address_key, is_contact_key, is_credential_key, is_entry_value_key,
-    is_pair_collection, is_ui_label, is_value_key, names_credential,
+    cli_flag_key, credential_field, is_address_key, is_auth_container_key, is_contact_key,
+    is_credential_key, is_entry_value_key, is_login_key, is_pair_collection, is_tokenizer_sentinel,
+    is_ui_kind, is_ui_label, is_value_key, names_credential, scalar_kind,
 };
 use localshield_streaming::Protocol;
 use localshield_vault::PipelineRequest;
@@ -447,6 +449,40 @@ fn classify_tool_result_text(value: &str) -> Result<ToolTextKind<'_>> {
     Ok(ToolTextKind::PlainText)
 }
 
+#[derive(Clone, Copy)]
+enum FieldCtx<'a> {
+    None,
+    Label(&'a str),
+    AuthObject(Option<&'a str>),
+    Scalar(ScalarKind),
+}
+
+impl<'a> FieldCtx<'a> {
+    fn scalar(self) -> Option<ScalarKind> {
+        if let Self::Scalar(kind) = self {
+            Some(kind)
+        } else {
+            None
+        }
+    }
+
+    fn label(self) -> Option<&'a str> {
+        match self {
+            Self::Label(name) => Some(name),
+            Self::AuthObject(name) => name,
+            Self::None | Self::Scalar(_) => None,
+        }
+    }
+}
+
+fn is_cli_long_flag(value: &str) -> bool {
+    value.starts_with("--")
+        && value.len() > 2
+        && value[2..]
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 impl Pass<'_> {
     fn pipeline_request<'b>(&'b self, text: &'b str, gate: Gate) -> PipelineRequest<'b> {
         PipelineRequest::new(&self.session.id, ScanInput::new(text, gate)).with_audit_metadata(
@@ -465,11 +501,19 @@ impl Pass<'_> {
         Ok(())
     }
 
-    fn scan(&mut self, raw_token: &str, text: &str, gate: Gate) -> Result<Option<SensitiveString>> {
+    fn scan(
+        &mut self,
+        raw_token: &str,
+        text: &str,
+        gate: Gate,
+        field: FieldCtx<'_>,
+    ) -> Result<Option<SensitiveString>> {
         let Session { pipeline, .. } = self.session;
+        let mut request = self.pipeline_request(text, gate);
+        request.input.scalar = field.scalar();
         match self.phase {
             Phase::Preflight | Phase::Verify => {
-                let decided = pipeline.inspect(&self.pipeline_request(text, gate))?;
+                let decided = pipeline.inspect(&request)?;
                 if self.phase == Phase::Verify
                     && decided.iter().any(|(finding, action)| {
                         finding.entity_type.category() == EntityCategory::Secret
@@ -491,7 +535,7 @@ impl Pass<'_> {
                 if !self.dirty_tokens.contains(&token_key(raw_token)) {
                     return Ok(None);
                 }
-                let outcome = pipeline.redact_if_needed(&self.pipeline_request(text, gate))?;
+                let outcome = pipeline.redact_if_needed(&request)?;
                 if outcome.is_some() {
                     *self.redacted_any = true;
                 }
@@ -503,13 +547,12 @@ impl Pass<'_> {
     // Replacing a key could collapse two properties. Replacing a numeric
     // literal with a placeholder would break the schema. Reject either case
     // during Preflight without polluting the vault or logging a false Redacted event.
-    fn structural(&self, text: &str, gate: Gate) -> Result<()> {
+    fn structural(&self, text: &str, gate: Gate, scalar: Option<ScalarKind>) -> Result<()> {
         match self.phase {
             Phase::Preflight | Phase::Verify => {
-                let decided = self
-                    .session
-                    .pipeline
-                    .inspect(&self.pipeline_request(text, gate))?;
+                let mut request = self.pipeline_request(text, gate);
+                request.input.scalar = scalar;
+                let decided = self.session.pipeline.inspect(&request)?;
                 if decided
                     .iter()
                     .any(|(_, action)| action.reversibility().is_some())
@@ -524,7 +567,7 @@ impl Pass<'_> {
     }
 
     fn walk(&mut self, node: &Node<'_>, scope: Scope, edits: &mut Edits<'_>) -> Result<()> {
-        self.walk_field(node, scope, edits, None)
+        self.walk_field(node, scope, edits, FieldCtx::None)
     }
 
     // A header or parameter pair binds only its own second member.
@@ -534,7 +577,9 @@ impl Pass<'_> {
             if let [label @ Node::Text(_, name), data] = pair.as_slice() {
                 if names_credential("name", name.expose()) {
                     self.walk(label, scope, edits)?;
-                    return self.walk_field(data, scope, edits, credential_field(name.expose()));
+                    let ctx =
+                        credential_field(name.expose()).map_or(FieldCtx::None, FieldCtx::Label);
+                    return self.walk_field(data, scope, edits, ctx);
                 }
             }
         }
@@ -548,15 +593,31 @@ impl Pass<'_> {
         node: &Node<'_>,
         scope: Scope,
         edits: &mut Edits<'_>,
-        field: Option<&str>,
+        field: FieldCtx<'_>,
     ) -> Result<()> {
         if matches!(scope, Scope::Function) {
             node.require("arguments")?.text()?;
         }
         match node {
             Node::Array(items) => {
+                let mut pending_flag: Option<&str> = None;
                 for item in items {
-                    self.walk_field(item, scope, edits, field)?;
+                    let item_ctx = if let Some(flag_key) = pending_flag.take() {
+                        if matches!(item, Node::Text(_, text) if !text.is_empty() && !is_cli_long_flag(text.expose()))
+                        {
+                            FieldCtx::Label(flag_key)
+                        } else {
+                            field
+                        }
+                    } else {
+                        field
+                    };
+                    if matches!(field, FieldCtx::None) {
+                        if let Node::Text(_, text) = item {
+                            pending_flag = cli_flag_key(text.expose());
+                        }
+                    }
+                    self.walk_field(item, scope, edits, item_ctx)?;
                 }
             }
             Node::Object(fields) => {
@@ -572,11 +633,20 @@ impl Pass<'_> {
                     }
                     _ => None,
                 });
-                let ui_action = matches!(node.get("kind"), Some(Node::Text(_, kind)) if kind.expose() == "ui_action");
+                let in_auth = matches!(field, FieldCtx::AuthObject(_))
+                    || fields.iter().any(|(k, _)| is_login_key(k.expose()));
+                let ui_action = matches!(node.get("kind"), Some(Node::Text(_, kind)) if is_ui_kind(kind.expose()));
+                let tokenizer_config = fields
+                    .iter()
+                    .filter(|(k, v)| {
+                        matches!(v, Node::Text(_, text) if is_tokenizer_sentinel(k.expose(), text.expose()))
+                    })
+                    .count()
+                    >= 2;
                 for (key, value) in fields {
                     let key = key.expose();
                     let child = scope.child(key, value)?;
-                    self.structural(key, child.gate())?;
+                    self.structural(key, child.gate(), None)?;
                     // A decoded credential key or explicit personal field can
                     // appear at any gate, including defaults in tool schemas.
                     // Only treat the ambiguous "name" as a person in payloads
@@ -590,23 +660,38 @@ impl Pass<'_> {
                     let ui_label = ui_action
                         && key.eq_ignore_ascii_case("name")
                         && matches!(value, Node::Text(_, text) if is_ui_label(text.expose()));
-                    let label = if let Some(name) = credential_field(key) {
-                        Some(name)
+                    let tokenizer_field = tokenizer_config
+                        && matches!(value, Node::Text(_, text) if is_tokenizer_sentinel(key, text.expose()));
+                    let label = if tokenizer_field {
+                        FieldCtx::None
+                    } else if is_auth_container_key(key) && matches!(value, Node::Object(_)) {
+                        FieldCtx::AuthObject(credential_field(key))
+                    } else if let Some(name) = credential_field(key) {
+                        FieldCtx::Label(name)
+                    } else if in_auth
+                        && (key.eq_ignore_ascii_case("pass") || key.eq_ignore_ascii_case("pwd"))
+                    {
+                        FieldCtx::Label("password")
                     } else if is_address_key(key)
                         || is_contact_key(key)
                             && !ui_label
                             && (payload || !key.eq_ignore_ascii_case("name"))
                     {
-                        Some(key)
+                        FieldCtx::Label(key)
                     } else if is_entry_value_key(key) {
-                        entry.or(field)
+                        entry
+                            .or(field.label())
+                            .map_or(FieldCtx::None, FieldCtx::Label)
                     } else if is_value_key(key) {
-                        field
+                        field.label().map_or(FieldCtx::None, FieldCtx::Label)
+                    } else if matches!(value, Node::Literal(_) | Node::Text(..)) {
+                        scalar_kind(key, matches!(value, Node::Text(..)))
+                            .map_or(FieldCtx::None, FieldCtx::Scalar)
                     } else {
-                        None
+                        FieldCtx::None
                     };
                     if let Node::Array(entries) = value {
-                        if is_pair_collection(key) && label.is_none() {
+                        if is_pair_collection(key) && label.label().is_none() {
                             for entry in entries {
                                 self.walk_pair(entry, child, edits)?;
                             }
@@ -618,15 +703,16 @@ impl Pass<'_> {
             }
             Node::Literal(raw) => {
                 if let Some(key) = field
+                    .label()
                     .filter(|s| is_credential_key(s) && !matches!(*raw, "false" | "true" | "null"))
                 {
                     let assignment = SensitiveString::new(format!("{key}={raw}"));
-                    self.structural(assignment.expose(), scope.gate())?;
+                    self.structural(assignment.expose(), scope.gate(), None)?;
                 }
-                self.structural(raw, scope.gate())?;
+                self.structural(raw, scope.gate(), field.scalar())?;
             }
             Node::Text(raw_token, text) => {
-                if let Some(key) = field {
+                if let Some(key) = field.label() {
                     if let Some(redacted) =
                         self.contextual_value(key, raw_token, text.expose(), scope.gate())?
                     {
@@ -710,7 +796,7 @@ impl Pass<'_> {
                             }
                         }
                         ToolTextKind::PlainText => {
-                            if let Some(safe) = self.scan(raw_token, value, scope.gate())? {
+                            if let Some(safe) = self.scan(raw_token, value, scope.gate(), field)? {
                                 edits.replace(node, safe.expose())?;
                             }
                         }
@@ -720,7 +806,7 @@ impl Pass<'_> {
                 {
                     // More layers of encoded documents would bypass inspection.
                     return Err(malformed());
-                } else if let Some(safe) = self.scan(raw_token, value, scope.gate())? {
+                } else if let Some(safe) = self.scan(raw_token, value, scope.gate(), field)? {
                     edits.replace(node, safe.expose())?;
                 }
             }
