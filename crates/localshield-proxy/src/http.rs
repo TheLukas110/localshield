@@ -9,6 +9,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use localshield_core::{AuditError, PipelineStage, SensitiveString, ShieldError};
 use localshield_streaming::{Protocol, SseRehydrator};
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::response::{ResolvedItem, record_rehydrated_batch};
@@ -16,6 +17,27 @@ use crate::{LIMIT, Proxy, Result, Session, malformed, request, response};
 
 const WORK_BUDGET: Duration = Duration::from_secs(2);
 const BODY_BUDGET: Duration = Duration::from_secs(30);
+
+fn is_cancelled(cancel: &Option<watch::Receiver<bool>>) -> bool {
+    cancel.as_ref().is_some_and(|rx| *rx.borrow())
+}
+
+async fn wait_cancelled(cancel: &mut Option<watch::Receiver<bool>>) {
+    match cancel {
+        Some(rx) => {
+            if *rx.borrow() {
+                return;
+            }
+            while rx.changed().await.is_ok() {
+                if *rx.borrow() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 struct Wire(SensitiveString);
 
@@ -32,6 +54,7 @@ fn bytes(text: SensitiveString) -> Bytes {
 pub(crate) enum Failure {
     Shield(ShieldError),
     Upstream,
+    Stopped,
 }
 
 impl From<ShieldError> for Failure {
@@ -52,6 +75,7 @@ impl IntoResponse for Failure {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "localshield_upstream_failure",
             ),
+            Self::Stopped => (StatusCode::SERVICE_UNAVAILABLE, "localshield_proxy_stopped"),
         };
         error(status, code)
     }
@@ -126,6 +150,10 @@ pub(crate) async fn forward(
     State(proxy): State<Proxy>,
     request: Request,
 ) -> std::result::Result<Response, Failure> {
+    let mut cancel = proxy.cancel.clone();
+    if is_cancelled(&cancel) {
+        return Err(Failure::Stopped);
+    }
     let (parts, body) = request.into_parts();
     let (protocol, mut url, provider_headers): (_, _, &[&str]) = match parts.uri.path() {
         "/v1/messages" => (
@@ -171,16 +199,25 @@ pub(crate) async fn forward(
     })
     .await?;
 
-    let mut upstream = proxy
+    if is_cancelled(&cancel) {
+        return Err(Failure::Stopped);
+    }
+    let upstream_req = proxy
         .client
         .post(url)
         .headers(headers)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::ACCEPT_ENCODING, "identity")
         .body(bytes(safe))
-        .send()
-        .await
-        .map_err(|_| Failure::Upstream)?;
+        .send();
+    let mut upstream = tokio::select! {
+        biased;
+        () = wait_cancelled(&mut cancel) => return Err(Failure::Stopped),
+        resp = upstream_req => resp.map_err(|_| Failure::Upstream)?,
+    };
+    if is_cancelled(&cancel) {
+        return Err(Failure::Stopped);
+    }
     let status = upstream.status();
     if !status.is_success() {
         if status.is_client_error() || status.is_server_error() {
@@ -227,19 +264,29 @@ pub(crate) async fn forward(
             });
             Ok(Some(entry.original))
         });
-        stream_body(upstream, sse, session, host, resolved_items)
+        stream_body(upstream, sse, session, host, resolved_items, cancel)
     } else if !streaming && kind.eq_ignore_ascii_case("application/json") {
         reply_headers.insert(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/json"),
         );
-        let input = timeout(BODY_BUDGET, read_json(&mut upstream))
-            .await
-            .map_err(|_| expired(PipelineStage::Rehydrate, BODY_BUDGET))??;
+        let input = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel) => return Err(Failure::Stopped),
+            res = timeout(BODY_BUDGET, read_json(&mut upstream)) => {
+                res.map_err(|_| expired(PipelineStage::Rehydrate, BODY_BUDGET))??
+            }
+        };
+        if is_cancelled(&cancel) {
+            return Err(Failure::Stopped);
+        }
         let output = worker(PipelineStage::Rehydrate, move || {
             response::rewrite(&proxy.session, protocol, &host, input.expose())
         })
         .await?;
+        if is_cancelled(&cancel) {
+            return Err(Failure::Stopped);
+        }
         Body::from(bytes(output))
     } else {
         return Err(malformed().into());
@@ -273,15 +320,26 @@ fn stream_body(
     session: Arc<Session>,
     host: String,
     resolved_items: Arc<Mutex<Vec<ResolvedItem>>>,
+    cancel: Option<watch::Receiver<bool>>,
 ) -> Body {
     // Pull one transport chunk at a time for backpressure. Once headers have
     // left the proxy, a failed stream must end with a body error, never clean EOF.
     let stream = stream::try_unfold(
-        (upstream, Some(sse), session, host, resolved_items),
-        |(mut upstream, mut state, session, host, resolved_items)| async move {
+        (upstream, Some(sse), session, host, resolved_items, cancel),
+        |(mut upstream, mut state, session, host, resolved_items, mut cancel)| async move {
             let failed = || io::Error::other("localshield stream aborted");
             while let Some(mut sse) = state {
-                let chunk = upstream.chunk().await.map_err(|_| failed())?;
+                if is_cancelled(&cancel) {
+                    return Err(failed());
+                }
+                let chunk = tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel) => return Err(failed()),
+                    next = upstream.chunk() => next.map_err(|_| failed())?,
+                };
+                if is_cancelled(&cancel) {
+                    return Err(failed());
+                }
                 let step_session = Arc::clone(&session);
                 let step_host = host.clone();
                 let step_items = Arc::clone(&resolved_items);
@@ -312,7 +370,7 @@ fn stream_body(
                 if !output.is_empty() {
                     return Ok(Some((
                         bytes(output),
-                        (upstream, next, session, host, resolved_items),
+                        (upstream, next, session, host, resolved_items, cancel),
                     )));
                 }
                 state = next;

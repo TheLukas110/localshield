@@ -136,7 +136,9 @@ pub fn execute(sub: AuditSubcommand) -> ExitCode {
     }
 }
 
-fn write_restricted_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes `bytes` to `path`, creating parent directories as needed and restricting Unix
+/// permissions to `0600` before syncing to disk.
+pub fn write_restricted_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {

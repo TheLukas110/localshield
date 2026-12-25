@@ -67,6 +67,7 @@ pub struct Proxy {
     anthropic: Url,
     openai: Url,
     session: Arc<Session>,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl fmt::Debug for Proxy {
@@ -133,7 +134,15 @@ impl Proxy {
                 .build()
                 .map_err(|_| io::Error::other("HTTP client unavailable"))?,
             session: Arc::new(Session::new(id, Arc::new(pipeline))),
+            cancel: None,
         })
+    }
+
+    /// Attaches a cancellation signal that immediately aborts in-flight upstream requests and
+    /// active SSE streams with HTTP `503` / stream error when `true` is broadcast.
+    pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.cancel = Some(cancel);
+        self
     }
 
     /// Bind strictly to IPv4 loopback. Port zero requests an ephemeral port.
@@ -159,13 +168,26 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Run until stopped by the owner.
-    pub async fn serve(self) -> io::Result<()> {
-        let app = Router::new()
+    fn router(proxy: Proxy) -> Router {
+        Router::new()
             .route("/v1/messages", post(http::forward))
             .route("/v1/chat/completions", post(http::forward))
             .route("/v1/responses", post(http::forward))
-            .with_state(self.proxy);
-        axum::serve(self.listener, app).await
+            .with_state(proxy)
+    }
+
+    /// Run until stopped by the owner.
+    pub async fn serve(self) -> io::Result<()> {
+        axum::serve(self.listener, Self::router(self.proxy)).await
+    }
+
+    /// Run until `signal` completes, then stop accepting connections and drain in-flight requests.
+    pub async fn serve_with_graceful_shutdown<F>(self, signal: F) -> io::Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        axum::serve(self.listener, Self::router(self.proxy))
+            .with_graceful_shutdown(signal)
+            .await
     }
 }

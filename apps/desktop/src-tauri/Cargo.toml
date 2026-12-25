@@ -1,0 +1,48 @@
+[workspace]
+
+[package]
+name = "localshield-desktop-app"
+version = "0.1.0"
+description = "Thin native Tauri v2 system-tray shell for localshield (Phase 3 / P3.1b)"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[lib]
+name = "localshield_desktop_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "localshield-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+localshield-cli = { path = "../../../crates/localshield-cli" }
+localshield-desktop = { path = "../../../crates/localshield-desktop" }
+localshield-vault = { path = "../../../crates/localshield-vault" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

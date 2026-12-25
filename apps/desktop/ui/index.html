@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';">
+  <title>localshield — Lokale PII- &amp; Secret-Firewall</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="traffic-dot" id="traffic-dot" data-status="paused" aria-hidden="true"></div>
+        <div>
+          <h1 class="brand-title">localshield</h1>
+          <p class="brand-subtitle" data-i18n="subtitle">Lokaler PII- &amp; Secret-Firewall-Proxy (127.0.0.1)</p>
+        </div>
+      </div>
+
+      <div class="status-controls">
+        <span class="status-pill" id="status-pill" data-status="paused">Pausiert</span>
+        <code class="bind-badge" id="bind-badge">127.0.0.1 (gestoppt)</code>
+        <div class="action-buttons">
+          <button type="button" class="btn btn-primary" id="btn-start" data-i18n="btn_start">Starten</button>
+          <button type="button" class="btn btn-secondary" id="btn-pause" data-i18n="btn_pause">Pausieren</button>
+          <button type="button" class="btn btn-ghost" id="btn-reload" data-i18n="btn_reload">Neu laden</button>
+          <button type="button" class="btn btn-ghost lang-btn" id="btn-lang" aria-label="Switch language">EN</button>
+        </div>
+      </div>
+    </header>
+
+    <div class="banner banner-info hidden" id="preview-banner" role="status"></div>
+    <div class="banner banner-warn hidden" id="block-banner" role="alert">
+      <span id="block-banner-text"></span>
+      <button type="button" class="btn btn-small" id="btn-ack-blocks" data-i18n="btn_ack">Quittieren</button>
+    </div>
+    <div class="banner banner-error hidden" id="error-banner" role="alert"></div>
+
+    <nav class="tabs" role="tablist" aria-label="Navigation">
+      <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="feed" data-i18n="tab_feed">Live-Feed</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="setup" data-i18n="tab_setup">Integrations-Assistent</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="policy" data-i18n="tab_policy">Policy &amp; Wörterbuch</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="audit" data-i18n="tab_audit">Compliance &amp; Audit</button>
+    </nav>
+
+    <main class="content">
+      <!-- Panel 1: Live Activity Feed -->
+      <section class="panel active" id="panel-feed" role="tabpanel">
+        <div class="kpi-grid">
+          <article class="kpi-card">
+            <span class="kpi-label" data-i18n="kpi_redacted">Pseudonymisiert</span>
+            <strong class="kpi-value kpi-ok" id="kpi-redacted">0</strong>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label" data-i18n="kpi_blocked">Blockiert</span>
+            <strong class="kpi-value kpi-danger" id="kpi-blocked">0</strong>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label" data-i18n="kpi_rehydrated">Rehydriert</span>
+            <strong class="kpi-value kpi-info" id="kpi-rehydrated">0</strong>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label" data-i18n="kpi_allowed">Erlaubt</span>
+            <strong class="kpi-value" id="kpi-allowed">0</strong>
+          </article>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 data-i18n="feed_title">Echtzeit-Aktivitätsprotokoll (Zero-Plaintext)</h2>
+              <p class="muted" data-i18n="feed_desc">Zeigt ausschließlich Metadaten (Tor, Aktion, Entitätstyp, Platzhalter-ID). Klartext-PII und Secrets erscheinen hier niemals.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-small" id="btn-refresh-feed" data-i18n="btn_refresh">Aktualisieren</button>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-i18n="col_time">Zeit (UTC)</th>
+                  <th data-i18n="col_gate">Daten-Tor</th>
+                  <th data-i18n="col_action">Aktion</th>
+                  <th data-i18n="col_findings">Funde / Platzhalter</th>
+                  <th data-i18n="col_latency">Latenz</th>
+                </tr>
+              </thead>
+              <tbody id="feed-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 2: One-Click Integration Assistant -->
+      <section class="panel" id="panel-setup" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 data-i18n="setup_title">One-Click-Integrations-Assistent</h2>
+              <p class="muted" data-i18n="setup_desc">Prüft lokale Client-Umgebungsvariablen und generiert Loopback-Konfigurationen (127.0.0.1). API-Keys werden niemals angezeigt.</p>
+            </div>
+            <button type="button" class="btn btn-ghost btn-small" id="btn-run-doctor" data-i18n="btn_recheck">Erneut prüfen</button>
+          </div>
+          <div class="client-grid" id="client-grid"></div>
+        </div>
+
+        <div class="card">
+          <h3 data-i18n="setup_combined">Kombinierte Umgebungskonfiguration (Loopback-only)</h3>
+          <div class="snippet-grid">
+            <div>
+              <div class="snippet-head">
+                <span>POSIX (macOS / Linux bash &amp; zsh)</span>
+                <button type="button" class="btn btn-ghost btn-small" id="btn-copy-posix" data-i18n="btn_copy">Kopieren</button>
+              </div>
+              <pre class="code-box" id="combined-posix"></pre>
+            </div>
+            <div>
+              <div class="snippet-head">
+                <span>Windows PowerShell</span>
+                <button type="button" class="btn btn-ghost btn-small" id="btn-copy-ps" data-i18n="btn_copy">Kopieren</button>
+              </div>
+              <pre class="code-box" id="combined-ps"></pre>
+            </div>
+          </div>
+          <div class="doctor-list" id="doctor-checks"></div>
+        </div>
+      </section>
+
+      <!-- Panel 3: Visual Policy & Tenant Dictionary Editor -->
+      <section class="panel" id="panel-policy" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 data-i18n="policy_title">Policy- &amp; Mandanten-Wörterbuch-Editor</h2>
+              <p class="muted" data-i18n="policy_desc">Jeder Entwurf wird vor dem atomaren Speichern (0600) fail-closed validiert. Alle 5 Daten-Tore bleiben stets aktiv.</p>
+            </div>
+            <div class="scope-switch">
+              <label for="policy-scope" data-i18n="label_scope">Ebene:</label>
+              <select id="policy-scope">
+                <option value="global">Global (~/.config/localshield/policy.toml)</option>
+                <option value="project">Projekt (.localshield.toml)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span data-i18n="label_preset">Preset</span>
+              <select id="policy-preset">
+                <option value="dev-strict">dev-strict</option>
+                <option value="dach-kmu-dsgvo">dach-kmu-dsgvo</option>
+                <option value="kanzlei-203-stgb">kanzlei-203-stgb</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span data-i18n="label_secret_action">Standard-Aktion Secrets</span>
+              <select id="policy-secret-action">
+                <option value="BLOCK">BLOCK (empfohlen)</option>
+                <option value="REDACT_ONEWAY">REDACT_ONEWAY</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span data-i18n="label_pii_action">Standard-Aktion PII</span>
+              <select id="policy-pii-action">
+                <option value="REDACT_REVERSIBLE">REDACT_REVERSIBLE (empfohlen)</option>
+                <option value="REDACT_ONEWAY">REDACT_ONEWAY</option>
+                <option value="BLOCK">BLOCK</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span data-i18n="label_ner_seq">NER Max-Token-Fenster (16–1024)</span>
+              <input type="number" id="policy-ner-seq" min="16" max="1024" value="192">
+            </label>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle">
+              <input type="checkbox" id="policy-ner-enabled" checked>
+              <span data-i18n="toggle_ner">Stufe-2 CPU-ONNX-NER aktivieren</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="policy-code-awareness" checked>
+              <span data-i18n="toggle_code">Code-Awareness-Filter aktivieren</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="policy-private-ips" checked>
+              <span data-i18n="toggle_ips">Private/Loopback-IPs (RFC 1918) erlauben</span>
+            </label>
+            <label class="toggle">
+              <input type="checkbox" id="policy-tech-terms" checked>
+              <span data-i18n="toggle_tech">Entwickler-Technikbegriffe (NER-Allowlist) erlauben</span>
+            </label>
+          </div>
+
+          <div class="dict-section">
+            <h3 data-i18n="dict_title">Mandanten- &amp; Projekt-Wörterbuch (&lt;KUNDE_N&gt;)</h3>
+            <p class="muted" data-i18n="dict_desc">Exakte, groß-/kleinschreibungssensitive Begriffe (z. B. Firmennamen, Projektnamen, Codenamen), die auf allen 5 Toren deterministisch geschützt werden.</p>
+            <div class="dict-input-row">
+              <input type="text" id="dict-new-term" placeholder="z. B. SynthMandant Alpha GmbH" autocomplete="off">
+              <button type="button" class="btn btn-secondary" id="btn-dict-add" data-i18n="btn_add">Hinzufügen</button>
+            </div>
+            <ul class="chip-list" id="dict-list"></ul>
+          </div>
+
+          <div class="policy-actions">
+            <button type="button" class="btn btn-ghost" id="btn-policy-validate" data-i18n="btn_validate">Validieren</button>
+            <button type="button" class="btn btn-primary" id="btn-policy-save" data-i18n="btn_save_reload">Speichern &amp; Proxy neu laden</button>
+            <span class="inline-feedback" id="policy-feedback"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Panel 4: Compliance & Audit Export -->
+      <section class="panel" id="panel-audit" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 data-i18n="audit_title">Compliance-Quittungen &amp; SHA-256-Kettenprüfung</h2>
+              <p class="muted" data-i18n="audit_desc">Vor jedem Export wird die vollständige kryptografische SHA-256-Hash-Kette lokal verifiziert (Fail-Closed bei Manipulation).</p>
+            </div>
+            <button type="button" class="btn btn-secondary" id="btn-verify-audit" data-i18n="btn_verify">Kette prüfen</button>
+          </div>
+
+          <div class="audit-meta" id="audit-verify-box"></div>
+
+          <div class="export-controls">
+            <select id="export-gate">
+              <option value="">Alle Daten-Tore</option>
+              <option value="user_prompt">user_prompt</option>
+              <option value="system_prompt">system_prompt</option>
+              <option value="rag_chunk">rag_chunk</option>
+              <option value="mcp_tool_args">mcp_tool_args</option>
+              <option value="tool_result">tool_result</option>
+            </select>
+            <select id="export-action">
+              <option value="">Alle Aktionen</option>
+              <option value="redacted">redacted</option>
+              <option value="blocked">blocked</option>
+              <option value="rehydrated">rehydrated</option>
+              <option value="allowed">allowed</option>
+            </select>
+            <div class="export-buttons">
+              <button type="button" class="btn btn-primary btn-small" data-export="html">HTML</button>
+              <button type="button" class="btn btn-secondary btn-small" data-export="markdown">Markdown</button>
+              <button type="button" class="btn btn-secondary btn-small" data-export="json">JSON</button>
+              <button type="button" class="btn btn-secondary btn-small" data-export="csv">CSV</button>
+            </div>
+          </div>
+
+          <pre class="code-box preview-box hidden" id="export-preview"></pre>
+        </div>
+
+        <aside class="legal-notice" data-i18n="legal_notice">
+          Hinweis (DSGVO Art. 25 &amp; 32): localshield ist eine technische Datenminimierungs- und Pseudonymisierungsmaßnahme sowie ein lokaler Secret-Blocker vor Egress. Ein lokaler Proxy ersetzt keinen Auftragsverarbeitungsvertrag (AVV) mit dem Cloud-Anbieter.
+        </aside>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

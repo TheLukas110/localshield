@@ -125,6 +125,12 @@ impl LoadedPolicy {
     }
 }
 
+/// Resolves the default global policy configuration path (`~/.config/localshield/policy.toml`
+/// or `$XDG_CONFIG_HOME/localshield/policy.toml`, with `USERPROFILE` fallback on Windows).
+pub fn default_global_policy_path() -> Option<PathBuf> {
+    global_path()
+}
+
 fn global_path() -> Option<PathBuf> {
     let non_empty = |name| {
         std::env::var_os(name)

@@ -58,3 +58,27 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # `+1.85` overrides the `stable` channel pinned in rust-toolchain.toml.
       - run: cargo +1.85 check --workspace --all-targets --locked
+
+  desktop-shell:
+    name: desktop-shell (Tauri v2)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Tauri v2 Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Format (src-tauri)
+        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+      - name: Clippy (src-tauri)
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Headless Tests (src-tauri)
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
+      - name: Docs (src-tauri)
+        run: cargo doc --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --locked
