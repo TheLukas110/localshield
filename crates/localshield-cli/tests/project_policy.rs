@@ -505,3 +505,6 @@ async fn mcp_http_uses_same_policy_for_tool_arguments_and_results() {
     drop(proxy);
     server.abort();
 }
+
+#[path = "project_policy/team.rs"]
+mod team;

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use localshield_audit::{AuditFilter, ExportFormat};
 use localshield_core::{ContentHint, Gate};
-use localshield_vault::PolicyPreset;
+use localshield_vault::{
+    CredentialRef, DEFAULT_KEYCHAIN_SERVICE, McpHttpAuthScheme, McpStdioEnvBinding, PolicyPreset,
+};
 
 use crate::config::NerCliOverrides;
 use crate::{parse_action, parse_gate, parse_preset};
@@ -61,6 +63,12 @@ pub struct StartOptions {
     pub session_id: String,
     /// Suppress per-event live summary lines on stderr.
     pub quiet: bool,
+    /// Optional OS keychain reference for Anthropic `x-api-key` injection.
+    pub anthropic_keychain: Option<String>,
+    /// Optional OS keychain reference for OpenAI `Authorization: Bearer` injection.
+    pub openai_keychain: Option<String>,
+    /// Default OS keychain service namespace (default: `localshield`).
+    pub keychain_service: String,
 }
 
 impl Default for StartOptions {
@@ -74,6 +82,9 @@ impl Default for StartOptions {
             audit_log: None,
             session_id: DEFAULT_SESSION_ID.to_owned(),
             quiet: false,
+            anthropic_keychain: None,
+            openai_keychain: None,
+            keychain_service: DEFAULT_KEYCHAIN_SERVICE.to_owned(),
         }
     }
 }
@@ -151,6 +162,39 @@ impl Default for DoctorOptions {
     }
 }
 
+/// Sub-action for `localshield keychain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeychainSubcommand {
+    /// Store or overwrite a credential read from stdin (never via CLI argv).
+    Set {
+        /// Account name or `keychain://...` reference.
+        account: String,
+        /// Default service namespace.
+        service: String,
+    },
+    /// Check whether a credential exists (redacted; never prints value).
+    Status {
+        /// Account name or `keychain://...` reference.
+        account: String,
+        /// Default service namespace.
+        service: String,
+        /// Output format (`text` or `json`).
+        format: OutputFormat,
+    },
+    /// Delete a credential from the OS keychain.
+    Delete {
+        /// Account name or `keychain://...` reference.
+        account: String,
+        /// Default service namespace.
+        service: String,
+    },
+    /// Report active OS keychain backend and non-interactive availability.
+    Backend {
+        /// Output format (`text` or `json`).
+        format: OutputFormat,
+    },
+}
+
 /// Parsed top-level CLI command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -158,6 +202,8 @@ pub enum Command {
     Help(String),
     /// Print version string.
     Version,
+    /// Explicitly fetch and verify the configured team policy.
+    PolicyPull,
     /// Start the loopback HTTP privacy proxy.
     Start(StartOptions, NerCliOverrides),
     /// Dry-run audit of files or directories.
@@ -166,6 +212,8 @@ pub enum Command {
     Audit(AuditSubcommand),
     /// Check client environment configuration.
     Doctor(DoctorOptions),
+    /// Manage upstream API keys and MCP credentials in the OS keychain.
+    Keychain(KeychainSubcommand),
     /// Run a local wrapper or a fixed-upstream MCP proxy.
     Mcp(crate::mcp::Options),
 }
@@ -178,10 +226,12 @@ pub fn main_help() -> String {
          USAGE:\n\
              localshield <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
+             policy pull  Fetch and verify the signed team policy (team/trust.toml)\n\
              start      Start the loopback proxy (127.0.0.1)\n\
              scan       Dry-run audit of files, repositories or stdin\n\
              audit      Show, verify and export audit receipts\n\
              doctor     Check client environment configuration\n\
+             keychain   Manage upstream & MCP credentials in the OS keychain\n\
              mcp-wrap   Wrap a local stdio MCP server\n\
              mcp-proxy  Proxy a Streamable HTTP MCP server\n\n\
          OPTIONS:\n\
@@ -208,6 +258,9 @@ fn start_help() -> String {
              Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
              --audit-log <PATH>            Hash-chained JSONL audit log path\n\
              --session <ID>                Vault session identifier (default: {DEFAULT_SESSION_ID})\n\
+             --anthropic-keychain <REF>    Inject Anthropic x-api-key from OS keychain\n\
+             --openai-keychain <REF>       Inject OpenAI Bearer token from OS keychain\n\
+             --keychain-service <SVC>      OS keychain service namespace (default: {DEFAULT_KEYCHAIN_SERVICE})\n\
              --quiet                       Suppress live per-event stderr summaries\n\
              -h, --help                    Print help\n"
     )
@@ -260,6 +313,21 @@ fn doctor_help() -> String {
     )
 }
 
+fn keychain_help() -> String {
+    format!(
+        "USAGE:\n    localshield keychain <set|status|delete|backend> [OPTIONS]\n\n\
+         SUBCOMMANDS:\n\
+             set <ACCOUNT>       Read secret from stdin and store in OS keychain (never via argv)\n\
+             status <ACCOUNT>    Check whether credential exists (value redacted)\n\
+             delete <ACCOUNT>    Remove credential from OS keychain\n\
+             backend             Show active OS keychain backend and availability\n\n\
+         OPTIONS:\n\
+             --service <SVC>     OS keychain service namespace (default: {DEFAULT_KEYCHAIN_SERVICE})\n\
+             --format <FORMAT>   text | json (for status and backend; default: text)\n\
+             -h, --help          Print help\n"
+    )
+}
+
 /// Parses CLI arguments (excluding `argv[0]`).
 pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
     let Some(first) = args.first() else {
@@ -272,10 +340,16 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
     match cmd {
         "-h" | "--help" | "help" => Ok(Command::Help(main_help())),
         "-V" | "--version" => Ok(Command::Version),
+        "policy" if rest == ["pull"] => Ok(Command::PolicyPull),
+        "policy" if matches!(rest, [flag] if flag == "-h" || flag == "--help") => Ok(Command::Help(
+            "Usage: localshield policy pull\nLoad team/trust.toml from the global config directory and activate a signed policy.\n".into(),
+        )),
+        "policy" => Err("expected: localshield policy pull".into()),
         "start" => parse_start(rest),
         "scan" => parse_scan(rest),
         "audit" => parse_audit(rest),
         "doctor" => parse_doctor(rest),
+        "keychain" => parse_keychain(rest),
         "mcp-wrap" | "mcp-proxy" => parse_mcp(rest, cmd == "mcp-proxy"),
         _ => Err("unknown command (try `localshield --help`)".into()),
     }
@@ -353,10 +427,26 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
                 opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?))
             }
             "--session" => opts.session_id = next_str(args, &mut i, "--session")?.to_owned(),
+            "--anthropic-keychain" => {
+                opts.anthropic_keychain =
+                    Some(next_str(args, &mut i, "--anthropic-keychain")?.to_owned())
+            }
+            "--openai-keychain" => {
+                opts.openai_keychain = Some(next_str(args, &mut i, "--openai-keychain")?.to_owned())
+            }
+            "--keychain-service" => {
+                opts.keychain_service = next_str(args, &mut i, "--keychain-service")?.to_owned()
+            }
             _ => return Err("unknown option for `start` (try `localshield start --help`)".into()),
         }
     }
     crate::config::validate_ner_cli(&ner)?;
+    if let Some(ref raw) = opts.anthropic_keychain {
+        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref raw) = opts.openai_keychain {
+        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
+    }
     Ok(Command::Start(opts, ner))
 }
 
@@ -547,6 +637,84 @@ fn next_str<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a
     os_str(next_os(args, idx, flag)?)
 }
 
+fn parse_keychain(args: &[OsString]) -> Result<Command, String> {
+    let Some(first) = args.first() else {
+        return Ok(Command::Help(keychain_help()));
+    };
+    let action = os_str(first)?;
+    if matches!(action, "-h" | "--help") {
+        return Ok(Command::Help(keychain_help()));
+    }
+    if !matches!(action, "set" | "status" | "delete" | "backend") {
+        return Err(
+            "unknown `keychain` subcommand (expected set, status, delete or backend)".into(),
+        );
+    }
+
+    let mut account: Option<String> = None;
+    let mut service = DEFAULT_KEYCHAIN_SERVICE.to_owned();
+    let mut format = OutputFormat::Text;
+    let mut i = 1;
+    while i < args.len() {
+        let flag = os_str(&args[i])?;
+        match flag {
+            "-h" | "--help" => return Ok(Command::Help(keychain_help())),
+            "--service" => service = next_str(args, &mut i, "--service")?.to_owned(),
+            "--format" if matches!(action, "status" | "backend") => {
+                format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?;
+            }
+            other if other.starts_with('-') => {
+                return Err(
+                    "unknown option for `keychain` (try `localshield keychain --help`)".into(),
+                );
+            }
+            val if action != "backend" => {
+                if account.is_some() {
+                    return Err("`keychain` accepts a single <ACCOUNT> argument".into());
+                }
+                account = Some(val.to_owned());
+                i += 1;
+            }
+            _ => {
+                return Err("`keychain backend` does not accept positional arguments".into());
+            }
+        }
+    }
+
+    match action {
+        "backend" => Ok(Command::Keychain(KeychainSubcommand::Backend { format })),
+        "set" => {
+            let account = account
+                .ok_or_else(|| "`keychain set` requires an <ACCOUNT> argument".to_owned())?;
+            CredentialRef::parse(&account, &service).map_err(|e| e.to_string())?;
+            Ok(Command::Keychain(KeychainSubcommand::Set {
+                account,
+                service,
+            }))
+        }
+        "status" => {
+            let account = account
+                .ok_or_else(|| "`keychain status` requires an <ACCOUNT> argument".to_owned())?;
+            CredentialRef::parse(&account, &service).map_err(|e| e.to_string())?;
+            Ok(Command::Keychain(KeychainSubcommand::Status {
+                account,
+                service,
+                format,
+            }))
+        }
+        "delete" => {
+            let account = account
+                .ok_or_else(|| "`keychain delete` requires an <ACCOUNT> argument".to_owned())?;
+            CredentialRef::parse(&account, &service).map_err(|e| e.to_string())?;
+            Ok(Command::Keychain(KeychainSubcommand::Delete {
+                account,
+                service,
+            }))
+        }
+        _ => Err("unknown `keychain` subcommand".into()),
+    }
+}
+
 const MCP_HELP: &str = "MCP-Proxy / MCP privacy proxy
   localshield mcp-wrap [OPTIONS] -- <command> [args...]
   localshield mcp-proxy [OPTIONS] --upstream <URL> [--port 8081]
@@ -557,6 +725,11 @@ const MCP_HELP: &str = "MCP-Proxy / MCP privacy proxy
   --ner-model <PATH>   Eigenes lokales ONNX-Modell / custom local ONNX model
   --ner-tokenizer <PATH> WordPiece tokenizer.json
   --ner-sha256 <SHA256>  Erwarteter SHA-256-Hash / expected 64-char hex SHA-256
+  --keychain-service <SVC>          OS-Keychain-Service (default: localshield)
+  --keychain-env <VAR=REF>          (mcp-wrap) Kind-Env-Variable aus OS-Keychain injizieren
+  --upstream-auth-keychain <REF>    (mcp-proxy) Upstream-Auth aus OS-Keychain injizieren
+  --upstream-auth-header <NAME>     (mcp-proxy) Custom-Auth-Header statt Bearer
+  --upstream-auth-raw               (mcp-proxy) Rohen Authorization-Wert ohne Bearer senden
   --audit-log <PATH>   Eigene Datei pro Prozess / separate file per process
   --quiet              Keine Statusausgaben / suppress status output
   HTTP                 127.0.0.1:<port>/mcp
@@ -570,6 +743,11 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
     let mut upstream = None;
     let mut port = 8081;
     let mut ner = NerCliOverrides::default();
+    let mut keychain_service = DEFAULT_KEYCHAIN_SERVICE.to_owned();
+    let mut stdio_keychain_env = Vec::new();
+    let mut http_auth_keychain = None;
+    let mut http_auth_header = None;
+    let mut http_auth_raw = false;
     let mut i = 0;
     while i < args.len() {
         let flag = os_str(&args[i])?;
@@ -584,6 +762,22 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
             }
             "--preset" => preset = Some(parse_preset(next_str(args, &mut i, flag)?)?),
             "--audit-log" => audit_log = Some(next_os(args, &mut i, flag)?.into()),
+            "--keychain-service" => {
+                keychain_service = next_str(args, &mut i, flag)?.to_owned();
+            }
+            "--keychain-env" if !http => {
+                stdio_keychain_env.push(next_str(args, &mut i, flag)?.to_owned());
+            }
+            "--upstream-auth-keychain" if http => {
+                http_auth_keychain = Some(next_str(args, &mut i, flag)?.to_owned());
+            }
+            "--upstream-auth-header" if http => {
+                http_auth_header = Some(next_str(args, &mut i, flag)?.to_owned());
+            }
+            "--upstream-auth-raw" if http => {
+                http_auth_raw = true;
+                i += 1;
+            }
             "--port" if http => {
                 port = next_str(args, &mut i, flag)?
                     .parse()
@@ -594,11 +788,25 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
             }
             "--" if !http && args.get(i + 1).is_some_and(|p| !p.is_empty()) => {
                 crate::config::validate_ner_cli(&ner)?;
+                let mut seen_vars =
+                    std::collections::HashSet::with_capacity(stdio_keychain_env.len());
+                for spec in &stdio_keychain_env {
+                    let binding = McpStdioEnvBinding::parse(spec, &keychain_service)
+                        .map_err(|e| e.to_string())?;
+                    if !seen_vars.insert(binding.env_var().to_ascii_uppercase()) {
+                        return Err("duplicate --keychain-env variable name".into());
+                    }
+                }
                 return Ok(Command::Mcp(Options {
                     preset,
                     audit_log,
                     quiet,
                     ner,
+                    keychain_service,
+                    stdio_keychain_env,
+                    http_auth_keychain: None,
+                    http_auth_header: None,
+                    http_auth_raw: false,
                     mode: Mode::Stdio(args[i + 1..].to_vec()),
                 }));
             }
@@ -606,6 +814,21 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
         }
     }
     crate::config::validate_ner_cli(&ner)?;
+    if (http_auth_header.is_some() || http_auth_raw) && http_auth_keychain.is_none() {
+        return Err(
+            "--upstream-auth-header and --upstream-auth-raw require --upstream-auth-keychain"
+                .into(),
+        );
+    }
+    if http_auth_header.is_some() && http_auth_raw {
+        return Err("cannot combine --upstream-auth-header and --upstream-auth-raw".into());
+    }
+    if let Some(ref raw_ref) = http_auth_keychain {
+        CredentialRef::parse(raw_ref, &keychain_service).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref hdr) = http_auth_header {
+        McpHttpAuthScheme::custom_header(hdr).map_err(|e| e.to_string())?;
+    }
     let upstream = upstream.ok_or(if http {
         "expected --upstream <URL>"
     } else {
@@ -616,6 +839,11 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
         audit_log,
         quiet,
         ner,
+        keychain_service,
+        stdio_keychain_env,
+        http_auth_keychain,
+        http_auth_header,
+        http_auth_raw,
         mode: Mode::Http { upstream, port },
     }))
 }

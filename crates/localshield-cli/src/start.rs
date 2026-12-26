@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use localshield_audit::{JsonlAuditSink, format_utc_ms};
 use localshield_core::{AuditAction, AuditError, AuditEvent, AuditSink, SessionId};
 use localshield_proxy::{Proxy, Server};
-use localshield_vault::{FailClosedPipeline, InMemoryVault, PolicyPreset};
+use localshield_vault::{
+    CachingCredentialStore, CredentialRef, CredentialStore, FailClosedPipeline, InMemoryVault,
+    OsKeychain, PolicyPreset, UpstreamAuthConfig, keychain::cache::DEFAULT_CACHE_TTL,
+};
 
 use crate::args::StartOptions;
 use crate::config::NerCliOverrides;
@@ -136,6 +139,7 @@ pub struct BoundProxy {
     /// Audit log path in use.
     pub audit_path: PathBuf,
     audit_label: String,
+    keychain_summary: Option<String>,
 }
 
 impl fmt::Debug for BoundProxy {
@@ -174,7 +178,25 @@ pub async fn start_bound_with_ner(
     opts: &StartOptions,
     ner_cli: &NerCliOverrides,
 ) -> Result<BoundProxy, String> {
+    start_bound_with_keychain(opts, ner_cli, Arc::new(OsKeychain::new())).await
+}
+
+/// Opens the hash-chained audit log, preflights any configured OS keychain credentials,
+/// constructs the fail-closed pipeline and binds the proxy.
+pub async fn start_bound_with_keychain(
+    opts: &StartOptions,
+    ner_cli: &NerCliOverrides,
+    keychain: Arc<dyn CredentialStore>,
+) -> Result<BoundProxy, String> {
     validate_bind_addr(&opts.bind)?;
+
+    let upstream_auth = build_upstream_auth(opts)?;
+    let keychain_summary = format_keychain_summary(&upstream_auth);
+    if !upstream_auth.is_empty() {
+        upstream_auth
+            .preflight(keychain.as_ref())
+            .map_err(|e| format!("keychain preflight failed: {e}"))?;
+    }
 
     let cwd = std::env::current_dir().map_err(|_| "cannot resolve working directory")?;
     let loaded = crate::config::load_with_ner(&cwd, opts.preset, ner_cli)?;
@@ -201,13 +223,21 @@ pub async fn start_bound_with_ner(
             .map_err(|e| format!("failed to initialize pipeline: {e}"))?
             .with_audit(live_sink);
 
-    let proxy = Proxy::with_pipeline(
+    let mut proxy = Proxy::with_pipeline(
         &opts.anthropic_upstream,
         &opts.openai_upstream,
         session_id,
         pipeline,
     )
     .map_err(|e| format!("invalid proxy configuration: {e}"))?;
+
+    if !upstream_auth.is_empty() {
+        let cached: Arc<dyn CredentialStore> = Arc::new(
+            CachingCredentialStore::new(keychain, DEFAULT_CACHE_TTL)
+                .map_err(|e| format!("failed to initialize keychain cache: {e}"))?,
+        );
+        proxy = proxy.with_upstream_auth(cached, upstream_auth);
+    }
 
     let server = proxy
         .bind(opts.port)
@@ -225,7 +255,37 @@ pub async fn start_bound_with_ner(
         counters,
         audit_path,
         audit_label,
+        keychain_summary,
     })
+}
+
+fn build_upstream_auth(opts: &StartOptions) -> Result<UpstreamAuthConfig, String> {
+    let anthropic = opts
+        .anthropic_keychain
+        .as_deref()
+        .map(|raw| CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string()))
+        .transpose()?;
+    let openai = opts
+        .openai_keychain
+        .as_deref()
+        .map(|raw| CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string()))
+        .transpose()?;
+    Ok(UpstreamAuthConfig { anthropic, openai })
+}
+
+fn format_keychain_summary(auth: &UpstreamAuthConfig) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ref c) = auth.anthropic {
+        parts.push(format!("anthropic={c}"));
+    }
+    if let Some(ref c) = auth.openai {
+        parts.push(format!("openai={c}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("{} (values redacted)", parts.join(", ")))
+    }
 }
 
 /// Executes `localshield start` synchronously using a Tokio runtime.
@@ -271,6 +331,9 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
                 }
             );
             eprintln!("  audit log : {}", bound.audit_label);
+            if let Some(ref summary) = bound.keychain_summary {
+                eprintln!("  keychain  : {summary}");
+            }
             eprintln!("  Claude    : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
             eprintln!("  OpenAI    : export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
         }

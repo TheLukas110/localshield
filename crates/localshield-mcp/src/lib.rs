@@ -17,7 +17,7 @@ mod stdio;
 #[cfg(test)]
 mod tests;
 pub use http::Server;
-pub use stdio::wrap;
+pub use stdio::{wrap, wrap_with_credentials};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const WORK: Duration = Duration::from_secs(2);

@@ -225,6 +225,7 @@ async fn start_proxy_e2e_writes_hash_chained_audit_and_cli_verifies_exports_and_
         audit_log: Some(audit_log.clone()),
         session_id: "e2e-session".to_owned(),
         quiet: true,
+        ..StartOptions::default()
     })
     .await
     .unwrap();

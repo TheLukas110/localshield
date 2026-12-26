@@ -1,9 +1,11 @@
 [workspace]
 
 [package]
+default-run = "localshield-desktop"
+authors = ["localshield contributors"]
 name = "localshield-desktop-app"
 version = "0.1.0"
-description = "Thin native Tauri v2 system-tray shell for localshield (Phase 3 / P3.1b)"
+description = "Local PII and secret firewall for coding agents"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"

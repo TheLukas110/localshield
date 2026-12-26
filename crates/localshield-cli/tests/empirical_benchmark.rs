@@ -755,6 +755,7 @@ async fn benchmark_coding_agent_sessions_claude_code_and_codex() {
         audit_log: Some(audit_log.clone()),
         session_id: "p16-smoke-session".into(),
         quiet: true,
+        ..StartOptions::default()
     })
     .await
     .unwrap();

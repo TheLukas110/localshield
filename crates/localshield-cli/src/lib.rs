@@ -10,9 +10,11 @@ pub mod args;
 pub mod audit_cmd;
 pub mod config;
 pub mod doctor;
+pub mod keychain_cmd;
 pub mod mcp;
 pub mod scan;
 pub mod start;
+mod team;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -42,10 +44,12 @@ where
             println!("localshield {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
+        Ok(Command::PolicyPull) => team::execute(),
         Ok(Command::Start(opts, ner)) => start::execute_with_ner(opts, ner),
         Ok(Command::Scan(opts)) => scan::execute(opts),
         Ok(Command::Audit(opts)) => audit_cmd::execute(opts),
         Ok(Command::Doctor(opts)) => doctor::execute(opts),
+        Ok(Command::Keychain(sub)) => keychain_cmd::execute(sub),
         Ok(Command::Mcp(opts)) => mcp::execute(opts),
         Err(msg) => {
             eprintln!("localshield: {msg}");

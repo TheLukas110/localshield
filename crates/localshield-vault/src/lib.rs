@@ -13,11 +13,21 @@
 //! * [`FailClosedPipeline`], [`guard_stage`], [`guard_stage_with_budget`],
 //!   [`guard_stage_with_timeout`] and [`resolve_overlaps`] enforce strict fail-closed
 //!   execution across every pipeline stage (Invariant 2).
+//! * [`keychain`] (work package **P4.2**): OS keychain integration (macOS Keychain,
+//!   Windows Credential Manager, Linux Secret Service) plus deterministic headless-CI
+//!   mocks and zeroizing TTL cache for upstream LLM API keys and MCP credentials.
 
+pub mod keychain;
 pub mod pipeline;
 pub mod policy;
 pub mod vault;
 
+pub use keychain::{
+    BackendHealth, CachingCredentialStore, CredentialRef, CredentialStore,
+    DEFAULT_KEYCHAIN_SERVICE, InMemoryKeychain, KeychainBackendKind, KeychainError, KeychainFault,
+    McpHttpAuthBinding, McpHttpAuthScheme, McpStdioEnvBinding, OsKeychain, UpstreamAuthConfig,
+    resolve_stdio_env, validate_http_header_secret, validate_secret,
+};
 pub use pipeline::{
     FailClosedPipeline, PipelineOutcome, PipelineRequest, RedactionRecord, StageBudgets,
     StageThreadHook, guard_stage, guard_stage_with_budget, guard_stage_with_timeout,

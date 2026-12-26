@@ -4,10 +4,12 @@ use axum::{
     Router,
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
 };
+use localshield_core::VaultError;
+use localshield_vault::{CredentialStore, McpHttpAuthBinding};
 use reqwest::{Client, Url};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -42,6 +44,7 @@ struct Proxy {
     url: Url,
     addr: SocketAddr,
     pipeline: Arc<FailClosedPipeline>,
+    auth: Option<(Arc<dyn CredentialStore>, McpHttpAuthBinding)>,
     sessions: Mutex<HashMap<HeaderValue, Connection>>,
     next: AtomicU64,
     stateless: Connection,
@@ -62,6 +65,16 @@ impl std::fmt::Debug for Server {
 impl Server {
     /// Accept HTTPS endpoints and loopback HTTP test servers only.
     pub async fn bind(endpoint: &str, port: u16, pipeline: FailClosedPipeline) -> io::Result<Self> {
+        Self::bind_with_auth(endpoint, port, pipeline, None).await
+    }
+
+    /// Bind a loopback-only MCP HTTP proxy with optional OS keychain upstream authentication.
+    pub async fn bind_with_auth(
+        endpoint: &str,
+        port: u16,
+        pipeline: FailClosedPipeline,
+        auth: Option<(Arc<dyn CredentialStore>, McpHttpAuthBinding)>,
+    ) -> io::Result<Self> {
         let bad = || io::Error::other("invalid MCP upstream");
         let url = Url::parse(endpoint).map_err(|_| bad())?;
         if !(url.scheme() == "https"
@@ -94,6 +107,7 @@ impl Server {
             url,
             addr,
             pipeline,
+            auth,
             stateless,
             next: AtomicU64::new(1),
             sessions: Mutex::default(),
@@ -214,10 +228,16 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Result<Respon
         }
         outbound.insert(VERSION, version.clone());
     }
-    if let Some(auth) = single(headers, "authorization")? {
-        let mut auth = auth.clone();
-        auth.set_sensitive(true);
-        outbound.insert(header::AUTHORIZATION, auth);
+    let keychain_overrides_authorization = proxy
+        .auth
+        .as_ref()
+        .is_some_and(|(_, binding)| binding.header_name() == "authorization");
+    if !keychain_overrides_authorization {
+        if let Some(auth) = single(headers, "authorization")? {
+            let mut auth = auth.clone();
+            auth.set_sensitive(true);
+            outbound.insert(header::AUTHORIZATION, auth);
+        }
     }
     let token = single(headers, SESSION)?;
     let mut conn = if let Some(token) = token {
@@ -294,6 +314,37 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Result<Respon
         } else if token.is_none() {
             return Ok(StatusCode::BAD_REQUEST.into_response());
         }
+    }
+    if let Some((store, binding)) = &proxy.auth {
+        let store = Arc::clone(store);
+        let binding = binding.clone();
+        let (header_name, header_value) = worker(PipelineStage::Vault, move || {
+            let (name, secret) = binding
+                .resolve_header(store.as_ref())
+                .map_err(|err| Failure::from(ShieldError::Vault(err.into())))?;
+            let parsed_name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                Failure::from(ShieldError::Vault(VaultError::Internal {
+                    reason: "invalid MCP keychain header name".into(),
+                }))
+            })?;
+            let mut parsed_val = HeaderValue::from_str(secret.expose()).map_err(|_| {
+                Failure::from(ShieldError::Vault(VaultError::Internal {
+                    reason: "invalid MCP keychain header value".into(),
+                }))
+            })?;
+            parsed_val.set_sensitive(true);
+            drop(secret);
+            Ok((parsed_name, parsed_val))
+        })
+        .await
+        .map_err(|mut failure| {
+            if failure.id.is_none() {
+                failure.id = expected.clone();
+            }
+            failure
+        })?;
+        outbound.remove(&header_name);
+        outbound.insert(header_name, header_value);
     }
     let mut response = match up.headers(outbound).send().await {
         Ok(response) => response,

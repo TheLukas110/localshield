@@ -15,7 +15,7 @@ use localshield_vault::{PolicyConfig, PolicyPreset, RulePolicyEngine};
 use serde::{Deserialize, Deserializer};
 use toml::{Table, Value};
 
-const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 /// CLI overrides for Stage 2 CPU ONNX NER (`--no-ner`, `--ner`, custom ONNX model + SHA-256).
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -70,6 +70,7 @@ impl<'de> Deserialize<'de> for DictionaryEntry {
 /// Validated configuration shared by the dry-run scanner, HTTP proxy and MCP proxy.
 #[derive(Debug)]
 pub struct LoadedPolicy {
+    pub(crate) team_expiry: Option<crate::team::Expiry>,
     /// Effective built-in preset before policy field overrides.
     pub preset: PolicyPreset,
     /// Configured policy engine.
@@ -115,6 +116,9 @@ impl LoadedPolicy {
             Stage1Detector::default().with_ip_mode(IpMode::All)
         };
         let mut detectors: Vec<Arc<dyn Detector>> = vec![Arc::new(stage1)];
+        if let Some(expiry) = self.team_expiry {
+            detectors.insert(0, Arc::new(expiry));
+        }
         if !self.dictionary.is_empty() {
             detectors.push(Arc::new(self.dictionary));
         }
@@ -323,8 +327,26 @@ pub fn load_from_with_ner(
     preset_override: Option<PolicyPreset>,
     ner_cli: &NerCliOverrides,
 ) -> Result<LoadedPolicy, String> {
+    if let Some(path) = global {
+        if let Some(team) = crate::team::load(path)? {
+            if preset_override.is_some()
+                || ner_cli != &NerCliOverrides::default()
+                || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                || discover_project_policy_path(project_dir)?.is_some()
+            {
+                return Err(
+                    "unsigned policy layers and overrides conflict with team policy".into(),
+                );
+            }
+            return Ok(team);
+        }
+    }
+    // A managed launcher can require enrollment independently of filesystem discovery.
+    if std::env::var_os("LOCALSHIELD_REQUIRE_TEAM").is_some() {
+        return Err("required team policy is missing".into());
+    }
     let cli_custom_model = validate_ner_cli(ner_cli)?;
-    let mut global = match global {
+    let global = match global {
         Some(path) => read_layer(path)
             .map_err(|e| format!("global policy: {e}"))?
             .unwrap_or_default(),
@@ -336,8 +358,6 @@ pub fn load_from_with_ner(
         &global.policy,
     )
     .map_err(|e| format!("global policy: {e}"))?;
-    let global_custom_model =
-        validate_ner_layer(&global.ner).map_err(|e| format!("global policy: {e}"))?;
 
     let mut project = Layer::default();
     if let Some(project_path) = discover_project_policy_path(project_dir)? {
@@ -347,6 +367,38 @@ pub fn load_from_with_ner(
             project = layer;
         }
     }
+    compile(global, project, preset_override, ner_cli, cli_custom_model)
+}
+
+pub(crate) fn compile_team(raw: &str) -> Result<LoadedPolicy, &'static str> {
+    let team: Layer = toml::from_str(raw).map_err(|_| "invalid team policy")?;
+    // Signed policies must be self-contained. Never open remote-selected local paths.
+    if team.preset.is_none()
+        || team.ner.model_path.is_some()
+        || team.ner.tokenizer_path.is_some()
+        || team.ner.expected_sha256.is_some()
+    {
+        return Err("team policy requires a preset and bundled NER assets");
+    }
+    compile(
+        team,
+        Layer::default(),
+        None,
+        &NerCliOverrides::default(),
+        None,
+    )
+    .map_err(|_| "invalid team policy")
+}
+
+fn compile(
+    mut global: Layer,
+    project: Layer,
+    preset_override: Option<PolicyPreset>,
+    ner_cli: &NerCliOverrides,
+    cli_custom_model: Option<NerMode>,
+) -> Result<LoadedPolicy, String> {
+    let global_custom_model =
+        validate_ner_layer(&global.ner).map_err(|e| format!("global policy: {e}"))?;
     let project_custom_model =
         validate_ner_layer(&project.ner).map_err(|e| format!("project policy: {e}"))?;
 
@@ -412,6 +464,7 @@ pub fn load_from_with_ner(
     )
     .map_err(|e| e.to_string())?;
     Ok(LoadedPolicy {
+        team_expiry: None,
         preset,
         policy,
         dictionary,

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use localshield_audit::verify_file;
 use localshield_detector::{BUNDLED_NER_MODEL_SHA256, Stage2NerDetector};
+use localshield_vault::{CredentialStore, OsKeychain};
 use serde::Serialize;
 
 use crate::args::{DoctorOptions, OutputFormat};
@@ -98,6 +99,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
         .unwrap_or_else(default_audit_log_path);
     check_audit_log(&mut checks, &audit_path);
     check_stage2_ner(&mut checks);
+    check_keychain(&mut checks);
 
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     let port = opts.port;
@@ -342,6 +344,19 @@ fn check_stage2_ner(checks: &mut Vec<CheckItem>) {
             message: format!("bundled ONNX NER check failed: {err}"),
         }),
     }
+}
+
+fn check_keychain(checks: &mut Vec<CheckItem>) {
+    let health = OsKeychain::new().health_check();
+    checks.push(CheckItem {
+        name: "os_keychain".to_owned(),
+        status: if health.available {
+            CheckStatus::Ok
+        } else {
+            CheckStatus::Info
+        },
+        message: format!("{} — {}", health.backend, health.detail),
+    });
 }
 
 fn render_text(report: &DoctorReport) -> String {

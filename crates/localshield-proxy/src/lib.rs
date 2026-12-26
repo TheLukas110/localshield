@@ -26,7 +26,10 @@ use std::time::Duration;
 use axum::{Router, routing::post};
 use localshield_core::{PipelineStage, SessionId, ShieldError};
 use localshield_detector::{Stage1Detector, Stage2NerDetector};
-use localshield_vault::{FailClosedPipeline, InMemoryVault, RulePolicyEngine, StageThreadHook};
+use localshield_vault::{
+    CredentialStore, FailClosedPipeline, InMemoryVault, RulePolicyEngine, StageThreadHook,
+    UpstreamAuthConfig,
+};
 use reqwest::{Client, Url};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -383,6 +386,7 @@ pub struct Proxy {
     anthropic: Url,
     openai: Url,
     session: Arc<Session>,
+    upstream_auth: Option<(Arc<dyn CredentialStore>, UpstreamAuthConfig)>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     cancel_hub: Arc<CancelHub>,
     tracker: Arc<InFlightTracker>,
@@ -457,10 +461,27 @@ impl Proxy {
                 .build()
                 .map_err(|_| io::Error::other("HTTP client unavailable"))?,
             session: Arc::new(Session::new(id, Arc::new(pipeline))),
+            upstream_auth: None,
             cancel: None,
             cancel_hub,
             tracker,
         })
+    }
+
+    /// Attaches an OS keychain credential store and upstream API-key bindings.
+    ///
+    /// When configured for a provider route, the proxy strips any client-supplied
+    /// API key header and injects the credential resolved from `store` just-in-time
+    /// inside a bounded, panic-guarded worker (strict fail-closed → HTTP `503`).
+    pub fn with_upstream_auth(
+        mut self,
+        store: Arc<dyn CredentialStore>,
+        auth: UpstreamAuthConfig,
+    ) -> Self {
+        if !auth.is_empty() {
+            self.upstream_auth = Some((store, auth));
+        }
+        self
     }
 
     /// Attaches a cancellation signal that immediately aborts in-flight body reads,

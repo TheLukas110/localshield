@@ -7,7 +7,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
-use localshield_core::{AuditError, PipelineStage, SensitiveString, ShieldError};
+use localshield_core::{AuditError, PipelineStage, SensitiveString, ShieldError, VaultError};
 use localshield_streaming::{Protocol, SseRehydrator};
 use tokio::sync::watch;
 use tokio::time::timeout;
@@ -273,6 +273,77 @@ pub(crate) async fn forward(
     )
     .await?;
 
+    if is_cancelled(&cancel, &hub) {
+        return Err(Failure::Stopped);
+    }
+    if let Some((store, auth)) = &proxy.upstream_auth {
+        match protocol {
+            Protocol::Anthropic if auth.anthropic.is_some() => {
+                headers.remove("x-api-key");
+                headers.remove(header::AUTHORIZATION);
+                let store = Arc::clone(store);
+                let auth = auth.clone();
+                let value = worker(
+                    PipelineStage::Vault,
+                    &proxy.tracker,
+                    &hub,
+                    &mut cancel,
+                    move |_| {
+                        let secret = auth
+                            .resolve_anthropic_header(store.as_ref())
+                            .map_err(|err| ShieldError::Vault(err.into()))?
+                            .ok_or_else(|| {
+                                ShieldError::Vault(VaultError::Internal {
+                                    reason: "missing anthropic keychain binding".into(),
+                                })
+                            })?;
+                        let mut value = HeaderValue::from_str(secret.expose()).map_err(|_| {
+                            ShieldError::Vault(VaultError::Internal {
+                                reason: "invalid anthropic keychain header value".into(),
+                            })
+                        })?;
+                        value.set_sensitive(true);
+                        drop(secret);
+                        Ok(value)
+                    },
+                )
+                .await?;
+                headers.insert("x-api-key", value);
+            }
+            Protocol::ChatCompletions | Protocol::Responses if auth.openai.is_some() => {
+                headers.remove(header::AUTHORIZATION);
+                let store = Arc::clone(store);
+                let auth = auth.clone();
+                let value = worker(
+                    PipelineStage::Vault,
+                    &proxy.tracker,
+                    &hub,
+                    &mut cancel,
+                    move |_| {
+                        let secret = auth
+                            .resolve_openai_header(store.as_ref())
+                            .map_err(|err| ShieldError::Vault(err.into()))?
+                            .ok_or_else(|| {
+                                ShieldError::Vault(VaultError::Internal {
+                                    reason: "missing openai keychain binding".into(),
+                                })
+                            })?;
+                        let mut value = HeaderValue::from_str(secret.expose()).map_err(|_| {
+                            ShieldError::Vault(VaultError::Internal {
+                                reason: "invalid openai keychain header value".into(),
+                            })
+                        })?;
+                        value.set_sensitive(true);
+                        drop(secret);
+                        Ok(value)
+                    },
+                )
+                .await?;
+                headers.insert(header::AUTHORIZATION, value);
+            }
+            _ => {}
+        }
+    }
     if is_cancelled(&cancel, &hub) {
         return Err(Failure::Stopped);
     }

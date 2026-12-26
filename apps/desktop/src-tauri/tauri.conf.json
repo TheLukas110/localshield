@@ -26,7 +26,10 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "publisher": "localshield contributors",
+    "longDescription": "Detects and replaces sensitive data locally before forwarding requests to configured upstreams.",
+    "category": "DeveloperTool",
+    "shortDescription": "Local PII and secret firewall for coding agents",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

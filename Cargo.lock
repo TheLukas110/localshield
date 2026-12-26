@@ -597,8 +597,10 @@ name = "localshield-audit"
 version = "0.1.0"
 dependencies = [
  "localshield-core",
+ "ring",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -613,9 +615,12 @@ dependencies = [
  "localshield-proxy",
  "localshield-vault",
  "reqwest",
+ "ring",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "toml",
  "zeroize",
 ]
@@ -714,6 +719,8 @@ dependencies = [
  "localshield-core",
  "serde",
  "serde_json",
+ "thiserror",
+ "zeroize",
 ]
 
 [[package]]

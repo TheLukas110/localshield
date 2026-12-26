@@ -9,8 +9,10 @@ publish.workspace = true
 
 [dependencies]
 localshield-core.workspace = true
+ring = "0.17.14"
 serde.workspace = true
 serde_json.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

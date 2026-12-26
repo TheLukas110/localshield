@@ -2,7 +2,11 @@
 use crate::config::NerCliOverrides;
 use crate::start::{LiveAuditSink, LiveCounters};
 use localshield_audit::JsonlAuditSink;
-use localshield_vault::{FailClosedPipeline, InMemoryVault, PolicyPreset};
+use localshield_vault::{
+    CachingCredentialStore, CredentialRef, CredentialStore, FailClosedPipeline, InMemoryVault,
+    McpHttpAuthBinding, McpHttpAuthScheme, McpStdioEnvBinding, OsKeychain, PolicyPreset,
+    keychain::cache::DEFAULT_CACHE_TTL,
+};
 use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, sync::Arc};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -18,6 +22,11 @@ pub struct Options {
     pub(crate) audit_log: Option<PathBuf>,
     pub(crate) quiet: bool,
     pub(crate) ner: NerCliOverrides,
+    pub(crate) keychain_service: String,
+    pub(crate) stdio_keychain_env: Vec<String>,
+    pub(crate) http_auth_keychain: Option<String>,
+    pub(crate) http_auth_header: Option<String>,
+    pub(crate) http_auth_raw: bool,
 }
 
 impl fmt::Debug for Options {
@@ -29,6 +38,13 @@ impl fmt::Debug for Options {
 }
 
 async fn run(opts: Options) -> Result<(), &'static str> {
+    run_with_store(opts, Arc::new(OsKeychain::new())).await
+}
+
+async fn run_with_store(
+    opts: Options,
+    store: Arc<dyn CredentialStore>,
+) -> Result<(), &'static str> {
     let cwd = std::env::current_dir().map_err(|_| "cannot resolve working directory")?;
     let (detectors, policy) = crate::config::load_with_ner(&cwd, opts.preset, &opts.ner)
         .map_err(|_| "invalid MCP policy configuration")?
@@ -51,11 +67,53 @@ async fn run(opts: Options) -> Result<(), &'static str> {
             .map_err(|_| "MCP pipeline unavailable")?
             .with_audit(sink);
     match opts.mode {
-        Mode::Stdio(command) => localshield_mcp::wrap(&command, pipeline)
-            .await
-            .map_err(|_| "MCP subprocess stopped"),
+        Mode::Stdio(command) => {
+            if opts.stdio_keychain_env.is_empty() {
+                localshield_mcp::wrap(&command, pipeline)
+                    .await
+                    .map_err(|_| "MCP subprocess stopped")
+            } else {
+                let mut bindings = Vec::with_capacity(opts.stdio_keychain_env.len());
+                for spec in &opts.stdio_keychain_env {
+                    let binding = McpStdioEnvBinding::parse(spec, &opts.keychain_service)
+                        .map_err(|_| "invalid MCP keychain env binding")?;
+                    bindings.push(binding);
+                }
+                localshield_mcp::wrap_with_credentials(
+                    &command,
+                    pipeline,
+                    &bindings,
+                    store.as_ref(),
+                )
+                .await
+                .map_err(|_| "MCP subprocess stopped or keychain credentials unavailable")
+            }
+        }
         Mode::Http { upstream, port } => {
-            let server = localshield_mcp::Server::bind(&upstream, port, pipeline)
+            let auth = if let Some(ref raw_ref) = opts.http_auth_keychain {
+                let cred = CredentialRef::parse(raw_ref, &opts.keychain_service)
+                    .map_err(|_| "invalid MCP keychain reference")?;
+                let scheme = if let Some(ref header) = opts.http_auth_header {
+                    McpHttpAuthScheme::custom_header(header)
+                        .map_err(|_| "invalid MCP keychain header name")?
+                } else if opts.http_auth_raw {
+                    McpHttpAuthScheme::RawAuthorization
+                } else {
+                    McpHttpAuthScheme::Bearer
+                };
+                let binding = McpHttpAuthBinding::new(scheme, cred);
+                binding
+                    .preflight(store.as_ref())
+                    .map_err(|_| "MCP keychain credential preflight failed")?;
+                let cached: Arc<dyn CredentialStore> = Arc::new(
+                    CachingCredentialStore::new(store, DEFAULT_CACHE_TTL)
+                        .map_err(|_| "MCP keychain cache unavailable")?,
+                );
+                Some((cached, binding))
+            } else {
+                None
+            };
+            let server = localshield_mcp::Server::bind_with_auth(&upstream, port, pipeline, auth)
                 .await
                 .map_err(|_| "invalid MCP endpoint or loopback bind failed")?;
             if !opts.quiet {
