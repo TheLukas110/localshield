@@ -131,6 +131,25 @@ pub fn default_global_policy_path() -> Option<PathBuf> {
     global_path()
 }
 
+/// Discovers the nearest ancestor `.localshield.toml` starting from `project_dir`.
+///
+/// Returns `Ok(None)` when no ancestor contains `.localshield.toml`, and fails closed
+/// if `project_dir` cannot be canonicalized or a candidate path cannot be inspected.
+pub fn discover_project_policy_path(project_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let canonical = project_dir
+        .canonicalize()
+        .map_err(|_| "cannot resolve project directory")?;
+    for dir in canonical.ancestors() {
+        let candidate = dir.join(".localshield.toml");
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => return Ok(Some(candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("cannot inspect policy configuration".into()),
+        }
+    }
+    Ok(None)
+}
+
 fn global_path() -> Option<PathBuf> {
     let non_empty = |name| {
         std::env::var_os(name)
@@ -321,15 +340,11 @@ pub fn load_from_with_ner(
         validate_ner_layer(&global.ner).map_err(|e| format!("global policy: {e}"))?;
 
     let mut project = Layer::default();
-    let project_dir = project_dir
-        .canonicalize()
-        .map_err(|_| "cannot resolve project directory")?;
-    for dir in project_dir.ancestors() {
-        if let Some(layer) = read_layer(&dir.join(".localshield.toml"))
-            .map_err(|e| format!("project policy: {e}"))?
+    if let Some(project_path) = discover_project_policy_path(project_dir)? {
+        if let Some(layer) =
+            read_layer(&project_path).map_err(|e| format!("project policy: {e}"))?
         {
             project = layer;
-            break;
         }
     }
     let project_custom_model =

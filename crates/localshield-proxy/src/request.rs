@@ -6,8 +6,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use localshield_core::placeholder::find_placeholders;
 use localshield_core::{
-    Action, EntityCategory, EntityType, Gate, Placeholder, ScalarKind, ScanInput, SensitiveString,
-    VaultError,
+    Action, EntityCategory, EntityType, Gate, PipelineStage, Placeholder, ScalarKind, ScanInput,
+    SensitiveString, ShieldError, VaultError,
 };
 use localshield_detector::{
     cli_flag_key, credential_field, is_address_key, is_auth_container_key, is_contact_key,
@@ -17,9 +17,20 @@ use localshield_detector::{
 use localshield_streaming::Protocol;
 use localshield_vault::PipelineRequest;
 use serde::de::IgnoredAny;
+use tokio::sync::watch;
 
 use crate::json::{Edits, Node};
 use crate::{Result, Session, malformed};
+
+fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<()> {
+    if cancel.is_some_and(|rx| *rx.borrow()) {
+        return Err(ShieldError::Timeout {
+            stage: PipelineStage::Parse,
+            timeout_ms: 0,
+        });
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -242,7 +253,9 @@ pub(crate) fn rewrite(
     protocol: Protocol,
     host: &str,
     input: &str,
+    cancel: Option<&watch::Receiver<bool>>,
 ) -> Result<(SensitiveString, bool)> {
+    check_cancelled(cancel)?;
     let root = Node::parse(input)?;
     match protocol {
         Protocol::Responses => content(root.require("input")?)?,
@@ -254,7 +267,7 @@ pub(crate) fn rewrite(
         _ => return Err(malformed()),
     };
     Ok((
-        protect(session, &root, Scope::Root(protocol), host, input)?,
+        protect(session, &root, Scope::Root(protocol), host, input, cancel)?,
         stream,
     ))
 }
@@ -275,6 +288,7 @@ impl Session {
             phase: Phase::Verify,
             dirty_tokens: &mut HashSet::new(),
             redacted_any: &mut false,
+            cancel: None,
         }
         .walk(
             &Node::parse(input)?,
@@ -294,6 +308,7 @@ impl Session {
             Scope::Payload(gate),
             host,
             input,
+            None,
         )
     }
 }
@@ -304,7 +319,9 @@ fn protect(
     scope: Scope,
     host: &str,
     input: &str,
+    cancel: Option<&watch::Receiver<bool>>,
 ) -> Result<SensitiveString> {
+    check_cancelled(cancel)?;
     let started = Instant::now();
     let mut edits = Edits::new(input);
     let timestamp = SystemTime::now()
@@ -325,9 +342,12 @@ fn protect(
             phase: Phase::Preflight,
             dirty_tokens: &mut dirty_tokens,
             redacted_any: &mut redacted_any,
+            cancel,
         };
         preflight.walk(root, scope, &mut edits)?;
     }
+
+    check_cancelled(cancel)?;
 
     // 2 & 3. Serialize `(Reserve -> Redact)` per session so concurrent requests on
     //        the same session cannot race literal reservations against new allocations.
@@ -337,7 +357,9 @@ fn protect(
         .map_err(|_| VaultError::Internal {
             reason: "session mutation lock poisoned".into(),
         })?;
+    check_cancelled(cancel)?;
     for phase in [Phase::Reserve, Phase::Redact] {
+        check_cancelled(cancel)?;
         let mut pass = Pass {
             session,
             host,
@@ -345,12 +367,15 @@ fn protect(
             phase,
             dirty_tokens: &mut dirty_tokens,
             redacted_any: &mut redacted_any,
+            cancel,
         };
         pass.walk(root, scope, &mut edits)?;
     }
 
+    check_cancelled(cancel)?;
     let output = edits.apply()?;
     if !redacted_any {
+        check_cancelled(cancel)?;
         let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         let req = PipelineRequest::new(&session.id, ScanInput::new("", scope.gate()))
             .with_audit_metadata(None, timestamp, None, Some(host));
@@ -374,6 +399,7 @@ struct Pass<'a> {
     phase: Phase,
     dirty_tokens: &'a mut HashSet<(usize, usize)>,
     redacted_any: &'a mut bool,
+    cancel: Option<&'a watch::Receiver<bool>>,
 }
 
 fn token_key(raw: &str) -> (usize, usize) {
@@ -494,8 +520,10 @@ impl Pass<'_> {
     }
 
     fn reserve_literals(&self, text: &str) -> Result<()> {
+        check_cancelled(self.cancel)?;
         let Session { pipeline, id, .. } = self.session;
         for (_, ph) in find_placeholders(text) {
+            check_cancelled(self.cancel)?;
             pipeline.vault().reserve(id, &ph)?;
         }
         Ok(())
@@ -508,6 +536,7 @@ impl Pass<'_> {
         gate: Gate,
         field: FieldCtx<'_>,
     ) -> Result<Option<SensitiveString>> {
+        check_cancelled(self.cancel)?;
         let Session { pipeline, .. } = self.session;
         let mut request = self.pipeline_request(text, gate);
         request.input.scalar = field.scalar();
@@ -535,6 +564,7 @@ impl Pass<'_> {
                 if !self.dirty_tokens.contains(&token_key(raw_token)) {
                     return Ok(None);
                 }
+                check_cancelled(self.cancel)?;
                 let outcome = pipeline.redact_if_needed(&request)?;
                 if outcome.is_some() {
                     *self.redacted_any = true;
@@ -548,6 +578,7 @@ impl Pass<'_> {
     // literal with a placeholder would break the schema. Reject either case
     // during Preflight without polluting the vault or logging a false Redacted event.
     fn structural(&self, text: &str, gate: Gate, scalar: Option<ScalarKind>) -> Result<()> {
+        check_cancelled(self.cancel)?;
         match self.phase {
             Phase::Preflight | Phase::Verify => {
                 let mut request = self.pipeline_request(text, gate);
@@ -824,6 +855,7 @@ impl Pass<'_> {
         raw_val: &str,
         gate: Gate,
     ) -> Result<Option<SensitiveString>> {
+        check_cancelled(self.cancel)?;
         if matches!(self.phase, Phase::Reserve) {
             return Ok(None);
         }

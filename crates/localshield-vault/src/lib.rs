@@ -20,7 +20,8 @@ pub mod vault;
 
 pub use pipeline::{
     FailClosedPipeline, PipelineOutcome, PipelineRequest, RedactionRecord, StageBudgets,
-    guard_stage, guard_stage_with_budget, guard_stage_with_timeout, resolve_overlaps,
+    StageThreadHook, guard_stage, guard_stage_with_budget, guard_stage_with_timeout,
+    resolve_overlaps,
 };
 pub use policy::{
     PolicyConfig, PolicyPreset, RulePolicyEngine, default_tech_terms, is_non_public_ip,

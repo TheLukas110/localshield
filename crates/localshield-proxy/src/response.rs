@@ -5,13 +5,25 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use localshield_core::RehydrationTarget::{self, ChatText, ToolArguments};
 use localshield_core::placeholder::find_placeholders;
 use localshield_core::{
-    AuditFinding, DetectorStage, EntityType, Gate, Placeholder, ScanInput, SensitiveString,
+    AuditFinding, DetectorStage, EntityType, Gate, PipelineStage, Placeholder, ScanInput,
+    SensitiveString, ShieldError,
 };
 use localshield_streaming::Protocol;
 use localshield_vault::PipelineRequest;
+use tokio::sync::watch;
 
 use crate::json::{Edits, Node};
 use crate::{LIMIT, Result, Session, malformed};
+
+fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<()> {
+    if cancel.is_some_and(|rx| *rx.borrow()) {
+        return Err(ShieldError::Timeout {
+            stage: PipelineStage::Rehydrate,
+            timeout_ms: 0,
+        });
+    }
+    Ok(())
+}
 
 pub(crate) struct ResolvedItem {
     pub target: RehydrationTarget,
@@ -74,7 +86,9 @@ pub(crate) fn rewrite(
     protocol: Protocol,
     host: &str,
     input: &str,
+    cancel: Option<&watch::Receiver<bool>>,
 ) -> Result<SensitiveString> {
+    check_cancelled(cancel)?;
     let started = Instant::now();
     let root = Node::parse(input)?;
     let mut edits = Edits::new(input);
@@ -139,7 +153,9 @@ pub(crate) fn rewrite(
             }
         }
     }
+    check_cancelled(cancel)?;
     let output = edits.apply()?;
+    check_cancelled(cancel)?;
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     record_rehydrated_batch(session, host, resolved, latency_us)?;
     Ok(output)

@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -145,6 +145,14 @@ where
     Ok(result)
 }
 
+/// Lifecycle hook invoked whenever a hard-timeout stage thread is spawned, allowing
+/// callers (such as `localshield-proxy`) to track detached stage threads during shutdown.
+pub trait StageThreadHook: Send + Sync + fmt::Debug {
+    /// Called immediately before spawning a hard-timeout stage thread; the returned guard
+    /// is moved into the thread and dropped only when the thread exits.
+    fn enter_stage_thread(&self) -> Box<dyn Send>;
+}
+
 /// Runs a stage closure on a bounded worker thread with an active wall-clock timeout
 /// and panic isolation.
 ///
@@ -160,15 +168,31 @@ where
     E: Into<ShieldError> + Send + 'static,
     F: FnOnce() -> Result<T, E> + Send + 'static,
 {
+    guard_stage_with_timeout_hook(stage, timeout, None, f)
+}
+
+fn guard_stage_with_timeout_hook<T, E, F>(
+    stage: PipelineStage,
+    timeout: Duration,
+    hook: Option<&Arc<dyn StageThreadHook>>,
+    f: F,
+) -> Result<T, ShieldError>
+where
+    T: Send + 'static,
+    E: Into<ShieldError> + Send + 'static,
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+{
     let timeout_ms = duration_ms_saturated(timeout);
     if timeout.is_zero() {
         return Err(ShieldError::Timeout { stage, timeout_ms });
     }
 
+    let stage_guard = hook.map(|h| h.enter_stage_thread());
     let (tx, rx) = sync_channel::<Result<T, ShieldError>>(1);
     let spawned = thread::Builder::new()
         .name(format!("localshield-guard-{}", stage.as_str()))
         .spawn(move || {
+            let _guard = stage_guard;
             let outcome = guard_stage(stage, f);
             let _ = tx.send(outcome);
         });
@@ -385,6 +409,8 @@ pub struct FailClosedPipeline {
     audit: Option<Arc<dyn AuditSink>>,
     budgets: StageBudgets,
     hard_timeouts: bool,
+    stage_hook: Option<Arc<dyn StageThreadHook>>,
+    cancel_flag: Option<Arc<AtomicBool>>,
     next_event_seq: AtomicU64,
 }
 
@@ -412,6 +438,8 @@ impl FailClosedPipeline {
             audit: None,
             budgets: StageBudgets::default(),
             hard_timeouts: false,
+            stage_hook: None,
+            cancel_flag: None,
             next_event_seq: AtomicU64::new(0),
         })
     }
@@ -433,6 +461,31 @@ impl FailClosedPipeline {
     pub fn with_hard_timeouts(mut self, enabled: bool) -> Self {
         self.hard_timeouts = enabled;
         self
+    }
+
+    /// Attaches a [`StageThreadHook`] invoked for every hard-timeout stage thread so
+    /// shutdown trackers can observe detached stage threads until exit.
+    pub fn with_stage_thread_hook(mut self, hook: Arc<dyn StageThreadHook>) -> Self {
+        self.stage_hook = Some(hook);
+        self
+    }
+
+    /// Attaches a shared cancellation flag checked before and after blocking stages and
+    /// immediately before every vault or audit side effect.
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
+    }
+
+    fn check_cancelled(&self, stage: PipelineStage) -> Result<(), ShieldError> {
+        if self
+            .cancel_flag
+            .as_ref()
+            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+        {
+            return Err(stage_internal_error(stage, "pipeline cancelled"));
+        }
+        Ok(())
     }
 
     /// Returns a reference to the backing [`SessionVault`].
@@ -466,7 +519,9 @@ impl FailClosedPipeline {
             None
         };
         for detector in &self.detectors {
+            self.check_cancelled(PipelineStage::Detect)?;
             let found = self.run_detector(detector, request.input, shared_text.as_ref())?;
+            self.check_cancelled(PipelineStage::Detect)?;
             all_findings.extend(found);
         }
 
@@ -476,7 +531,9 @@ impl FailClosedPipeline {
         let mut blocking_candidates = Vec::new();
         let mut redact_candidates = Vec::with_capacity(all_findings.len());
         for finding in all_findings {
+            self.check_cancelled(PipelineStage::Policy)?;
             let action = self.run_policy(&finding, gate)?;
+            self.check_cancelled(PipelineStage::Policy)?;
             match action {
                 Action::Block => blocking_candidates.push(finding),
                 Action::Allow => {}
@@ -767,14 +824,18 @@ impl FailClosedPipeline {
         placeholder: &Placeholder,
         target: RehydrationTarget,
     ) -> Result<Option<VaultEntry>, ShieldError> {
+        self.check_cancelled(PipelineStage::Rehydrate)?;
         let entry = if self.hard_timeouts {
             if let Some(timeout) = self.budgets.rehydrate {
                 let vault = Arc::clone(&self.vault);
                 let session = session.clone();
                 let placeholder = placeholder.clone();
-                guard_stage_with_timeout(PipelineStage::Rehydrate, timeout, move || {
-                    vault.resolve(&session, &placeholder)
-                })?
+                guard_stage_with_timeout_hook(
+                    PipelineStage::Rehydrate,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || vault.resolve(&session, &placeholder),
+                )?
             } else {
                 guard_stage(PipelineStage::Rehydrate, || {
                     self.vault.resolve(session, placeholder)
@@ -833,17 +894,22 @@ impl FailClosedPipeline {
                 let gate = input.gate;
                 let hint = input.hint;
                 let scalar = input.scalar;
-                return guard_stage_with_timeout(PipelineStage::Detect, timeout, move || {
-                    let owned_input = ScanInput {
-                        text: &text,
-                        gate,
-                        hint,
-                        scalar,
-                    };
-                    let found = det.detect(&owned_input)?;
-                    validate_findings(det.as_ref(), &owned_input, &found)?;
-                    Ok::<Vec<Finding>, DetectorError>(found)
-                });
+                return guard_stage_with_timeout_hook(
+                    PipelineStage::Detect,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || {
+                        let owned_input = ScanInput {
+                            text: &text,
+                            gate,
+                            hint,
+                            scalar,
+                        };
+                        let found = det.detect(&owned_input)?;
+                        validate_findings(det.as_ref(), &owned_input, &found)?;
+                        Ok::<Vec<Finding>, DetectorError>(found)
+                    },
+                );
             }
         }
         guard_stage_with_budget(PipelineStage::Detect, self.budgets.detect, || {
@@ -858,9 +924,12 @@ impl FailClosedPipeline {
             if let Some(timeout) = self.budgets.policy {
                 let policy = Arc::clone(&self.policy);
                 let finding = finding.clone();
-                return guard_stage_with_timeout(PipelineStage::Policy, timeout, move || {
-                    policy.decide(&finding, gate)
-                });
+                return guard_stage_with_timeout_hook(
+                    PipelineStage::Policy,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || policy.decide(&finding, gate),
+                );
             }
         }
         guard_stage_with_budget(PipelineStage::Policy, self.budgets.policy, || {
@@ -873,13 +942,28 @@ impl FailClosedPipeline {
         session: &SessionId,
         placeholder: Placeholder,
     ) -> Result<(), ShieldError> {
+        self.check_cancelled(PipelineStage::Vault)?;
         if self.hard_timeouts {
             if let Some(timeout) = self.budgets.vault {
                 let vault = Arc::clone(&self.vault);
                 let session = session.clone();
-                return guard_stage_with_timeout(PipelineStage::Vault, timeout, move || {
-                    vault.reserve(&session, &placeholder)
-                });
+                let cancel = self.cancel_flag.clone();
+                return guard_stage_with_timeout_hook(
+                    PipelineStage::Vault,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || {
+                        if cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+                        {
+                            return Err(VaultError::Internal {
+                                reason: Cow::Borrowed("pipeline cancelled"),
+                            });
+                        }
+                        vault.reserve(&session, &placeholder)
+                    },
+                );
             }
         }
         guard_stage_with_budget(PipelineStage::Vault, self.budgets.vault, || {
@@ -895,6 +979,7 @@ impl FailClosedPipeline {
         surface: &str,
         reversibility: localshield_core::Reversibility,
     ) -> Result<Placeholder, ShieldError> {
+        self.check_cancelled(PipelineStage::Vault)?;
         if self.hard_timeouts {
             if let Some(timeout) = self.budgets.vault {
                 let vault = Arc::clone(&self.vault);
@@ -902,17 +987,31 @@ impl FailClosedPipeline {
                 let entity_type = entity_type.clone();
                 let normalized = SensitiveString::new(normalized);
                 let surface = SensitiveString::new(surface);
-                return guard_stage_with_timeout(PipelineStage::Vault, timeout, move || {
-                    vault.placeholder_for(
-                        &session,
-                        &Registration {
-                            entity_type: &entity_type,
-                            normalized: normalized.expose(),
-                            surface: surface.expose(),
-                            reversibility,
-                        },
-                    )
-                });
+                let cancel = self.cancel_flag.clone();
+                return guard_stage_with_timeout_hook(
+                    PipelineStage::Vault,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || {
+                        if cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+                        {
+                            return Err(VaultError::Internal {
+                                reason: Cow::Borrowed("pipeline cancelled"),
+                            });
+                        }
+                        vault.placeholder_for(
+                            &session,
+                            &Registration {
+                                entity_type: &entity_type,
+                                normalized: normalized.expose(),
+                                surface: surface.expose(),
+                                reversibility,
+                            },
+                        )
+                    },
+                );
             }
         }
         guard_stage_with_budget(PipelineStage::Vault, self.budgets.vault, || {
@@ -935,6 +1034,7 @@ impl FailClosedPipeline {
         findings: Vec<AuditFinding>,
         latency_us: u64,
     ) -> Result<(), ShieldError> {
+        self.check_cancelled(PipelineStage::Audit)?;
         let Some(audit) = &self.audit else {
             return Ok(());
         };
@@ -962,9 +1062,23 @@ impl FailClosedPipeline {
         if self.hard_timeouts {
             if let Some(timeout) = self.budgets.audit {
                 let audit = Arc::clone(audit);
-                return guard_stage_with_timeout(PipelineStage::Audit, timeout, move || {
-                    audit.record(&event)
-                });
+                let cancel = self.cancel_flag.clone();
+                return guard_stage_with_timeout_hook(
+                    PipelineStage::Audit,
+                    timeout,
+                    self.stage_hook.as_ref(),
+                    move || {
+                        if cancel
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(AtomicOrdering::Acquire))
+                        {
+                            return Err(AuditError::Io {
+                                reason: Cow::Borrowed("pipeline cancelled"),
+                            });
+                        }
+                        audit.record(&event)
+                    },
+                );
             }
         }
         guard_stage_with_budget(PipelineStage::Audit, self.budgets.audit, || {

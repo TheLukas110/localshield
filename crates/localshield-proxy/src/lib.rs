@@ -13,21 +13,337 @@ mod response;
 
 pub use json::Node as JsonNode;
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use axum::{Router, routing::post};
 use localshield_core::{PipelineStage, SessionId, ShieldError};
 use localshield_detector::{Stage1Detector, Stage2NerDetector};
-use localshield_vault::{FailClosedPipeline, InMemoryVault, RulePolicyEngine};
+use localshield_vault::{FailClosedPipeline, InMemoryVault, RulePolicyEngine, StageThreadHook};
 use reqwest::{Client, Url};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 const LIMIT: usize = 8 * 1024 * 1024;
 type Result<T> = std::result::Result<T, ShieldError>;
+
+/// Tracks active request handlers, SSE streams, and blocking pipeline workers so
+/// shutdown can wait until every in-flight operation has fully exited.
+#[derive(Debug, Default)]
+pub struct InFlightTracker {
+    active: AtomicUsize,
+    idle: Notify,
+}
+
+impl InFlightTracker {
+    /// Creates an empty tracker with zero active operations.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an active operation and returns an RAII guard that decrements the counter on drop.
+    pub fn enter(self: &Arc<Self>) -> InFlightGuard {
+        self.active.fetch_add(1, Ordering::AcqRel);
+        InFlightGuard(Arc::clone(self))
+    }
+
+    /// Returns the number of currently active request handlers, streams, and workers.
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Waits until [`Self::active_count`] reaches zero without lost wakeups.
+    pub async fn wait_idle(&self) {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct StageTrackerHook(Arc<InFlightTracker>);
+
+impl StageThreadHook for StageTrackerHook {
+    fn enter_stage_thread(&self) -> Box<dyn Send> {
+        Box::new(self.0.enter())
+    }
+}
+
+/// RAII guard returned by [`InFlightTracker::enter`]; decrements active count on drop.
+#[derive(Debug)]
+pub struct InFlightGuard(Arc<InFlightTracker>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.0.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
+
+/// Coordinates immediate transport- and pipeline-level cancellation without lost wakeups.
+#[derive(Debug)]
+pub(crate) struct CancelHub {
+    cancelled: Arc<AtomicBool>,
+    next_id: AtomicU64,
+    wakers: Mutex<HashMap<u64, Waker>>,
+}
+
+impl CancelHub {
+    fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+            next_id: AtomicU64::new(1),
+            wakers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let wakers: Vec<Waker> = {
+            let mut guard = match self.wakers.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.drain().map(|(_, w)| w).collect()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn alloc_slot(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn register(&self, id: u64, waker: &Waker) -> bool {
+        let mut guard = match self.wakers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        guard.insert(id, waker.clone());
+        false
+    }
+
+    fn unregister(&self, id: u64) {
+        let mut guard = match self.wakers.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&id);
+    }
+}
+
+fn cancelled_io() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "localshield proxy stopped",
+    )
+}
+
+struct CancelableTcpStream {
+    inner: TcpStream,
+    hub: Arc<CancelHub>,
+    read_slot: u64,
+    write_slot: u64,
+}
+
+impl CancelableTcpStream {
+    fn new(inner: TcpStream, hub: Arc<CancelHub>) -> Self {
+        let read_slot = hub.alloc_slot();
+        let write_slot = hub.alloc_slot();
+        Self {
+            inner,
+            hub,
+            read_slot,
+            write_slot,
+        }
+    }
+}
+
+impl Drop for CancelableTcpStream {
+    fn drop(&mut self) {
+        self.hub.unregister(self.read_slot);
+        self.hub.unregister(self.write_slot);
+    }
+}
+
+impl AsyncRead for CancelableTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.hub.is_cancelled() {
+            return Poll::Ready(Err(cancelled_io()));
+        }
+        match Pin::new(&mut self.inner).poll_read(cx, buf) {
+            Poll::Pending => {
+                if self.hub.register(self.read_slot, cx.waker()) {
+                    return Poll::Ready(Err(cancelled_io()));
+                }
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+}
+
+impl AsyncWrite for CancelableTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.hub.is_cancelled() {
+            return Poll::Ready(Err(cancelled_io()));
+        }
+        match Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Pending => {
+                if self.hub.register(self.write_slot, cx.waker()) {
+                    return Poll::Ready(Err(cancelled_io()));
+                }
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.hub.is_cancelled() {
+            return Poll::Ready(Err(cancelled_io()));
+        }
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => {
+                if self.hub.register(self.write_slot, cx.waker()) {
+                    return Poll::Ready(Err(cancelled_io()));
+                }
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.hub.is_cancelled() {
+            return Poll::Ready(Err(cancelled_io()));
+        }
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                if self.hub.register(self.write_slot, cx.waker()) {
+                    return Poll::Ready(Err(cancelled_io()));
+                }
+                Poll::Pending
+            }
+            ready => ready,
+        }
+    }
+}
+
+struct CancelableListener {
+    inner: TcpListener,
+    hub: Arc<CancelHub>,
+}
+
+impl axum::serve::Listener for CancelableListener {
+    type Io = CancelableTcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (stream, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        (
+            CancelableTcpStream::new(stream, Arc::clone(&self.hub)),
+            addr,
+        )
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// Synchronous cancellation handle that immediately cancels active proxy connections,
+/// streams, and pipeline checkpoints without waiting for an async watcher task.
+#[derive(Debug, Clone)]
+pub struct CancelHandle(Arc<CancelHub>);
+
+impl CancelHandle {
+    /// Immediately marks the proxy as cancelled and wakes all parked connection I/O tasks.
+    pub fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+struct AbortOnDrop {
+    handle: Option<tokio::task::JoinHandle<()>>,
+    hub: Arc<CancelHub>,
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        // Always cancel `CancelHub` synchronously when the server task exits or is aborted
+        // so detached Hyper connection tasks can never continue reading/writing afterwards.
+        self.hub.cancel();
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn spawn_cancel_bridge(
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    hub: Arc<CancelHub>,
+) -> AbortOnDrop {
+    let Some(mut rx) = cancel else {
+        return AbortOnDrop { handle: None, hub };
+    };
+    if *rx.borrow() {
+        hub.cancel();
+        return AbortOnDrop { handle: None, hub };
+    }
+    let bridge_hub = Arc::clone(&hub);
+    let handle = tokio::spawn(async move {
+        if *rx.borrow_and_update() {
+            bridge_hub.cancel();
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                bridge_hub.cancel();
+                return;
+            }
+        }
+    });
+    AbortOnDrop {
+        handle: Some(handle),
+        hub,
+    }
+}
 
 fn malformed() -> ShieldError {
     ShieldError::Malformed {
@@ -68,6 +384,8 @@ pub struct Proxy {
     openai: Url,
     session: Arc<Session>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    cancel_hub: Arc<CancelHub>,
+    tracker: Arc<InFlightTracker>,
 }
 
 impl fmt::Debug for Proxy {
@@ -122,6 +440,11 @@ impl Proxy {
         id: SessionId,
         pipeline: FailClosedPipeline,
     ) -> io::Result<Self> {
+        let tracker = Arc::new(InFlightTracker::new());
+        let cancel_hub = Arc::new(CancelHub::new());
+        let pipeline = pipeline
+            .with_stage_thread_hook(Arc::new(StageTrackerHook(Arc::clone(&tracker))))
+            .with_cancel_flag(cancel_hub.flag());
         Ok(Self {
             anthropic: origin(anthropic)?,
             openai: origin(openai)?,
@@ -135,14 +458,32 @@ impl Proxy {
                 .map_err(|_| io::Error::other("HTTP client unavailable"))?,
             session: Arc::new(Session::new(id, Arc::new(pipeline))),
             cancel: None,
+            cancel_hub,
+            tracker,
         })
     }
 
-    /// Attaches a cancellation signal that immediately aborts in-flight upstream requests and
-    /// active SSE streams with HTTP `503` / stream error when `true` is broadcast.
+    /// Attaches a cancellation signal that immediately aborts in-flight body reads,
+    /// request workers, upstream requests, active SSE streams, and non-streaming response
+    /// writers with HTTP `503` / connection abort when `true` is broadcast.
     pub fn with_cancel(mut self, cancel: tokio::sync::watch::Receiver<bool>) -> Self {
+        if *cancel.borrow() {
+            self.cancel_hub.cancel();
+        }
         self.cancel = Some(cancel);
         self
+    }
+
+    /// Returns the shared [`InFlightTracker`] covering request handlers, SSE streams,
+    /// and blocking pipeline workers for this proxy instance.
+    pub fn in_flight_tracker(&self) -> Arc<InFlightTracker> {
+        Arc::clone(&self.tracker)
+    }
+
+    /// Returns a synchronous [`CancelHandle`] that immediately aborts active connections
+    /// and pipeline checkpoints when [`CancelHandle::cancel`] is called.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        CancelHandle(Arc::clone(&self.cancel_hub))
     }
 
     /// Bind strictly to IPv4 loopback. Port zero requests an ephemeral port.
@@ -168,6 +509,17 @@ impl Server {
         self.listener.local_addr()
     }
 
+    /// Returns the shared [`InFlightTracker`] for waiting until all request handlers,
+    /// SSE streams, and blocking pipeline workers have exited during shutdown.
+    pub fn in_flight_tracker(&self) -> Arc<InFlightTracker> {
+        self.proxy.in_flight_tracker()
+    }
+
+    /// Returns a synchronous [`CancelHandle`] for immediate connection and pipeline cancellation.
+    pub fn cancel_handle(&self) -> CancelHandle {
+        self.proxy.cancel_handle()
+    }
+
     fn router(proxy: Proxy) -> Router {
         Router::new()
             .route("/v1/messages", post(http::forward))
@@ -178,7 +530,13 @@ impl Server {
 
     /// Run until stopped by the owner.
     pub async fn serve(self) -> io::Result<()> {
-        axum::serve(self.listener, Self::router(self.proxy)).await
+        let hub = Arc::clone(&self.proxy.cancel_hub);
+        let _bridge = spawn_cancel_bridge(self.proxy.cancel.clone(), Arc::clone(&hub));
+        let listener = CancelableListener {
+            inner: self.listener,
+            hub,
+        };
+        axum::serve(listener, Self::router(self.proxy)).await
     }
 
     /// Run until `signal` completes, then stop accepting connections and drain in-flight requests.
@@ -186,7 +544,13 @@ impl Server {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        axum::serve(self.listener, Self::router(self.proxy))
+        let hub = Arc::clone(&self.proxy.cancel_hub);
+        let _bridge = spawn_cancel_bridge(self.proxy.cancel.clone(), Arc::clone(&hub));
+        let listener = CancelableListener {
+            inner: self.listener,
+            hub,
+        };
+        axum::serve(listener, Self::router(self.proxy))
             .with_graceful_shutdown(signal)
             .await
     }

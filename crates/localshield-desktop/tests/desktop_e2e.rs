@@ -803,3 +803,994 @@ async fn pause_cancels_hanging_in_flight_request_and_notifies_status_stream() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn sparse_project_policy_noop_save_preserves_global_settings() {
+    use localshield_cli::config::load_from_with_ner;
+    use localshield_core::{Detector, Gate, ScanInput};
+
+    let dir = temp_dir("sparse-project-noop");
+    let global_path = dir.join("global-policy.toml");
+    let project_path = dir.join(".localshield.toml");
+
+    fs::write(
+        &global_path,
+        "[ner]\nenabled = false\n\n[policy]\ndefault_pii_action = \"BLOCK\"\nallowlist_private_ips = false\n",
+    )
+    .unwrap();
+    fs::write(&project_path, "dictionary = [\"SyntheticTenant\"]\n").unwrap();
+
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.ner_overrides.enabled = None;
+    let ctrl = DesktopController::new(cfg);
+
+    let before = load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default())
+        .expect("effective policy before save");
+    assert!(!before.ner_enabled());
+    assert_eq!(before.policy.config().default_pii_action, Action::Block);
+    assert!(!before.policy.config().allowlist_private_ips);
+    assert!(
+        !before
+            .dictionary
+            .detect(&ScanInput::new("Hello SyntheticTenant", Gate::UserPrompt))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Load project policy and save without modifying anything.
+    let draft = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    ctrl.save_policy_draft(PolicyScope::Project, &draft, false)
+        .await
+        .expect("no-op project policy save should succeed");
+
+    let after = load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default())
+        .expect("effective policy after save");
+    assert_eq!(after.ner_enabled(), before.ner_enabled());
+    assert_eq!(
+        after.policy.config().default_pii_action,
+        before.policy.config().default_pii_action
+    );
+    assert_eq!(
+        after.policy.config().allowlist_private_ips,
+        before.policy.config().allowlist_private_ips
+    );
+    assert!(
+        !after
+            .dictionary
+            .detect(&ScanInput::new("Hello SyntheticTenant", Gate::UserPrompt))
+            .unwrap()
+            .is_empty()
+    );
+
+    let saved_toml = fs::read_to_string(&project_path).unwrap();
+    assert!(
+        !saved_toml.contains("[ner]"),
+        "sparse project policy must not materialize [ner]: {saved_toml}"
+    );
+    assert!(
+        !saved_toml.contains("default_pii_action"),
+        "sparse project policy must not materialize default_pii_action: {saved_toml}"
+    );
+    assert!(
+        !saved_toml.contains("allowlist_private_ips"),
+        "sparse project policy must not materialize allowlist_private_ips: {saved_toml}"
+    );
+    assert!(
+        !saved_toml.contains("tech_terms"),
+        "sparse project policy must not materialize tech_terms: {saved_toml}"
+    );
+
+    // Standalone load_draft + save_draft_to_path round-trip must also remain sparse.
+    let standalone = localshield_desktop::policy_editor::load_draft(&project_path).unwrap();
+    localshield_desktop::policy_editor::save_draft_to_path(&project_path, &standalone).unwrap();
+    let after_standalone =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert!(!after_standalone.ner_enabled());
+    assert_eq!(
+        after_standalone.policy.config().default_pii_action,
+        Action::Block
+    );
+    assert!(!after_standalone.policy.config().allowlist_private_ips);
+
+    // Adding a second dictionary term and explicitly enabling NER in project scope must
+    // override only `ner.enabled`, while keeping global `default_pii_action` and
+    // `allowlist_private_ips` inherited.
+    let mut edited = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    assert!(
+        !edited.ner.enabled,
+        "project editor should display inherited global ner.enabled=false"
+    );
+    assert_eq!(edited.default_pii_action, Action::Block);
+    assert!(!edited.allowlist_private_ips);
+    edited.dictionary.push("SecondSyntheticTenant".to_owned());
+    edited.ner.enabled = true;
+    ctrl.save_policy_draft(PolicyScope::Project, &edited, false)
+        .await
+        .unwrap();
+
+    let after_override =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert!(after_override.ner_enabled());
+    assert_eq!(
+        after_override.policy.config().default_pii_action,
+        Action::Block
+    );
+    assert!(!after_override.policy.config().allowlist_private_ips);
+    assert!(
+        !after_override
+            .dictionary
+            .detect(&ScanInput::new("SecondSyntheticTenant", Gate::UserPrompt))
+            .unwrap()
+            .is_empty()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn preset_switch_both_directions_updates_preset_defaults_and_preserves_custom_overrides() {
+    use localshield_cli::config::load_from_with_ner;
+
+    let dir = temp_dir("preset-switch");
+    let global_path = dir.join("global-policy.toml");
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.ner_overrides.enabled = None;
+    let ctrl = DesktopController::new(cfg);
+
+    // Start on dev-strict with a tenant dictionary entry and an explicit custom email override.
+    let mut initial = PolicyDraft::from_preset(PolicyPreset::DevStrict);
+    initial.dictionary.push(SYNTH_TENANT.to_owned());
+    initial
+        .entity_actions
+        .insert(EntityType::Email, Action::Block);
+    ctrl.save_policy_draft(PolicyScope::Global, &initial, false)
+        .await
+        .unwrap();
+
+    // Direction 1: dev-strict -> kanzlei-203-stgb
+    let mut loaded = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    assert_eq!(loaded.preset, PolicyPreset::DevStrict);
+    assert!(!loaded.entity_actions.contains_key(&EntityType::CreditCard));
+    loaded.preset = PolicyPreset::Kanzlei203Stgb;
+    ctrl.save_policy_draft(PolicyScope::Global, &loaded, false)
+        .await
+        .unwrap();
+
+    let reloaded_kanzlei = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    assert_eq!(reloaded_kanzlei.preset, PolicyPreset::Kanzlei203Stgb);
+    assert_eq!(
+        reloaded_kanzlei.entity_actions.get(&EntityType::CreditCard),
+        Some(&Action::Block)
+    );
+    assert_eq!(
+        reloaded_kanzlei.entity_actions.get(&EntityType::Email),
+        Some(&Action::Block)
+    );
+    assert_eq!(reloaded_kanzlei.dictionary, vec![SYNTH_TENANT.to_owned()]);
+
+    let eff_kanzlei =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert_eq!(eff_kanzlei.preset, PolicyPreset::Kanzlei203Stgb);
+    assert_eq!(
+        eff_kanzlei
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::CreditCard),
+        Some(&Action::Block)
+    );
+
+    // Direction 2: kanzlei-203-stgb -> dev-strict
+    let mut downgraded = reloaded_kanzlei;
+    downgraded.preset = PolicyPreset::DevStrict;
+    ctrl.save_policy_draft(PolicyScope::Global, &downgraded, false)
+        .await
+        .unwrap();
+
+    let reloaded_dev = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    assert_eq!(reloaded_dev.preset, PolicyPreset::DevStrict);
+    assert!(
+        !reloaded_dev
+            .entity_actions
+            .contains_key(&EntityType::CreditCard),
+        "switching away from kanzlei-203-stgb must not leave credit_card=BLOCK active: {:?}",
+        reloaded_dev.entity_actions
+    );
+    assert_eq!(
+        reloaded_dev.entity_actions.get(&EntityType::Email),
+        Some(&Action::Block),
+        "independent custom entity override must be preserved across preset switches"
+    );
+    assert_eq!(reloaded_dev.dictionary, vec![SYNTH_TENANT.to_owned()]);
+
+    let eff_dev =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert_eq!(eff_dev.preset, PolicyPreset::DevStrict);
+    assert!(
+        !eff_dev
+            .policy
+            .config()
+            .entity_actions
+            .contains_key(&EntityType::CreditCard),
+        "effective dev-strict policy must not retain credit_card=BLOCK"
+    );
+    assert_eq!(
+        eff_dev
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::Email),
+        Some(&Action::Block)
+    );
+
+    // Verify IPC `apply_policy_preset` in both directions AND genuine legacy materialized files
+    // produced by the pre-sparse desktop editor (which always wrote `[ner]`, all 5 scalar
+    // `[policy]` defaults, and `[policy.entity_actions] KREDITKARTE = "BLOCK"`).
+    fs::write(
+        &global_path,
+        format!(
+            concat!(
+                "preset = \"kanzlei-203-stgb\"\n",
+                "dictionary = [\"{tenant}\"]\n\n",
+                "[ner]\n",
+                "enabled = true\n",
+                "code_awareness = true\n",
+                "max_seq_len = 192\n\n",
+                "[policy]\n",
+                "default_secret_action = \"BLOCK\"\n",
+                "default_pii_action = \"REDACT_REVERSIBLE\"\n",
+                "allowlist_private_ips = true\n",
+                "allowlist_tech_terms = true\n",
+                "allow_secret_allowlisting = false\n\n",
+                "[policy.entity_actions]\n",
+                "KREDITKARTE = \"BLOCK\"\n",
+                "EMAIL = \"BLOCK\"\n"
+            ),
+            tenant = SYNTH_TENANT
+        ),
+    )
+    .unwrap();
+    let legacy_loaded = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    let ipc_cmd = serde_json::json!({
+        "cmd": "apply_policy_preset",
+        "draft": legacy_loaded,
+        "preset": "dev-strict"
+    })
+    .to_string();
+    let ipc_resp: DesktopResponse =
+        serde_json::from_str(&dispatch_json(&ctrl, &ipc_cmd).await).unwrap();
+    assert!(ipc_resp.ok);
+    let switched_draft: PolicyDraft = serde_json::from_value(ipc_resp.data.unwrap()).unwrap();
+    assert_eq!(switched_draft.preset, PolicyPreset::DevStrict);
+    assert!(
+        !switched_draft
+            .entity_actions
+            .contains_key(&EntityType::CreditCard),
+        "apply_policy_preset must clear preset-derived credit_card=BLOCK from legacy kanzlei file"
+    );
+    assert_eq!(
+        switched_draft.entity_actions.get(&EntityType::Email),
+        Some(&Action::Block)
+    );
+    assert_eq!(switched_draft.dictionary, vec![SYNTH_TENANT.to_owned()]);
+
+    // Switch back dev-strict -> kanzlei-203-stgb via IPC.
+    let ipc_up_cmd = serde_json::json!({
+        "cmd": "apply_policy_preset",
+        "draft": switched_draft,
+        "preset": "kanzlei-203-stgb"
+    })
+    .to_string();
+    let ipc_up_resp: DesktopResponse =
+        serde_json::from_str(&dispatch_json(&ctrl, &ipc_up_cmd).await).unwrap();
+    assert!(ipc_up_resp.ok);
+    let up_draft: PolicyDraft = serde_json::from_value(ipc_up_resp.data.unwrap()).unwrap();
+    assert_eq!(up_draft.preset, PolicyPreset::Kanzlei203Stgb);
+    assert_eq!(
+        up_draft.entity_actions.get(&EntityType::CreditCard),
+        Some(&Action::Block)
+    );
+    assert_eq!(
+        up_draft.entity_actions.get(&EntityType::Email),
+        Some(&Action::Block)
+    );
+    assert_eq!(up_draft.dictionary, vec![SYNTH_TENANT.to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pause_cancels_slow_request_body_without_post_pause_redaction() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let dir = temp_dir("pause-slow-body");
+    let mock = start_mock_upstream().await;
+    let ctrl = DesktopController::new(test_config(&dir, &mock.origin));
+
+    let started = ctrl.start().await.unwrap();
+    let bind_addr = started.bind_addr.expect("bound addr");
+    let host_port = bind_addr.trim_start_matches("http://");
+
+    let full_body = serde_json::json!({
+        "model": "claude-synth-test",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": format!("Kundenkonto {SYNTH_IBAN}")}]
+    })
+    .to_string();
+    let split_at = full_body.find("Kundenkonto").unwrap();
+    let first_part = &full_body[..split_at];
+    let second_part = &full_body[split_at..];
+
+    let headers = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        full_body.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port).await.unwrap();
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream.write_all(first_part.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // Give the proxy time to enter `to_bytes` waiting for the remaining body.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let paused = ctrl.pause().await;
+    assert_eq!(paused.status, TrayStatus::Paused);
+    assert_eq!(paused.counters.redacted, 0);
+
+    // Complete the body AFTER pause() has already returned.
+    let _ = stream.write_all(second_part.as_bytes()).await;
+    let _ = stream.flush().await;
+
+    let mut response_buf = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read_to_end(&mut response_buf),
+    )
+    .await;
+    let response_str = String::from_utf8_lossy(&response_buf);
+    assert!(
+        response_str.is_empty() || response_str.starts_with("HTTP/1.1 503"),
+        "expected closed connection or HTTP 503 after pause, got: {response_str}"
+    );
+    assert!(!response_str.contains(SYNTH_IBAN));
+
+    // Allow any errant detached work a brief window so a regression would surface.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let snap = ctrl.snapshot();
+    assert_eq!(snap.status, TrayStatus::Paused);
+    assert_eq!(
+        snap.counters.redacted, 0,
+        "no redaction may occur after pause()"
+    );
+    assert_eq!(
+        snap.counters.allowed, 0,
+        "no allow audit may occur after pause()"
+    );
+    assert_eq!(
+        snap.counters.blocked, 0,
+        "no block audit may occur after pause()"
+    );
+    assert!(
+        mock.received_bodies.lock().unwrap().is_empty(),
+        "upstream must receive zero requests"
+    );
+
+    let verified = ctrl.verify_audit().unwrap();
+    assert_eq!(
+        verified.record_count, 0,
+        "audit log must record zero post-pause events"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn empty_allowlist_values_override_survives_project_noop_save() {
+    use localshield_cli::config::load_from_with_ner;
+
+    let dir = temp_dir("empty-allowlist-override");
+    let global_path = dir.join("global-policy.toml");
+    let project_path = dir.join(".localshield.toml");
+
+    fs::write(
+        &global_path,
+        concat!(
+            "[policy]\n",
+            "allow_secret_allowlisting = true\n\n",
+            "[policy.allowlist_values]\n",
+            "EMAIL = [\"alice@example.test\"]\n",
+            "API_KEY = [\"sk-proj-0000000000000000\"]\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &project_path,
+        "[policy.allowlist_values]\nEMAIL = []\nAPI_KEY = []\n",
+    )
+    .unwrap();
+
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.ner_overrides.enabled = None;
+    let ctrl = DesktopController::new(cfg);
+
+    let before = load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default())
+        .expect("effective policy before save");
+    assert!(
+        before
+            .policy
+            .config()
+            .allowlist_values
+            .get(&EntityType::Email)
+            .is_some_and(std::collections::BTreeSet::is_empty)
+    );
+    assert!(
+        before
+            .policy
+            .config()
+            .allowlist_values
+            .get(&EntityType::ApiKey)
+            .is_some_and(std::collections::BTreeSet::is_empty)
+    );
+
+    // No-op load + save must preserve explicit empty allowlist_values sets.
+    let draft = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    ctrl.save_policy_draft(PolicyScope::Project, &draft, false)
+        .await
+        .expect("no-op save with empty allowlist overrides should succeed");
+
+    let saved = fs::read_to_string(&project_path).unwrap();
+    assert!(
+        saved.contains("EMAIL = []"),
+        "saved project policy dropped EMAIL = []: {saved}"
+    );
+    assert!(
+        saved.contains("API_KEY = []"),
+        "saved project policy dropped API_KEY = []: {saved}"
+    );
+
+    let after = load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default())
+        .expect("effective policy after save");
+    assert!(
+        after
+            .policy
+            .config()
+            .allowlist_values
+            .get(&EntityType::Email)
+            .is_some_and(std::collections::BTreeSet::is_empty),
+        "global EMAIL allowlist must remain cleared by project override"
+    );
+    assert!(
+        after
+            .policy
+            .config()
+            .allowlist_values
+            .get(&EntityType::ApiKey)
+            .is_some_and(std::collections::BTreeSet::is_empty),
+        "global API_KEY allowlist must remain cleared by project override"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn project_policy_editor_discovers_ancestor_localshield_toml() {
+    let dir = temp_dir("ancestor-project-policy");
+    let ancestor_policy = dir.join(".localshield.toml");
+    let nested_dir = dir.join("packages").join("subapp");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::write(&ancestor_policy, "dictionary = [\"AncestorTenant\"]\n").unwrap();
+
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.project_dir = nested_dir.clone();
+    let ctrl = DesktopController::new(cfg);
+
+    let mut draft = ctrl
+        .load_policy_draft(PolicyScope::Project)
+        .expect("should discover ancestor .localshield.toml");
+    assert_eq!(draft.dictionary, vec!["AncestorTenant".to_owned()]);
+
+    draft.dictionary.push("ChildTenant".to_owned());
+    ctrl.save_policy_draft(PolicyScope::Project, &draft, false)
+        .await
+        .expect("saving should update discovered ancestor file");
+
+    assert!(
+        !nested_dir.join(".localshield.toml").exists(),
+        "editor must not create a shadowing child .localshield.toml"
+    );
+    let updated = fs::read_to_string(&ancestor_policy).unwrap();
+    assert!(updated.contains("AncestorTenant"));
+    assert!(updated.contains("ChildTenant"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn project_policy_validates_inherited_secret_allowlist_and_rejects_malformed_global() {
+    let dir = temp_dir("inherited-validation");
+    let global_path = dir.join("global-policy.toml");
+    let project_path = dir.join(".localshield.toml");
+
+    // Case A: Global enables allow_secret_allowlisting, project defines secret allowlist_values.
+    fs::write(&global_path, "[policy]\nallow_secret_allowlisting = true\n").unwrap();
+    fs::write(
+        &project_path,
+        "[policy.allowlist_values]\nAPI_KEY = [\"sk-proj-0000000000000000\"]\n",
+    )
+    .unwrap();
+
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.ner_overrides.enabled = None;
+    let ctrl = DesktopController::new(cfg);
+
+    let draft = ctrl
+        .load_policy_draft(PolicyScope::Project)
+        .expect("valid inherited secret allowlist should load");
+    assert!(draft.allow_secret_allowlisting);
+    assert!(
+        ctrl.validate_policy_draft(&draft).is_ok(),
+        "valid inherited secret allowlist must validate"
+    );
+    ctrl.save_policy_draft(PolicyScope::Project, &draft, false)
+        .await
+        .expect("no-op save with inherited allow_secret_allowlisting should succeed");
+    let saved = fs::read_to_string(&project_path).unwrap();
+    assert!(
+        !saved.contains("allow_secret_allowlisting"),
+        "project layer must not materialize inherited allow_secret_allowlisting: {saved}"
+    );
+
+    // Case B: Global has secret allowlist_values + allow_secret_allowlisting = true;
+    // project disabling allow_secret_allowlisting without clearing API_KEY must fail closed.
+    fs::write(
+        &global_path,
+        "[policy]\nallow_secret_allowlisting = true\n\n[policy.allowlist_values]\nAPI_KEY = [\"sk-proj-0000000000000000\"]\n",
+    )
+    .unwrap();
+    fs::write(&project_path, "dictionary = [\"SyntheticTenant\"]\n").unwrap();
+
+    let mut disabling = ctrl
+        .load_policy_draft(PolicyScope::Project)
+        .expect("valid global secret allowlist + sparse project should load");
+    disabling.allow_secret_allowlisting = false;
+    assert!(
+        ctrl.validate_policy_draft(&disabling).is_err(),
+        "disabling allow_secret_allowlisting while global has secret allowlist_values must fail closed"
+    );
+    assert!(
+        ctrl.save_policy_draft(PolicyScope::Project, &disabling, false)
+            .await
+            .is_err()
+    );
+
+    // Writing the invalid combination directly to disk must also fail closed on load.
+    fs::write(
+        &project_path,
+        "[policy]\nallow_secret_allowlisting = false\n",
+    )
+    .unwrap();
+    assert!(ctrl.load_policy_draft(PolicyScope::Project).is_err());
+
+    // Case C: Malformed inherited global [ner] (incomplete custom model triple) must fail closed on load.
+    fs::write(&project_path, "dictionary = [\"SyntheticTenant\"]\n").unwrap();
+    fs::write(
+        &global_path,
+        "[ner]\nmodel_path = \"/tmp/incomplete.onnx\"\n",
+    )
+    .unwrap();
+    assert!(
+        ctrl.load_policy_draft(PolicyScope::Project).is_err(),
+        "incomplete global [ner] model must fail closed when loading project draft"
+    );
+
+    // Case D: Blank dictionary entry in global policy must fail closed on load.
+    fs::write(&global_path, "dictionary = [\"   \"]\n").unwrap();
+    assert!(
+        ctrl.load_policy_draft(PolicyScope::Project).is_err(),
+        "blank global dictionary entry must fail closed when loading project draft"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn preset_switch_migration_matrix_preserves_deliberate_override_and_migrates_legacy() {
+    use localshield_cli::config::load_from_with_ner;
+
+    let dir = temp_dir("preset-migration-matrix");
+    let global_path = dir.join("global-policy.toml");
+    let project_path = dir.join(".localshield.toml");
+
+    // Reproduction A: Global sets KREDITKARTE = ALLOW; legacy-materialized project file
+    // has preset = kanzlei-203-stgb with materialized KREDITKARTE = BLOCK + custom EMAIL = BLOCK.
+    fs::write(
+        &global_path,
+        "[policy.entity_actions]\nKREDITKARTE = \"ALLOW\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &project_path,
+        concat!(
+            "preset = \"kanzlei-203-stgb\"\n",
+            "dictionary = [\"SyntheticTenant\"]\n\n",
+            "[ner]\n",
+            "enabled = true\n",
+            "code_awareness = true\n",
+            "max_seq_len = 192\n\n",
+            "[policy]\n",
+            "default_secret_action = \"BLOCK\"\n",
+            "default_pii_action = \"REDACT_REVERSIBLE\"\n",
+            "allowlist_private_ips = true\n",
+            "allowlist_tech_terms = true\n",
+            "allow_secret_allowlisting = false\n\n",
+            "[policy.entity_actions]\n",
+            "KREDITKARTE = \"BLOCK\"\n",
+            "EMAIL = \"BLOCK\"\n"
+        ),
+    )
+    .unwrap();
+
+    let mut cfg = test_config(&dir, "http://127.0.0.1:9");
+    cfg.ner_overrides.enabled = None;
+    let ctrl = DesktopController::new(cfg);
+
+    // 1. No-op save of legacy-materialized project file must preserve effective KREDITKARTE = BLOCK.
+    let noop_draft = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    ctrl.save_policy_draft(PolicyScope::Project, &noop_draft, false)
+        .await
+        .unwrap();
+    let eff_noop =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert_eq!(
+        eff_noop
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::CreditCard),
+        Some(&Action::Block)
+    );
+
+    // 2. Switching preset to dev-strict must strip legacy preset-derived KREDITKARTE = BLOCK
+    //    and restore inherited global KREDITKARTE = ALLOW, while keeping custom EMAIL = BLOCK.
+    let loaded = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    let switched = ctrl.apply_policy_preset(loaded, PolicyPreset::DevStrict);
+    assert_eq!(
+        switched.entity_actions.get(&EntityType::CreditCard),
+        Some(&Action::Allow),
+        "legacy kanzlei downgrade must restore inherited global KREDITKARTE=ALLOW"
+    );
+    assert_eq!(
+        switched.entity_actions.get(&EntityType::Email),
+        Some(&Action::Block),
+        "custom EMAIL=BLOCK must survive preset switch"
+    );
+    ctrl.save_policy_draft(PolicyScope::Project, &switched, false)
+        .await
+        .unwrap();
+    let eff_after_downgrade =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert_eq!(eff_after_downgrade.preset, PolicyPreset::DevStrict);
+    assert_eq!(
+        eff_after_downgrade
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::CreditCard),
+        Some(&Action::Allow)
+    );
+    assert_eq!(
+        eff_after_downgrade
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::Email),
+        Some(&Action::Block)
+    );
+
+    // Reproduction B: Hand-authored sparse file with deliberate KREDITKARTE = BLOCK alongside
+    // preset = kanzlei-203-stgb must NOT silently drop KREDITKARTE = BLOCK when switching to dev-strict.
+    fs::write(&global_path, "").unwrap();
+    fs::write(
+        &project_path,
+        "preset = \"kanzlei-203-stgb\"\n\n[policy.entity_actions]\nKREDITKARTE = \"BLOCK\"\n",
+    )
+    .unwrap();
+    let deliberate = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    let after_switch = ctrl.apply_policy_preset(deliberate, PolicyPreset::DevStrict);
+    assert_eq!(
+        after_switch.entity_actions.get(&EntityType::CreditCard),
+        Some(&Action::Block),
+        "deliberate sparse KREDITKARTE=BLOCK override must never be silently weakened"
+    );
+    ctrl.save_policy_draft(PolicyScope::Project, &after_switch, false)
+        .await
+        .unwrap();
+    let eff_deliberate =
+        load_from_with_ner(Some(&global_path), &dir, None, &NerCliOverrides::default()).unwrap();
+    assert_eq!(eff_deliberate.preset, PolicyPreset::DevStrict);
+    assert_eq!(
+        eff_deliberate
+            .policy
+            .config()
+            .entity_actions
+            .get(&EntityType::CreditCard),
+        Some(&Action::Block)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dictionary_validation_matches_runtime_raw_and_aggregate_limits_pre_write() {
+    let dir = temp_dir("dict-raw-aggregate");
+    let global_path = dir.join("global-policy.toml");
+    let project_path = dir.join(".localshield.toml");
+
+    // Reproduction A: 10,001 duplicate entries in global policy must fail closed on load
+    // (matching runtime DictionaryDetector::new which checks MAX_ENTRIES before dedup).
+    let mut dup_global = String::from("dictionary = [\n");
+    for _ in 0..10_001 {
+        dup_global.push_str("  \"Dup\",\n");
+    }
+    dup_global.push_str("]\n");
+    fs::write(&global_path, &dup_global).unwrap();
+    fs::write(&project_path, "dictionary = [\"SafeProject\"]\n").unwrap();
+
+    let ctrl = DesktopController::new(test_config(&dir, "http://127.0.0.1:9"));
+    assert!(
+        ctrl.load_policy_draft(PolicyScope::Global).is_err(),
+        "10,001 raw duplicate entries in global policy must fail closed on load"
+    );
+    assert!(
+        ctrl.load_policy_draft(PolicyScope::Project).is_err(),
+        "project load must fail closed when global dictionary exceeds raw MAX_ENTRIES"
+    );
+
+    // A draft with 10,001 duplicate entries must also fail validate_policy_draft.
+    let mut dup_draft = PolicyDraft::default();
+    dup_draft.dictionary = vec!["Dup".to_owned(); 10_001];
+    assert!(ctrl.validate_policy_draft(&dup_draft).is_err());
+
+    // Reproduction B: Global has 6,000 entries and project tries to save 5,000 entries
+    // (11,000 combined > 10,000 runtime limit). Must fail BEFORE touching `.localshield.toml`.
+    let mut big_global = String::from("dictionary = [\n");
+    for i in 0..6_000 {
+        big_global.push_str(&format!("  \"g{i}\",\n"));
+    }
+    big_global.push_str("]\n");
+    fs::write(&global_path, &big_global).unwrap();
+    let initial_project = "dictionary = [\"InitialSafe\"]\n";
+    fs::write(&project_path, initial_project).unwrap();
+
+    let mut project_draft = ctrl
+        .load_policy_draft(PolicyScope::Project)
+        .expect("6,000 global + 1 project entry should load");
+    project_draft.dictionary = (0..5_000).map(|i| format!("p{i}")).collect();
+
+    assert!(
+        ctrl.validate_policy_draft(&project_draft).is_err(),
+        "validate_policy_draft must reject combined 11,000 dictionary entries"
+    );
+    let err = ctrl
+        .save_policy_draft(PolicyScope::Project, &project_draft, false)
+        .await
+        .expect_err(
+            "save_policy_draft must fail closed before writing invalid aggregate dictionary",
+        );
+    assert!(
+        !err.contains("reverted"),
+        "pre-write aggregate validation should reject before touching disk: {err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&project_path).unwrap(),
+        initial_project,
+        "target file must remain untouched"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn large_nonstreaming_json_slow_reader_cancels_on_pause_without_post_pause_plaintext() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let dir = temp_dir("pause-slow-reader-json");
+    let (served_tx, served_rx) = tokio::sync::oneshot::channel::<()>();
+    let served = Arc::new(Mutex::new(Some(served_tx)));
+
+    // Upstream returns a ~4 MiB non-streaming JSON body where `<IBAN_1>` sits at the very end
+    // after 4 MiB of benign padding so a stalled client leaves rehydrated plaintext unsent.
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let served = Arc::clone(&served);
+            async move {
+                let body_str = String::from_utf8_lossy(&body);
+                assert!(
+                    body_str.contains("<IBAN_1>"),
+                    "expected redacted <IBAN_1> upstream"
+                );
+                let padding = "A".repeat(4 * 1024 * 1024);
+                let reply = serde_json::json!({
+                    "id": "msg_large",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-synth-test",
+                    "content": [{ "type": "text", "text": format!("{padding} TAIL=<IBAN_1>") }],
+                    "stop_reason": "end_turn"
+                })
+                .to_string();
+                if let Ok(mut g) = served.lock() {
+                    if let Some(tx) = g.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    [(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/json"),
+                    )],
+                    reply,
+                )
+                    .into_response()
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let _upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let ctrl = DesktopController::new(test_config(&dir, &format!("http://{upstream_addr}")));
+    let started = ctrl.start().await.unwrap();
+    let bind_addr = started.bind_addr.expect("bound addr");
+    let host_port = bind_addr.trim_start_matches("http://");
+
+    let req_body = serde_json::json!({
+        "model": "claude-synth-test",
+        "max_tokens": 32,
+        "messages": [{"role": "user", "content": format!("Konto {SYNTH_IBAN}")}]
+    })
+    .to_string();
+    let raw_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_body.len(),
+        req_body
+    );
+
+    let mut stream = TcpStream::connect(host_port).await.unwrap();
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    // Wait until upstream served the 4 MiB response, then read only the initial 512 bytes
+    // and stop reading so the kernel socket buffer fills while `json_body` still owns the tail.
+    served_rx.await.unwrap();
+    let mut head = [0u8; 512];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut head))
+        .await
+        .expect("initial HTTP headers/prefix should arrive")
+        .unwrap();
+    assert!(n > 0);
+    let head_str = String::from_utf8_lossy(&head[..n]);
+    assert!(head_str.starts_with("HTTP/1.1 200"));
+    assert!(!head_str.contains(SYNTH_IBAN));
+
+    // Pause while the slow reader is stalled mid-body: must abort the connection cleanly
+    // and transition to `Paused` without delivering the unsent rehydrated tail.
+    let paused = ctrl.pause().await;
+    assert_eq!(paused.status, TrayStatus::Paused);
+    assert!(paused.bind_addr.is_none());
+
+    // Resume reading after Pause returns: connection must be truncated/closed before TAIL=<IBAN>.
+    let mut tail = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        stream.read_to_end(&mut tail),
+    )
+    .await;
+    let tail_str = String::from_utf8_lossy(&tail);
+    assert!(
+        !tail_str.contains(SYNTH_IBAN),
+        "rehydrated plaintext IBAN must NOT be delivered after Pause"
+    );
+    assert!(
+        n + tail.len() < 4 * 1024 * 1024,
+        "non-streaming body must be aborted before full 4 MiB transmission completes (got {} bytes)",
+        n + tail.len()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn pause_aborts_slow_loris_partial_headers_connection_cleanly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let dir = temp_dir("pause-slow-loris-headers");
+    let mock = start_mock_upstream().await;
+    let ctrl = DesktopController::new(test_config(&dir, &mock.origin));
+
+    let started = ctrl.start().await.unwrap();
+    let bind_addr = started.bind_addr.expect("bound addr");
+    let host_port = bind_addr.trim_start_matches("http://");
+
+    // Send ONLY partial HTTP headers (no `\r\n\r\n`) so `forward()` has not entered yet
+    // (`tracker.active_count() == 0`), while hyper's connection task is parked on `poll_read`.
+    let mut stream = TcpStream::connect(host_port).await.unwrap();
+    stream
+        .write_all(format!("POST /v1/messages HTTP/1.1\r\nHost: {host_port}\r\n").as_bytes())
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    let paused = ctrl.pause().await;
+    assert_eq!(paused.status, TrayStatus::Paused);
+    assert!(paused.bind_addr.is_none());
+
+    // Completing the request after Pause must fail / close without hitting upstream or audit.
+    let body = serde_json::json!({
+        "model": "claude-synth-test",
+        "max_tokens": 16,
+        "messages": [{"role": "user", "content": format!("Konto {SYNTH_IBAN}")}]
+    })
+    .to_string();
+    let rest = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(rest.as_bytes()).await;
+    let _ = stream.flush().await;
+
+    let mut resp = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        stream.read_to_end(&mut resp),
+    )
+    .await;
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        !resp_str.starts_with("HTTP/1.1 200"),
+        "slow-loris connection must be aborted on Pause, got: {resp_str}"
+    );
+    assert!(mock.received_bodies.lock().unwrap().is_empty());
+    assert_eq!(ctrl.verify_audit().unwrap().record_count, 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn validate_policy_draft_handles_extreme_inherited_dictionary_counts_without_overflow() {
+    let dir = temp_dir("dict-overflow-guard");
+    let ctrl = DesktopController::new(test_config(&dir, "http://127.0.0.1:9"));
+
+    let mut draft = ctrl.load_policy_draft(PolicyScope::Project).unwrap();
+    draft.dictionary.push(SYNTH_TENANT.to_owned());
+    let mut draft_val = serde_json::to_value(&draft).unwrap();
+    draft_val["layer"]["inherited"]["dictionary_entry_count"] = serde_json::json!(usize::MAX);
+    draft_val["layer"]["inherited"]["dictionary_total_bytes"] = serde_json::json!(usize::MAX);
+
+    let cmd = serde_json::json!({
+        "cmd": "validate_policy_draft",
+        "draft": draft_val
+    })
+    .to_string();
+    let resp: DesktopResponse = serde_json::from_str(&dispatch_json(&ctrl, &cmd).await).unwrap();
+    assert!(
+        !resp.ok,
+        "extreme inherited dictionary counts must fail closed without overflow or wraparound"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

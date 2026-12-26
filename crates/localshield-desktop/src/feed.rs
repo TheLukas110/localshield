@@ -1,5 +1,6 @@
 //! Plaintext-free live activity feed, traffic-light status, and fail-closed audit sink bridge.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -224,11 +225,39 @@ impl FeedState {
     }
 }
 
+/// Generation-scoped mutex gate synchronizing audit writes/flushes with shutdown closure.
+///
+/// Once [`AuditGate::close`] returns, every earlier writer has finished and every subsequent
+/// writer is rejected without a check-then-write TOCTOU window.
+pub(crate) struct AuditGate {
+    closed: Mutex<bool>,
+}
+
+impl AuditGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            closed: Mutex::new(false),
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        let mut guard = match self.closed.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = true;
+    }
+}
+
 /// [`AuditSink`] wrapper that persists to [`JsonlAuditSink`] first (fail-closed)
 /// and then broadcasts a plaintext-free [`ActivityEvent`] to the desktop feed.
+///
+/// Bound to a per-generation `AuditGate` so a retired proxy generation can never
+/// append late records to the audit log or mutate live counters after shutdown.
 pub struct FeedAuditSink {
     inner: Arc<JsonlAuditSink>,
     feed: Arc<FeedState>,
+    gate: Arc<AuditGate>,
 }
 
 impl fmt::Debug for FeedAuditSink {
@@ -238,20 +267,41 @@ impl fmt::Debug for FeedAuditSink {
 }
 
 impl FeedAuditSink {
-    pub(crate) fn new(inner: Arc<JsonlAuditSink>, feed: Arc<FeedState>) -> Self {
-        Self { inner, feed }
+    pub(crate) fn new(
+        inner: Arc<JsonlAuditSink>,
+        feed: Arc<FeedState>,
+        gate: Arc<AuditGate>,
+    ) -> Self {
+        Self { inner, feed, gate }
     }
 }
 
 impl AuditSink for FeedAuditSink {
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
-        // Persist first: any disk/hash-chain error must propagate and block the request (Invariant 2).
+        let closed = self.gate.closed.lock().map_err(|_| AuditError::Io {
+            reason: Cow::Borrowed("proxy generation audit gate lock poisoned"),
+        })?;
+        if *closed {
+            return Err(AuditError::Io {
+                reason: Cow::Borrowed("proxy generation audit sink is closed"),
+            });
+        }
+        // Persist first while holding the generation gate: any disk/hash-chain error
+        // propagates (Invariant 2), and `AuditGate::close()` waits for this write to finish.
         self.inner.record(event)?;
         let _ = self.feed.observe(event);
         Ok(())
     }
 
     fn flush(&self) -> Result<(), AuditError> {
+        let closed = self.gate.closed.lock().map_err(|_| AuditError::Io {
+            reason: Cow::Borrowed("proxy generation audit gate lock poisoned"),
+        })?;
+        if *closed {
+            return Err(AuditError::Io {
+                reason: Cow::Borrowed("proxy generation audit sink is closed"),
+            });
+        }
         self.inner.flush()
     }
 }

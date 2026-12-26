@@ -1,22 +1,23 @@
 //! Desktop tray lifecycle controller: Start, Pause (fail-closed unbind), Reload, and Status.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use localshield_audit::{JsonlAuditSink, read_verified_records};
 use localshield_cli::args::{
     DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND, DEFAULT_OPENAI_UPSTREAM, DEFAULT_PORT,
     DEFAULT_SESSION_ID,
 };
-use localshield_cli::config::{NerCliOverrides, load_from_with_ner};
+use localshield_cli::config::{NerCliOverrides, default_global_policy_path, load_from_with_ner};
 use localshield_cli::default_audit_log_path;
 use localshield_cli::start::validate_bind_addr;
 use localshield_core::{AuditSink, Detector, Gate, ScanInput, SessionId};
-use localshield_proxy::Proxy;
+use localshield_proxy::{CancelHandle, InFlightTracker, Proxy};
 use localshield_vault::{FailClosedPipeline, InMemoryVault, PolicyPreset};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot, watch};
@@ -26,11 +27,13 @@ use crate::audit_bridge::{
     AuditExportRequest, AuditExportResult, AuditVerifySummary, export_audit_log, verify_audit_log,
 };
 use crate::feed::{
-    ActivityEvent, CounterSnapshot, DEFAULT_FEED_CAPACITY, FeedAuditSink, FeedState, TrayStatus,
+    ActivityEvent, AuditGate, CounterSnapshot, DEFAULT_FEED_CAPACITY, FeedAuditSink, FeedState,
+    TrayStatus,
 };
 use crate::policy_editor::{
     PolicyDraft, PolicySaveResult, PolicyScope, PolicyValidationResult, load_draft,
-    resolve_scope_path, save_draft_to_path, validate_draft,
+    load_draft_with_inherited, resolve_scope_path, save_draft_to_path,
+    validate_combined_layers_pre_write, validate_draft,
 };
 use crate::setup::{IntegrationReport, ShellKind, build_integration_report, write_env_script};
 
@@ -120,10 +123,16 @@ struct StatusMeta {
 }
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_CANCEL_WAIT: Duration = Duration::from_secs(3);
+const MAX_POLICY_SNAPSHOT_BYTES: u64 = 2 * 1024 * 1024;
 
 struct RunningProxy {
     shutdown_tx: Option<oneshot::Sender<()>>,
     cancel_tx: watch::Sender<bool>,
+    cancel_handle: CancelHandle,
+    audit_gate: Arc<AuditGate>,
+    tracker: Arc<InFlightTracker>,
+    retiring: Arc<Mutex<Vec<Arc<InFlightTracker>>>>,
     vault: Arc<InMemoryVault>,
     task: Option<JoinHandle<()>>,
     bound_addr: SocketAddr,
@@ -134,27 +143,71 @@ impl RunningProxy {
         self.task.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    fn record_retiring_if_active(&self) {
+        if self.tracker.active_count() > 0 {
+            if let Ok(mut guard) = self.retiring.lock() {
+                if !guard.iter().any(|t| Arc::ptr_eq(t, &self.tracker)) {
+                    guard.push(Arc::clone(&self.tracker));
+                }
+            }
+        }
+    }
+
     async fn stop(mut self) -> Result<(), String> {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        let mut cancel_deadline: Option<Instant> = None;
+        let mut server_drained = true;
         if let Some(mut task) = self.task.take() {
             if tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, &mut task)
                 .await
                 .is_err()
             {
-                // Hard-cancel any detached in-flight upstream requests or SSE streams
-                // before aborting the server task so nothing can complete after `Paused`.
+                // Synchronously cancel `CancelHub` (waking every parked `CancelableTcpStream`
+                // and setting the pipeline cancel flag), broadcast watch cancellation, and
+                // close the generation audit gate before awaiting server + worker drain.
+                self.cancel_handle.cancel();
                 let _ = self.cancel_tx.send(true);
-                task.abort();
-                let _ = task.await;
+                self.audit_gate.close();
+                let deadline = Instant::now() + SHUTDOWN_CANCEL_WAIT;
+                cancel_deadline = Some(deadline);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if tokio::time::timeout(remaining, &mut task).await.is_err() {
+                    server_drained = false;
+                    task.abort();
+                    let _ = task.await;
+                }
             }
         }
+        self.cancel_handle.cancel();
         let _ = self.cancel_tx.send(true);
-        // Guarantee immediate RAM-vault zeroization even if a detached socket is still tearing down.
-        self.vault
-            .clear_all()
-            .map_err(|_| "failed to clear ephemeral RAM vault during stop".to_owned())
+        self.audit_gate.close();
+
+        // Wait until every request handler, SSE/JSON stream, and blocking/hard-timeout worker
+        // has exited using the single cancellation deadline.
+        let deadline = cancel_deadline.unwrap_or_else(|| Instant::now() + SHUTDOWN_CANCEL_WAIT);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let workers_drained = if self.tracker.active_count() == 0 {
+            true
+        } else if remaining.is_zero() {
+            false
+        } else {
+            tokio::time::timeout(remaining, self.tracker.wait_idle())
+                .await
+                .is_ok()
+        };
+
+        let vault_res = self
+            .vault
+            .close_and_clear()
+            .map_err(|_| "failed to close and clear ephemeral RAM vault during stop".to_owned());
+
+        if !workers_drained || !server_drained {
+            self.record_retiring_if_active();
+            return Err("in-flight proxy workers did not terminate within shutdown budget".into());
+        }
+        vault_res
     }
 }
 
@@ -168,12 +221,17 @@ impl fmt::Debug for RunningProxy {
 
 impl Drop for RunningProxy {
     fn drop(&mut self) {
-        // Dropping signals graceful shutdown, cancels in-flight handlers, and zeroizes RAM vault.
+        // Dropping signals graceful shutdown, synchronously cancels active connections and
+        // pipeline checkpoints, closes the generation audit gate, seals/zeroizes RAM vault,
+        // and retains any still-active tracker so a subsequent start cannot overlap audit writers.
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.cancel_handle.cancel();
         let _ = self.cancel_tx.send(true);
-        let _ = self.vault.clear_all();
+        self.audit_gate.close();
+        let _ = self.vault.close_and_clear();
+        self.record_retiring_if_active();
     }
 }
 
@@ -182,6 +240,7 @@ struct ControllerInner {
     feed: Arc<FeedState>,
     status_tx: broadcast::Sender<TrayStateSnapshot>,
     meta: RwLock<StatusMeta>,
+    retiring: Arc<Mutex<Vec<Arc<InFlightTracker>>>>,
     runtime: AsyncMutex<Option<RunningProxy>>,
 }
 
@@ -223,6 +282,7 @@ impl DesktopController {
                 feed,
                 status_tx,
                 meta: RwLock::new(meta),
+                retiring: Arc::new(Mutex::new(Vec::new())),
                 runtime: AsyncMutex::new(None),
             }),
         }
@@ -257,6 +317,34 @@ impl DesktopController {
         snap
     }
 
+    /// Resolves the effective global policy path (`DesktopConfig::global_policy_path`, or
+    /// the standard `~/.config/localshield/policy.toml` path when `None`).
+    fn effective_global_policy_path(&self) -> Option<PathBuf> {
+        self.inner
+            .config
+            .global_policy_path
+            .clone()
+            .or_else(default_global_policy_path)
+    }
+
+    /// Prunes finished retiring generations and fails closed if any previous proxy generation
+    /// still has active workers, preventing concurrent audit writers on the same log file.
+    fn ensure_no_retiring_generations(&self) -> Result<(), String> {
+        let mut retiring = self
+            .inner
+            .retiring
+            .lock()
+            .map_err(|_| "retiring generation registry lock poisoned".to_owned())?;
+        retiring.retain(|tracker| tracker.active_count() > 0);
+        if !retiring.is_empty() {
+            return Err(
+                "previous proxy generation still has active workers; refusing to open overlapping audit writer"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
     /// Validates configuration, verifies the audit log hash chain, initializes a fresh RAM vault
     /// and multi-stage fail-closed pipeline, and binds strictly to `127.0.0.1:<port>`.
     ///
@@ -269,6 +357,14 @@ impl DesktopController {
         }
         if guard.is_some() {
             return Ok(self.snapshot());
+        }
+        if let Err(err) = self.ensure_no_retiring_generations() {
+            self.update_meta(|m| {
+                m.lifecycle = LifecycleState::Error;
+                m.bound_addr = None;
+                m.last_error = Some(err.clone());
+            });
+            return Err(err);
         }
         match self.spawn_proxy().await {
             Ok((running, preset, ner_enabled, audit_label)) => {
@@ -333,8 +429,9 @@ impl DesktopController {
 
         // Pre-validate policy and bind address BEFORE stopping an active proxy.
         validate_bind_addr(&self.inner.config.bind)?;
+        let global_path = self.effective_global_policy_path();
         let loaded = load_from_with_ner(
-            self.inner.config.global_policy_path.as_deref(),
+            global_path.as_deref(),
             &self.inner.config.project_dir,
             self.inner.config.preset_override,
             &self.inner.config.ner_overrides,
@@ -346,6 +443,14 @@ impl DesktopController {
 
         if let Some(running) = guard.take() {
             if let Err(err) = running.stop().await {
+                self.update_meta(|m| {
+                    m.lifecycle = LifecycleState::Error;
+                    m.bound_addr = None;
+                    m.last_error = Some(err.clone());
+                });
+                return Err(err);
+            }
+            if let Err(err) = self.ensure_no_retiring_generations() {
                 self.update_meta(|m| {
                     m.lifecycle = LifecycleState::Error;
                     m.bound_addr = None;
@@ -414,13 +519,28 @@ impl DesktopController {
     }
 
     /// Loads the editable policy draft for `scope` (`global` or `project`).
+    ///
+    /// For [`PolicyScope::Project`], uses the effective global policy file (if present) as the
+    /// display baseline while keeping inherited settings non-explicit so saving a sparse project
+    /// file preserves global configuration.
     pub fn load_policy_draft(&self, scope: PolicyScope) -> Result<PolicyDraft, String> {
+        let global_path = self.effective_global_policy_path();
         let path = resolve_scope_path(
             scope,
-            self.inner.config.global_policy_path.as_deref(),
+            global_path.as_deref(),
             &self.inner.config.project_dir,
         )?;
-        load_draft(&path)
+        match scope {
+            PolicyScope::Global => load_draft(&path),
+            PolicyScope::Project => load_draft_with_inherited(&path, global_path.as_deref()),
+        }
+    }
+
+    /// Rebuilds preset-derived defaults on `draft` for `preset` while preserving tenant
+    /// dictionary entries, NER settings, and independent user overrides.
+    pub fn apply_policy_preset(&self, mut draft: PolicyDraft, preset: PolicyPreset) -> PolicyDraft {
+        draft.apply_preset(preset);
+        draft
     }
 
     /// Validates a [`PolicyDraft`] without saving it to disk.
@@ -442,24 +562,26 @@ impl DesktopController {
         draft: &PolicyDraft,
         reload_if_active: bool,
     ) -> Result<PolicySaveResult, String> {
+        let global_path = self.effective_global_policy_path();
         let path = resolve_scope_path(
             scope,
-            self.inner.config.global_policy_path.as_deref(),
+            global_path.as_deref(),
             &self.inner.config.project_dir,
         )?;
-        let previous_bytes = match fs::read(&path) {
-            Ok(bytes) => Some(bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => {
-                return Err("cannot snapshot existing policy configuration before save".into());
-            }
-        };
+        // Validate aggregate global+project dictionary and policy layers BEFORE touching disk.
+        validate_combined_layers_pre_write(
+            scope,
+            global_path.as_deref(),
+            &self.inner.config.project_dir,
+            draft,
+        )?;
+        let previous_bytes = read_bounded_policy_snapshot(&path)?;
 
         let validated = save_draft_to_path(&path, draft)?;
 
         // Verify the effective combined layers (global + project + NER) before committing.
         let combined_check = load_from_with_ner(
-            self.inner.config.global_policy_path.as_deref(),
+            global_path.as_deref(),
             &self.inner.config.project_dir,
             self.inner.config.preset_override,
             &self.inner.config.ner_overrides,
@@ -520,9 +642,10 @@ impl DesktopController {
     async fn spawn_proxy(&self) -> Result<(RunningProxy, PolicyPreset, bool, String), String> {
         let cfg = &self.inner.config;
         validate_bind_addr(&cfg.bind)?;
+        let global_path = self.effective_global_policy_path();
 
         let loaded = load_from_with_ner(
-            cfg.global_policy_path.as_deref(),
+            global_path.as_deref(),
             &cfg.project_dir,
             cfg.preset_override,
             &cfg.ner_overrides,
@@ -544,8 +667,12 @@ impl DesktopController {
                 .map_err(|e| format!("audit log history verification failed: {e}"))?;
             self.inner.feed.seed_if_empty(&records);
         }
-        let feed_sink: Arc<dyn AuditSink> =
-            Arc::new(FeedAuditSink::new(jsonl, Arc::clone(&self.inner.feed)));
+        let audit_gate = Arc::new(AuditGate::new());
+        let feed_sink: Arc<dyn AuditSink> = Arc::new(FeedAuditSink::new(
+            jsonl,
+            Arc::clone(&self.inner.feed),
+            Arc::clone(&audit_gate),
+        ));
 
         let vault = Arc::new(InMemoryVault::new());
         let vault_trait: Arc<dyn localshield_core::SessionVault> = vault.clone();
@@ -570,10 +697,17 @@ impl DesktopController {
         let bound_addr = server
             .local_addr()
             .map_err(|e| format!("failed to read bound address: {e}"))?;
+        let tracker = server.in_flight_tracker();
+        let cancel_handle = server.cancel_handle();
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let inner_weak = Arc::downgrade(&self.inner);
         let exit_vault = Arc::clone(&vault);
+        let exit_cancel = cancel_tx.clone();
+        let exit_cancel_handle = cancel_handle.clone();
+        let exit_audit_gate = Arc::clone(&audit_gate);
+        let exit_tracker = Arc::clone(&tracker);
+        let exit_retiring = Arc::clone(&self.inner.retiring);
         let task = tokio::spawn(async move {
             let outcome = server
                 .serve_with_graceful_shutdown(async move {
@@ -581,7 +715,17 @@ impl DesktopController {
                 })
                 .await;
             if let Err(err) = outcome {
-                let _ = exit_vault.clear_all();
+                exit_cancel_handle.cancel();
+                let _ = exit_cancel.send(true);
+                exit_audit_gate.close();
+                let _ = exit_vault.close_and_clear();
+                if exit_tracker.active_count() > 0 {
+                    if let Ok(mut guard) = exit_retiring.lock() {
+                        if !guard.iter().any(|t| Arc::ptr_eq(t, &exit_tracker)) {
+                            guard.push(Arc::clone(&exit_tracker));
+                        }
+                    }
+                }
                 if let Some(inner) = inner_weak.upgrade() {
                     if let Ok(mut meta) = inner.meta.write() {
                         meta.lifecycle = LifecycleState::Error;
@@ -597,6 +741,10 @@ impl DesktopController {
             RunningProxy {
                 shutdown_tx: Some(shutdown_tx),
                 cancel_tx,
+                cancel_handle,
+                audit_gate,
+                tracker,
+                retiring: Arc::clone(&self.inner.retiring),
                 vault,
                 task: Some(task),
                 bound_addr,
@@ -675,6 +823,31 @@ fn mask_path_label(
     Ok(label)
 }
 
+fn read_bounded_policy_snapshot(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("cannot inspect existing policy configuration before save".into()),
+    }
+    let meta = fs::metadata(path)
+        .map_err(|_| "cannot inspect existing policy configuration before save")?;
+    if !meta.is_file() || meta.len() > MAX_POLICY_SNAPSHOT_BYTES {
+        return Err(
+            "existing policy file must be a regular file within the 2 MiB size limit".into(),
+        );
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|_| "cannot open existing policy configuration before save")?
+        .take(MAX_POLICY_SNAPSHOT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "cannot snapshot existing policy configuration before save")?;
+    if bytes.len() as u64 > MAX_POLICY_SNAPSHOT_BYTES {
+        return Err("existing policy file exceeds 2 MiB size limit".into());
+    }
+    Ok(Some(bytes))
+}
+
 fn rollback_policy_file(
     path: &std::path::Path,
     previous_bytes: Option<&[u8]>,
@@ -687,5 +860,136 @@ fn rollback_policy_file(
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => Err("rollback failed to remove newly created policy file".to_owned()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localshield_core::{AuditAction, AuditEvent, EventId};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_unit_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "localshield-ctrl-unit-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn effective_global_policy_path_uses_default_when_config_is_none() {
+        let dir = temp_unit_dir("default-global");
+        let cfg = DesktopConfig {
+            project_dir: dir.clone(),
+            global_policy_path: None,
+            audit_log: dir.join("audit.jsonl"),
+            ..DesktopConfig::default()
+        };
+        let ctrl = DesktopController::new(cfg);
+        assert_eq!(
+            ctrl.effective_global_policy_path(),
+            default_global_policy_path()
+        );
+
+        let explicit = dir.join("custom-global.toml");
+        let cfg_explicit = DesktopConfig {
+            project_dir: dir.clone(),
+            global_policy_path: Some(explicit.clone()),
+            audit_log: dir.join("audit.jsonl"),
+            ..DesktopConfig::default()
+        };
+        let ctrl_explicit = DesktopController::new(cfg_explicit);
+        assert_eq!(ctrl_explicit.effective_global_policy_path(), Some(explicit));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn feed_audit_sink_closed_generation_refuses_record_and_flush() {
+        let dir = temp_unit_dir("closed-sink");
+        let audit_path = dir.join("audit.jsonl");
+        let jsonl = Arc::new(JsonlAuditSink::open(&audit_path).unwrap());
+        let feed = Arc::new(FeedState::new(32));
+        let gate = Arc::new(AuditGate::new());
+        let sink = FeedAuditSink::new(jsonl, Arc::clone(&feed), Arc::clone(&gate));
+
+        gate.close();
+        let event = AuditEvent {
+            event_id: EventId::new("evt-closed-1").unwrap(),
+            timestamp_utc_ms: 1_700_000_000_000,
+            session_id: SessionId::new("sess-closed").unwrap(),
+            client_id: None,
+            upstream_host: None,
+            gate: Gate::UserPrompt,
+            action: AuditAction::Redacted,
+            findings: Vec::new(),
+            latency_us: 10,
+        };
+        assert!(sink.record(&event).is_err());
+        assert!(sink.flush().is_err());
+        assert_eq!(feed.counters().redacted, 0);
+        assert!(feed.recent(10).is_empty());
+        let records = read_verified_records(&audit_path).unwrap().1;
+        assert!(records.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn start_refuses_overlapping_generation_while_retiring_tracker_is_active() {
+        let dir = temp_unit_dir("retiring-tracker");
+        let cfg = DesktopConfig {
+            bind: DEFAULT_BIND.to_owned(),
+            port: 0,
+            anthropic_upstream: "http://127.0.0.1:9".to_owned(),
+            openai_upstream: "http://127.0.0.1:9".to_owned(),
+            session_id: "sess-retiring".to_owned(),
+            project_dir: dir.clone(),
+            global_policy_path: Some(dir.join("global.toml")),
+            audit_log: dir.join("audit.jsonl"),
+            preset_override: None,
+            ner_overrides: NerCliOverrides {
+                enabled: Some(false),
+                ..NerCliOverrides::default()
+            },
+            feed_capacity: 64,
+        };
+        let ctrl = DesktopController::new(cfg);
+
+        // Simulate a timed-out previous proxy generation whose blocking worker is still running.
+        let retiring_tracker = Arc::new(InFlightTracker::new());
+        let guard = retiring_tracker.enter();
+        ctrl.inner
+            .retiring
+            .lock()
+            .unwrap()
+            .push(Arc::clone(&retiring_tracker));
+
+        let err = ctrl
+            .start()
+            .await
+            .expect_err("must refuse overlapping audit writer while previous generation is active");
+        assert!(
+            err.contains("overlapping audit writer"),
+            "unexpected: {err}"
+        );
+        assert_eq!(ctrl.snapshot().status, TrayStatus::Error);
+
+        // Once the retiring worker finishes and drops its guard, start() succeeds cleanly.
+        drop(guard);
+        let started = ctrl
+            .start()
+            .await
+            .expect("start should succeed after retiring workers exit");
+        assert_eq!(started.status, TrayStatus::Active);
+        let _ = ctrl.pause().await;
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

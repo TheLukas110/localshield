@@ -1507,3 +1507,339 @@ async fn gate2_concurrent_requests_never_collide_reserved_literals_with_issued_p
         }
     }
 }
+
+#[tokio::test]
+async fn slow_body_cancelled_before_completion_leaves_tracker_idle_and_vault_empty() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let mock = Mock::new("application/json", r#"{"content":[]}"#).await;
+    let audit = Arc::new(Audit::default());
+    let vault = Arc::new(InMemoryVault::new());
+    let pipe = FailClosedPipeline::new(
+        vec![Arc::new(Stage1Detector::default())],
+        Arc::new(RulePolicyEngine::default()),
+        vault.clone(),
+    )
+    .unwrap()
+    .with_audit(audit.clone());
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let proxy = custom(&mock.origin, pipe).with_cancel(cancel_rx);
+    let tracker = proxy.in_flight_tracker();
+    let origin = start(proxy).await;
+    let host_port = origin.trim_start_matches("http://");
+
+    let full_body = json!({
+        "messages": [{"role": "user", "content": format!("Konto {IBAN}")}]
+    })
+    .to_string();
+    let split_at = full_body.find("Konto").unwrap();
+    let headers = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        full_body.len()
+    );
+
+    let mut stream = TcpStream::connect(host_port).await.unwrap();
+    stream.write_all(headers.as_bytes()).await.unwrap();
+    stream
+        .write_all(&full_body.as_bytes()[..split_at])
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+
+    // Wait until the handler is actively waiting on the slow body.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tracker.active_count() == 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(tracker.active_count(), 1);
+
+    // Cancel and wait for all active handlers/workers to unwind, then close vault.
+    cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait_idle())
+        .await
+        .expect("in-flight body read must cancel immediately");
+    vault.close_and_clear().unwrap();
+    assert_eq!(tracker.active_count(), 0);
+
+    // Completing the body after cancellation must never touch vault, audit, or upstream.
+    let _ = stream.write_all(&full_body.as_bytes()[split_at..]).await;
+    let _ = stream.flush().await;
+    let mut reply = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(300), stream.read_to_end(&mut reply)).await;
+    let reply_text = String::from_utf8_lossy(&reply);
+    assert!(
+        reply_text.is_empty() || reply_text.starts_with("HTTP/1.1 503"),
+        "expected closed socket or 503, got: {reply_text}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let sid = SessionId::new("fixture").unwrap();
+    assert_eq!(vault.session_entry_count(&sid).unwrap(), 0);
+    assert!(vault.is_closed().unwrap());
+    assert!(audit.0.lock().unwrap().is_empty());
+    assert!(mock.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn open_sse_stream_stays_tracked_between_chunks_and_cancels_promptly() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let (chunk1_sent_tx, chunk1_sent_rx) = tokio::sync::oneshot::channel::<()>();
+    let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let chunk1_sent = Arc::new(Mutex::new(Some(chunk1_sent_tx)));
+    let release = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+    let (listener, mock_origin) = listen().await;
+    let app = Router::new().fallback(move || {
+        let chunk1_sent = Arc::clone(&chunk1_sent);
+        let release = Arc::clone(&release);
+        async move {
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+            tokio::spawn(async move {
+                let first = concat!(
+                    "event: message_start\n",
+                    "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_synth\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"model\":\"claude-synth\",\"stop_reason\":null,\"stop_sequence\":null}}\n\n",
+                    "event: content_block_start\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                    "event: content_block_delta\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello <EMAIL_1>!\"}}\n\n"
+                );
+                let _ = tx.send(Ok(Bytes::from(first))).await;
+                if let Ok(mut g) = chunk1_sent.lock() {
+                    if let Some(done) = g.take() {
+                        let _ = done.send(());
+                    }
+                }
+                if let Some(rx_rel) = release.lock().await.take() {
+                    let _ = rx_rel.await;
+                }
+            });
+            let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let proxy = custom(&mock_origin, pipeline(Stage1Detector::default())).with_cancel(cancel_rx);
+    let tracker = proxy.in_flight_tracker();
+    let origin = start(proxy).await;
+    let host_port = origin.trim_start_matches("http://");
+
+    let req_body = json!({
+        "stream": true,
+        "messages": [{"role": "user", "content": MAIL}]
+    })
+    .to_string();
+    let raw_req = format!(
+        "POST /v1/messages HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        req_body.len(),
+        req_body
+    );
+
+    let mut stream = TcpStream::connect(host_port).await.unwrap();
+    stream.write_all(raw_req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    chunk1_sent_rx.await.unwrap();
+    // Read until the first rehydrated SSE chunk arrives (the proxy is then paused between chunks).
+    let mut received = String::new();
+    let mut buf = [0u8; 1024];
+    let read_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !received.contains(MAIL) && tokio::time::Instant::now() < read_deadline {
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("first SSE chunk should arrive")
+            .unwrap();
+        assert!(n > 0, "unexpected EOF before first SSE chunk: {received}");
+        received.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        received.starts_with("HTTP/1.1 200"),
+        "expected HTTP 200 SSE response, got: {received}"
+    );
+    assert!(
+        received.contains(MAIL),
+        "first SSE chunk should be rehydrated: {received}"
+    );
+
+    // Open SSE stream MUST remain tracked between chunks.
+    assert_eq!(
+        tracker.active_count(),
+        1,
+        "open SSE stream must hold an InFlightGuard between chunks"
+    );
+
+    // Cancelling must tear down the SSE stream promptly and release the guard.
+    cancel_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait_idle())
+        .await
+        .expect("cancelled SSE stream must release InFlightGuard promptly");
+    assert_eq!(tracker.active_count(), 0);
+}
+
+#[tokio::test]
+async fn hard_timeout_stage_thread_stays_tracked_until_exit() {
+    use localshield_vault::StageBudgets;
+
+    struct BlockingDetector {
+        entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Detector for BlockingDetector {
+        fn stage(&self) -> DetectorStage {
+            DetectorStage::Deterministic
+        }
+
+        fn id(&self) -> &'static str {
+            "blocking-fixture"
+        }
+
+        fn detect(&self, _input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let detector = BlockingDetector {
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    };
+
+    let mock = Mock::new("application/json", r#"{"content":[]}"#).await;
+    let pipe = FailClosedPipeline::new(
+        vec![Arc::new(detector)],
+        Arc::new(RulePolicyEngine::default()),
+        Arc::new(InMemoryVault::new()),
+    )
+    .unwrap()
+    .with_budgets(StageBudgets {
+        detect: Some(Duration::from_millis(50)),
+        ..StageBudgets::default()
+    })
+    .with_hard_timeouts(true);
+
+    let proxy = custom(&mock.origin, pipe);
+    let tracker = proxy.in_flight_tracker();
+    let origin = start(proxy).await;
+
+    let reply = post(
+        &origin,
+        MESSAGES,
+        r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(reply.status(), 503);
+
+    // Wait until the detached hard-timeout stage thread is confirmed inside `detect`.
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Even though the HTTP 503 response already returned, the blocked stage thread MUST
+    // still be tracked by InFlightTracker until it actually exits.
+    assert!(
+        tracker.active_count() > 0,
+        "detached hard-timeout stage thread must remain tracked while blocked"
+    );
+
+    // Release the blocked thread and verify the tracker drains to zero.
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait_idle())
+        .await
+        .expect("tracker should become idle once hard-timeout stage thread exits");
+    assert_eq!(tracker.active_count(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_request_after_slow_detector_skips_vault_and_audit() {
+    struct GatedDetector {
+        inner: Stage1Detector,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl Detector for GatedDetector {
+        fn stage(&self) -> DetectorStage {
+            DetectorStage::Deterministic
+        }
+
+        fn id(&self) -> &'static str {
+            "gated-stage1"
+        }
+
+        fn detect(&self, input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+            let found = self.inner.detect(input)?;
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            Ok(found)
+        }
+    }
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let detector = GatedDetector {
+        inner: Stage1Detector::default(),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+    };
+
+    let mock = Mock::new("application/json", r#"{"content":[]}"#).await;
+    let audit = Arc::new(Audit::default());
+    let vault = Arc::new(InMemoryVault::new());
+    let pipe = FailClosedPipeline::new(
+        vec![Arc::new(detector)],
+        Arc::new(RulePolicyEngine::default()),
+        vault.clone(),
+    )
+    .unwrap()
+    .with_audit(audit.clone());
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let proxy = custom(&mock.origin, pipe).with_cancel(cancel_rx);
+    let tracker = proxy.in_flight_tracker();
+    let origin = start(proxy).await;
+
+    let body =
+        json!({"messages": [{"role": "user", "content": format!("Konto {IBAN}")}]}).to_string();
+    let req_task = tokio::spawn(async move { post(&origin, MESSAGES, &body).send().await });
+
+    // Wait until the detector is blocked inside Preflight/Redact.
+    tokio::time::timeout(Duration::from_secs(2), entered_rx)
+        .await
+        .expect("detector should enter")
+        .unwrap();
+
+    // Cancel while detector is blocked, then release detector.
+    cancel_tx.send(true).unwrap();
+    release_tx.send(()).unwrap();
+
+    if let Ok(resp) = req_task.await.unwrap() {
+        assert_eq!(resp.status(), 503);
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), tracker.wait_idle())
+        .await
+        .expect("worker must unwind after detector release");
+
+    // Pipeline cancel_flag must have aborted before allocating vault placeholders or recording audit.
+    let sid = SessionId::new("fixture").unwrap();
+    assert_eq!(vault.session_entry_count(&sid).unwrap(), 0);
+    assert!(audit.0.lock().unwrap().is_empty());
+    assert!(mock.requests.lock().unwrap().is_empty());
+}

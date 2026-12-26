@@ -189,12 +189,26 @@ impl SessionState {
     }
 }
 
+struct VaultInner {
+    closed: bool,
+    sessions: HashMap<SessionId, SessionState>,
+}
+
+impl VaultInner {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            sessions: HashMap::new(),
+        }
+    }
+}
+
 /// Thread-safe, RAM-only implementation of [`SessionVault`].
 pub struct InMemoryVault<C: Clock = SystemClock> {
     config: VaultConfig,
     clock: C,
     epoch: Instant,
-    sessions: RwLock<HashMap<SessionId, SessionState>>,
+    inner: RwLock<VaultInner>,
 }
 
 impl InMemoryVault<SystemClock> {
@@ -206,7 +220,7 @@ impl InMemoryVault<SystemClock> {
             config: VaultConfig::default(),
             clock,
             epoch,
-            sessions: RwLock::new(HashMap::new()),
+            inner: RwLock::new(VaultInner::new()),
         }
     }
 
@@ -231,7 +245,7 @@ impl<C: Clock> InMemoryVault<C> {
             config,
             clock,
             epoch,
-            sessions: RwLock::new(HashMap::new()),
+            inner: RwLock::new(VaultInner::new()),
         })
     }
 
@@ -248,12 +262,19 @@ impl<C: Clock> InMemoryVault<C> {
         let found = find_placeholders(text);
         let count = found.len();
         if count == 0 {
+            let inner = self.read_inner()?;
+            if inner.closed {
+                return Err(closed_vault());
+            }
             return Ok(0);
         }
 
         let now_ns = self.now_ns();
-        let mut sessions = self.write_sessions()?;
-        let state = self.get_or_create_session_mut(&mut sessions, session, now_ns)?;
+        let mut inner = self.write_inner()?;
+        if inner.closed {
+            return Err(closed_vault());
+        }
+        let state = self.get_or_create_session_mut(&mut inner.sessions, session, now_ns)?;
         for (_, placeholder) in found {
             self.reserve_in_state(state, &placeholder)?;
         }
@@ -266,18 +287,21 @@ impl<C: Clock> InMemoryVault<C> {
             return Ok(0);
         };
         let now_ns = self.now_ns();
-        let mut sessions = self.write_sessions()?;
-        let before = sessions.len();
-        sessions.retain(|_, state| !state.is_expired(Some(ttl), now_ns));
-        Ok(before - sessions.len())
+        let mut inner = self.write_inner()?;
+        let before = inner.sessions.len();
+        inner
+            .sessions
+            .retain(|_, state| !state.is_expired(Some(ttl), now_ns));
+        Ok(before - inner.sessions.len())
     }
 
     /// Returns the number of currently active (non-expired) sessions.
     pub fn active_sessions(&self) -> Result<usize, VaultError> {
         let now_ns = self.now_ns();
         let ttl = self.config.session_ttl;
-        let sessions = self.read_sessions()?;
-        Ok(sessions
+        let inner = self.read_inner()?;
+        Ok(inner
+            .sessions
             .values()
             .filter(|state| !state.is_expired(ttl, now_ns))
             .count())
@@ -287,8 +311,9 @@ impl<C: Clock> InMemoryVault<C> {
     pub fn session_entry_count(&self, session: &SessionId) -> Result<usize, VaultError> {
         let now_ns = self.now_ns();
         let ttl = self.config.session_ttl;
-        let sessions = self.read_sessions()?;
-        Ok(sessions
+        let inner = self.read_inner()?;
+        Ok(inner
+            .sessions
             .get(session)
             .filter(|state| !state.is_expired(ttl, now_ns))
             .map_or(0, |state| state.entries.len()))
@@ -296,9 +321,39 @@ impl<C: Clock> InMemoryVault<C> {
 
     /// Drops and zeroizes every session immediately.
     pub fn clear_all(&self) -> Result<(), VaultError> {
-        let mut sessions = self.write_sessions()?;
-        sessions.clear();
+        let mut inner = self.write_inner()?;
+        inner.sessions.clear();
         Ok(())
+    }
+
+    /// Permanently seals the vault and zeroizes every session immediately.
+    ///
+    /// Once closed, every subsequent `placeholder_for`, `reserve`, `reserve_in_text`,
+    /// and `resolve` call fails closed with [`VaultError::Internal`], guaranteeing that
+    /// no detached worker can repopulate the vault after proxy shutdown.
+    ///
+    /// Poison-tolerant (matching [`Drop`]): even if a previous panic poisoned the lock,
+    /// the vault is still sealed and every stored plaintext buffer is zeroized.
+    pub fn close_and_clear(&self) -> Result<(), VaultError> {
+        match self.inner.write() {
+            Ok(mut inner) => {
+                inner.closed = true;
+                inner.sessions.clear();
+                Ok(())
+            }
+            Err(poisoned) => {
+                let mut inner = poisoned.into_inner();
+                inner.closed = true;
+                inner.sessions.clear();
+                self.inner.clear_poison();
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `true` after [`Self::close_and_clear`] has permanently sealed the vault.
+    pub fn is_closed(&self) -> Result<bool, VaultError> {
+        Ok(self.read_inner()?.closed)
     }
 
     fn now_ns(&self) -> u64 {
@@ -306,16 +361,12 @@ impl<C: Clock> InMemoryVault<C> {
         u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
 
-    fn read_sessions(
-        &self,
-    ) -> Result<std::sync::RwLockReadGuard<'_, HashMap<SessionId, SessionState>>, VaultError> {
-        self.sessions.read().map_err(|_| poisoned_lock())
+    fn read_inner(&self) -> Result<std::sync::RwLockReadGuard<'_, VaultInner>, VaultError> {
+        self.inner.read().map_err(|_| poisoned_lock())
     }
 
-    fn write_sessions(
-        &self,
-    ) -> Result<std::sync::RwLockWriteGuard<'_, HashMap<SessionId, SessionState>>, VaultError> {
-        self.sessions.write().map_err(|_| poisoned_lock())
+    fn write_inner(&self) -> Result<std::sync::RwLockWriteGuard<'_, VaultInner>, VaultError> {
+        self.inner.write().map_err(|_| poisoned_lock())
     }
 
     fn get_or_create_session_mut<'a>(
@@ -380,8 +431,8 @@ impl<C: Clock> InMemoryVault<C> {
         value: u32,
     ) -> Result<(), VaultError> {
         let now_ns = self.now_ns();
-        let mut sessions = self.write_sessions()?;
-        let state = self.get_or_create_session_mut(&mut sessions, session, now_ns)?;
+        let mut inner = self.write_inner()?;
+        let state = self.get_or_create_session_mut(&mut inner.sessions, session, now_ns)?;
         state.next_index.insert(tag, value);
         Ok(())
     }
@@ -390,10 +441,16 @@ impl<C: Clock> InMemoryVault<C> {
 impl<C: Clock> fmt::Debug for InMemoryVault<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Never expose session contents or plaintext (Invariant 4).
-        let session_count = self.sessions.read().ok().map(|s| s.len());
+        let (closed, session_count) = self
+            .inner
+            .read()
+            .ok()
+            .map(|inner| (Some(inner.closed), Some(inner.sessions.len())))
+            .unwrap_or((None, None));
         f.debug_struct("InMemoryVault")
             .field("config", &self.config)
             .field("clock", &self.clock)
+            .field("closed", &closed)
             .field("session_count", &session_count)
             .finish()
     }
@@ -403,9 +460,16 @@ impl<C: Clock> Drop for InMemoryVault<C> {
     fn drop(&mut self) {
         // Explicitly clear even if a lock was previously poisoned so every
         // `SensitiveString` drops and zeroizes deterministically.
-        match self.sessions.get_mut() {
-            Ok(map) => map.clear(),
-            Err(poisoned) => poisoned.into_inner().clear(),
+        match self.inner.get_mut() {
+            Ok(inner) => {
+                inner.closed = true;
+                inner.sessions.clear();
+            }
+            Err(poisoned) => {
+                let inner = poisoned.into_inner();
+                inner.closed = true;
+                inner.sessions.clear();
+            }
         }
     }
 }
@@ -430,8 +494,11 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
         }
 
         let now_ns = self.now_ns();
-        let mut sessions = self.write_sessions()?;
-        let state = self.get_or_create_session_mut(&mut sessions, session, now_ns)?;
+        let mut inner = self.write_inner()?;
+        if inner.closed {
+            return Err(closed_vault());
+        }
+        let state = self.get_or_create_session_mut(&mut inner.sessions, session, now_ns)?;
 
         let key = (
             registration.entity_type.clone(),
@@ -485,8 +552,11 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
 
     fn reserve(&self, session: &SessionId, placeholder: &Placeholder) -> Result<(), VaultError> {
         let now_ns = self.now_ns();
-        let mut sessions = self.write_sessions()?;
-        let state = self.get_or_create_session_mut(&mut sessions, session, now_ns)?;
+        let mut inner = self.write_inner()?;
+        if inner.closed {
+            return Err(closed_vault());
+        }
+        let state = self.get_or_create_session_mut(&mut inner.sessions, session, now_ns)?;
         self.reserve_in_state(state, placeholder)
     }
 
@@ -498,8 +568,11 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
         let now_ns = self.now_ns();
         let ttl = self.config.session_ttl;
         {
-            let sessions = self.read_sessions()?;
-            let Some(state) = sessions.get(session) else {
+            let inner = self.read_inner()?;
+            if inner.closed {
+                return Err(closed_vault());
+            }
+            let Some(state) = inner.sessions.get(session) else {
                 return Ok(None);
             };
             if !state.is_expired(ttl, now_ns) {
@@ -510,15 +583,19 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
 
         // Session appeared expired under the read lock: upgrade to write lock,
         // re-check, and drop/zeroize if still expired.
-        let mut sessions = self.write_sessions()?;
-        let remove = sessions
+        let mut inner = self.write_inner()?;
+        if inner.closed {
+            return Err(closed_vault());
+        }
+        let remove = inner
+            .sessions
             .get(session)
             .is_some_and(|state| state.is_expired(ttl, now_ns));
         if remove {
-            sessions.remove(session);
+            inner.sessions.remove(session);
             return Ok(None);
         }
-        if let Some(state) = sessions.get(session) {
+        if let Some(state) = inner.sessions.get(session) {
             state.touch(now_ns);
             return Ok(state.entries.get(placeholder).cloned());
         }
@@ -526,8 +603,8 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
     }
 
     fn end_session(&self, session: &SessionId) -> Result<(), VaultError> {
-        let mut sessions = self.write_sessions()?;
-        sessions.remove(session);
+        let mut inner = self.write_inner()?;
+        inner.sessions.remove(session);
         Ok(())
     }
 }
@@ -535,6 +612,12 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
 fn poisoned_lock() -> VaultError {
     VaultError::Internal {
         reason: Cow::Borrowed("vault lock poisoned"),
+    }
+}
+
+fn closed_vault() -> VaultError {
+    VaultError::Internal {
+        reason: Cow::Borrowed("vault is closed"),
     }
 }
 
@@ -954,5 +1037,95 @@ mod tests {
 
         vault.clear_all().unwrap();
         assert_eq!(vault.resolve(&s2, &p2).unwrap(), None);
+    }
+
+    #[test]
+    fn close_and_clear_zeroizes_and_rejects_future_mutations() {
+        let vault = InMemoryVault::new();
+        let s = sid("closing");
+
+        let p = vault
+            .placeholder_for(
+                &s,
+                &Registration {
+                    entity_type: &EntityType::Email,
+                    normalized: "alice@example.test",
+                    surface: "alice@example.test",
+                    reversibility: Reversibility::Reversible,
+                },
+            )
+            .unwrap();
+        assert!(!vault.is_closed().unwrap());
+        assert_eq!(vault.active_sessions().unwrap(), 1);
+
+        vault.close_and_clear().unwrap();
+        assert!(vault.is_closed().unwrap());
+        assert_eq!(vault.active_sessions().unwrap(), 0);
+        assert_eq!(vault.session_entry_count(&s).unwrap(), 0);
+
+        // Every subsequent operation must fail closed and never recreate entries.
+        assert!(matches!(
+            vault.placeholder_for(
+                &s,
+                &Registration {
+                    entity_type: &EntityType::Email,
+                    normalized: "bob@example.test",
+                    surface: "bob@example.test",
+                    reversibility: Reversibility::Reversible,
+                },
+            ),
+            Err(VaultError::Internal { .. })
+        ));
+        assert!(matches!(
+            vault.reserve(&s, &p),
+            Err(VaultError::Internal { .. })
+        ));
+        assert!(matches!(
+            vault.reserve_in_text(&s, "literal <EMAIL_2>"),
+            Err(VaultError::Internal { .. })
+        ));
+        assert!(matches!(
+            vault.resolve(&s, &p),
+            Err(VaultError::Internal { .. })
+        ));
+        assert_eq!(vault.active_sessions().unwrap(), 0);
+        assert_eq!(vault.session_entry_count(&s).unwrap(), 0);
+    }
+
+    #[test]
+    fn close_and_clear_zeroizes_and_seals_even_when_lock_poisoned() {
+        let vault = Arc::new(InMemoryVault::new());
+        let s = sid("poisoned");
+
+        let p = vault
+            .placeholder_for(
+                &s,
+                &Registration {
+                    entity_type: &EntityType::Email,
+                    normalized: "alice@example.test",
+                    surface: "alice@example.test",
+                    reversibility: Reversibility::Reversible,
+                },
+            )
+            .unwrap();
+        assert_eq!(vault.session_entry_count(&s).unwrap(), 1);
+
+        // Deliberately poison the internal RwLock by panicking while holding a write guard.
+        let v_clone = Arc::clone(&vault);
+        let handle = std::thread::spawn(move || {
+            let _guard = v_clone.inner.write().unwrap();
+            panic!("simulated panic while holding vault write lock");
+        });
+        assert!(handle.join().is_err());
+
+        // close_and_clear must recover, seal, and zeroize every session entry.
+        vault.close_and_clear().unwrap();
+        assert!(vault.is_closed().unwrap());
+        assert_eq!(vault.active_sessions().unwrap(), 0);
+        assert_eq!(vault.session_entry_count(&s).unwrap(), 0);
+        assert!(matches!(
+            vault.resolve(&s, &p),
+            Err(VaultError::Internal { .. })
+        ));
     }
 }

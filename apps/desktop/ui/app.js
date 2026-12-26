@@ -122,6 +122,8 @@ const state = {
   draft: null,
   draftScope: null,
   policyLoadSeq: 0,
+  policyEditSeq: 0,
+  policySaveInFlight: false,
   refreshSeq: 0,
   refreshInFlight: false,
   refreshPending: false,
@@ -155,15 +157,8 @@ async function callBackend(cmdObj) {
   return offlinePreviewDispatch(cmdObj);
 }
 
-// Offline static preview mock when opened directly in a browser without Tauri runtime.
-const previewState = {
-  status: "paused",
-  port: 8080,
-  preset: "dev-strict",
-  ner_enabled: true,
-  unacknowledged_blocks: 0,
-  counters: { allowed: 0, redacted: 0, blocked: 0, rehydrated: 0, findings: 0 },
-  draft: {
+function defaultPreviewDraft() {
+  return {
     preset: "dev-strict",
     dictionary: [],
     ner: { enabled: true, code_awareness: true, max_seq_len: 192 },
@@ -178,8 +173,46 @@ const previewState = {
     allowlist_values: {},
     allow_secret_allowlisting: false,
     min_ner_confidence_bp: null
+  };
+}
+
+// Offline static preview mock when opened directly in a browser without Tauri runtime.
+const previewState = {
+  status: "paused",
+  port: 8080,
+  preset: "dev-strict",
+  ner_enabled: true,
+  unacknowledged_blocks: 0,
+  counters: { allowed: 0, redacted: 0, blocked: 0, rehydrated: 0, findings: 0 },
+  drafts: {
+    global: defaultPreviewDraft(),
+    project: defaultPreviewDraft()
   }
 };
+
+function validatePreviewDraft(draft) {
+  const seq = Number(draft && draft.ner && draft.ner.max_seq_len);
+  if (!Number.isInteger(seq) || seq < 16 || seq > 1024) {
+    return { ok: false, error: "NER max_seq_len must be within 16..=1024" };
+  }
+  const dict = Array.isArray(draft && draft.dictionary) ? draft.dictionary : [];
+  for (const term of dict) {
+    if (typeof term !== "string" || !term.trim()) {
+      return { ok: false, error: "invalid tenant dictionary (blank entry)" };
+    }
+  }
+  const uniqueCount = new Set(dict).size;
+  return {
+    ok: true,
+    data: {
+      valid: true,
+      effective_preset: (draft && draft.preset) || "dev-strict",
+      dictionary_count: uniqueCount,
+      ner_enabled: Boolean(draft && draft.ner ? draft.ner.enabled : true),
+      warnings: []
+    }
+  };
+}
 
 function offlinePreviewDispatch(cmd) {
   const snap = () => ({
@@ -255,14 +288,42 @@ function offlinePreviewDispatch(cmd) {
           combined_powershell_script: '$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8080"\n$env:OPENAI_BASE_URL = "http://127.0.0.1:8080/v1"\n$env:NO_PROXY = "127.0.0.1,localhost"\n'
         }
       };
-    case "load_policy_draft":
-      return { ok: true, data: structuredClone(previewState.draft) };
+    case "load_policy_draft": {
+      const scope = cmd.scope === "project" ? "project" : "global";
+      return { ok: true, data: structuredClone(previewState.drafts[scope]) };
+    }
+    case "apply_policy_preset": {
+      const next = structuredClone(cmd.draft || previewState.drafts.global);
+      const prevPreset = next.preset || "dev-strict";
+      const nextPreset = cmd.preset || "dev-strict";
+      next.preset = nextPreset;
+      next.entity_actions = Object.assign({}, next.entity_actions || {});
+      if (prevPreset === "kanzlei-203-stgb" && nextPreset !== "kanzlei-203-stgb" && next.entity_actions.KREDITKARTE === "BLOCK") {
+        delete next.entity_actions.KREDITKARTE;
+      }
+      if (nextPreset === "kanzlei-203-stgb" && !next.entity_actions.KREDITKARTE) {
+        next.entity_actions.KREDITKARTE = "BLOCK";
+      }
+      return { ok: true, data: next };
+    }
     case "validate_policy_draft":
-      return { ok: true, data: { valid: true, effective_preset: cmd.draft.preset, dictionary_count: cmd.draft.dictionary.length, ner_enabled: cmd.draft.ner.enabled, warnings: [] } };
-    case "save_policy_draft":
-      previewState.draft = structuredClone(cmd.draft);
+      return validatePreviewDraft(cmd.draft);
+    case "save_policy_draft": {
+      const check = validatePreviewDraft(cmd.draft);
+      if (!check.ok) return check;
+      const scope = cmd.scope === "project" ? "project" : "global";
+      previewState.drafts[scope] = structuredClone(cmd.draft);
       previewState.preset = cmd.draft.preset;
-      return { ok: true, data: { saved_scope: cmd.scope, dictionary_count: cmd.draft.dictionary.length, reloaded: false, snapshot: snap() } };
+      return {
+        ok: true,
+        data: {
+          saved_scope: scope,
+          dictionary_count: check.data.dictionary_count,
+          reloaded: false,
+          snapshot: snap()
+        }
+      };
+    }
     case "verify_audit":
       return { ok: true, data: { ok: true, record_count: 0, head_hash: "0".repeat(64), redacted: 0, blocked: 0, rehydrated: 0, allowed: 0 } };
     case "export_audit":
@@ -425,9 +486,12 @@ function renderDictionaryList() {
     span.textContent = term;
     const rm = document.createElement("button");
     rm.type = "button";
+    rm.className = "dict-remove";
     rm.textContent = "×";
     rm.setAttribute("aria-label", "Remove");
     rm.addEventListener("click", () => {
+      if (!isPolicyDraftReady()) return;
+      state.policyEditSeq += 1;
       state.draft.dictionary.splice(idx, 1);
       renderDictionaryList();
     });
@@ -451,13 +515,15 @@ function populatePolicyForm(draft) {
 
 function collectPolicyDraft() {
   const base = state.draft ? structuredClone(state.draft) : {};
+  const seqRaw = document.getElementById("policy-ner-seq").value.trim();
+  const seqNum = seqRaw === "" ? 192 : Number(seqRaw);
   base.preset = document.getElementById("policy-preset").value;
   base.default_secret_action = document.getElementById("policy-secret-action").value;
   base.default_pii_action = document.getElementById("policy-pii-action").value;
   base.ner = Object.assign({}, base.ner || {}, {
     enabled: document.getElementById("policy-ner-enabled").checked,
     code_awareness: document.getElementById("policy-code-awareness").checked,
-    max_seq_len: Number(document.getElementById("policy-ner-seq").value) || 192
+    max_seq_len: Number.isFinite(seqNum) ? seqNum : 192
   });
   base.allowlist_private_ips = document.getElementById("policy-private-ips").checked;
   base.allowlist_tech_terms = document.getElementById("policy-tech-terms").checked;
@@ -500,19 +566,109 @@ async function scheduleRefresh() {
   }
 }
 
-async function loadPolicyScope() {
+const POLICY_EDIT_CONTROL_IDS = [
+  "policy-preset",
+  "policy-secret-action",
+  "policy-pii-action",
+  "policy-ner-seq",
+  "policy-ner-enabled",
+  "policy-code-awareness",
+  "policy-private-ips",
+  "policy-tech-terms",
+  "dict-new-term",
+  "btn-dict-add",
+  "btn-policy-validate",
+  "btn-policy-save"
+];
+
+function isPolicyDraftReady() {
+  const scopeEl = document.getElementById("policy-scope");
+  return Boolean(state.draft && scopeEl && state.draftScope === scopeEl.value);
+}
+
+function setPolicyControlsDisabled(disabled) {
+  for (const id of POLICY_EDIT_CONTROL_IDS) {
+    const el = document.getElementById(id);
+    if (el) el.disabled = disabled;
+  }
+  document.querySelectorAll("#dict-list .dict-remove").forEach((btn) => {
+    btn.disabled = disabled;
+  });
+}
+
+async function loadPolicyScope(preserveFeedback = false) {
   const scope = document.getElementById("policy-scope").value;
+  const previousDraftScope = state.draftScope;
+  const isSameScopeRefresh = preserveFeedback && previousDraftScope === scope && state.draft !== null;
   const seq = ++state.policyLoadSeq;
-  state.draftScope = null;
-  const res = await callBackend({ cmd: "load_policy_draft", scope });
+  const editSeq = ++state.policyEditSeq;
+  if (!isSameScopeRefresh) {
+    state.draftScope = null;
+  }
+  setPolicyControlsDisabled(true);
+  let res;
+  try {
+    res = await callBackend({ cmd: "load_policy_draft", scope });
+  } catch (err) {
+    res = { ok: false, error: String(err && err.message ? err.message : err) };
+  }
   if (seq !== state.policyLoadSeq) return;
+  if (editSeq !== state.policyEditSeq) {
+    // Same-scope edits arrived while a post-save refresh was pending: keep the user's
+    // active draft savable and re-enable controls without overwriting their edits.
+    if (isSameScopeRefresh && document.getElementById("policy-scope").value === scope) {
+      state.draftScope = scope;
+      setPolicyControlsDisabled(false);
+    }
+    return;
+  }
   const fb = document.getElementById("policy-feedback");
   if (res.ok) {
     state.draftScope = scope;
     populatePolicyForm(res.data);
-    fb.textContent = "";
+    setPolicyControlsDisabled(false);
+    if (!preserveFeedback) {
+      fb.textContent = "";
+    }
   } else {
+    state.draftScope = null;
     fb.textContent = res.error || "Error loading policy";
+  }
+}
+
+async function handlePresetChange() {
+  const scope = document.getElementById("policy-scope").value;
+  if (!state.draft || state.draftScope !== scope) {
+    // No ready draft for this scope; ignore stale/premature event without clobbering a pending load.
+    return;
+  }
+  const prevPreset = state.draft.preset || "dev-strict";
+  const nextPreset = document.getElementById("policy-preset").value;
+  const seq = ++state.policyLoadSeq;
+  const editSeq = ++state.policyEditSeq;
+  const currentDraft = collectPolicyDraft();
+  // Keep previous preset on the draft sent to backend so it reconciles from the prior preset.
+  currentDraft.preset = prevPreset;
+  setPolicyControlsDisabled(true);
+  let res;
+  try {
+    res = await callBackend({
+      cmd: "apply_policy_preset",
+      draft: currentDraft,
+      preset: nextPreset
+    });
+  } catch (err) {
+    res = { ok: false, error: String(err && err.message ? err.message : err) };
+  }
+  if (seq !== state.policyLoadSeq) return;
+  setPolicyControlsDisabled(false);
+  if (editSeq !== state.policyEditSeq) return;
+  if (res.ok) {
+    populatePolicyForm(res.data);
+  } else {
+    document.getElementById("policy-preset").value = prevPreset;
+    const fb = document.getElementById("policy-feedback");
+    if (fb) fb.textContent = `FAIL-CLOSED: ${res.error || "Error switching preset"}`;
   }
 }
 
@@ -542,7 +698,7 @@ function bindEvents() {
         p.classList.toggle("active", p.id === `panel-${target}`);
       });
       if (target === "setup") await refreshSetup();
-      if (target === "policy") await loadPolicyScope();
+      if (target === "policy" && !state.policySaveInFlight) await loadPolicyScope();
       if (target === "audit") await refreshAudit();
     });
   });
@@ -589,7 +745,34 @@ function bindEvents() {
 
   document.getElementById("btn-refresh-feed").addEventListener("click", scheduleRefresh);
   document.getElementById("btn-run-doctor").addEventListener("click", refreshSetup);
-  document.getElementById("policy-scope").addEventListener("change", loadPolicyScope);
+  document.getElementById("policy-scope").addEventListener("change", () => {
+    if (state.policySaveInFlight) return;
+    void loadPolicyScope(false);
+  });
+  document.getElementById("policy-preset").addEventListener("change", () => {
+    void handlePresetChange();
+  });
+  for (const fieldId of [
+    "policy-secret-action",
+    "policy-pii-action",
+    "policy-ner-seq",
+    "policy-ner-enabled",
+    "policy-code-awareness",
+    "policy-private-ips",
+    "policy-tech-terms"
+  ]) {
+    const el = document.getElementById(fieldId);
+    if (el) {
+      el.addEventListener("change", () => {
+        if (!isPolicyDraftReady()) return;
+        state.policyEditSeq += 1;
+      });
+      el.addEventListener("input", () => {
+        if (!isPolicyDraftReady()) return;
+        state.policyEditSeq += 1;
+      });
+    }
+  }
 
   document.getElementById("btn-copy-posix").addEventListener("click", () => {
     const text = document.getElementById("combined-posix").textContent;
@@ -603,8 +786,9 @@ function bindEvents() {
   document.getElementById("btn-dict-add").addEventListener("click", () => {
     const input = document.getElementById("dict-new-term");
     const term = input.value;
-    if (!term || !term.trim() || !state.draft) return;
+    if (!term || !term.trim() || !isPolicyDraftReady()) return;
     if (!state.draft.dictionary.includes(term)) {
+      state.policyEditSeq += 1;
       state.draft.dictionary.push(term);
       renderDictionaryList();
     }
@@ -613,7 +797,15 @@ function bindEvents() {
 
   document.getElementById("btn-policy-validate").addEventListener("click", async () => {
     const fb = document.getElementById("policy-feedback");
+    const scope = document.getElementById("policy-scope").value;
+    if (state.draftScope !== scope) {
+      fb.textContent = "FAIL-CLOSED: policy scope still loading";
+      return;
+    }
+    const reqLoadSeq = state.policyLoadSeq;
+    const reqEditSeq = state.policyEditSeq;
     const res = await callBackend({ cmd: "validate_policy_draft", draft: collectPolicyDraft() });
+    if (reqLoadSeq !== state.policyLoadSeq || reqEditSeq !== state.policyEditSeq) return;
     if (res.ok) {
       const warn = res.data.warnings && res.data.warnings.length ? ` (${res.data.warnings.join("; ")})` : "";
       fb.textContent = `OK — preset=${res.data.effective_preset}, dictionary=${res.data.dictionary_count}${warn}`;
@@ -625,21 +817,54 @@ function bindEvents() {
   document.getElementById("btn-policy-save").addEventListener("click", async () => {
     const fb = document.getElementById("policy-feedback");
     const scope = document.getElementById("policy-scope").value;
+    if (state.policySaveInFlight) {
+      return;
+    }
     if (state.draftScope !== scope) {
       fb.textContent = "FAIL-CLOSED: policy scope still loading";
       return;
     }
-    const res = await callBackend({
-      cmd: "save_policy_draft",
-      scope,
-      draft: collectPolicyDraft(),
-      reload_if_active: true
-    });
-    if (res.ok) {
-      renderSnapshot(res.data.snapshot);
-      fb.textContent = `Saved (${res.data.saved_scope}, dictionary=${res.data.dictionary_count}, reloaded=${res.data.reloaded})`;
-    } else {
-      fb.textContent = `FAIL-CLOSED: ${res.error}`;
+    state.policySaveInFlight = true;
+    const scopeEl = document.getElementById("policy-scope");
+    if (scopeEl) scopeEl.disabled = true;
+    const saveEditSeq = state.policyEditSeq;
+    const saveLoadSeq = state.policyLoadSeq;
+    let triggeredReload = false;
+    setPolicyControlsDisabled(true);
+    try {
+      const res = await callBackend({
+        cmd: "save_policy_draft",
+        scope,
+        draft: collectPolicyDraft(),
+        reload_if_active: true
+      });
+      if (res.ok) {
+        renderSnapshot(res.data.snapshot);
+        if (
+          state.policyEditSeq === saveEditSeq &&
+          state.policyLoadSeq === saveLoadSeq &&
+          document.getElementById("policy-scope").value === scope
+        ) {
+          fb.textContent = `Saved (${res.data.saved_scope}, dictionary=${res.data.dictionary_count}, reloaded=${res.data.reloaded})`;
+          triggeredReload = true;
+          await loadPolicyScope(true);
+        }
+      } else if (
+        state.policyEditSeq === saveEditSeq &&
+        state.policyLoadSeq === saveLoadSeq
+      ) {
+        fb.textContent = `FAIL-CLOSED: ${res.error}`;
+      }
+    } finally {
+      state.policySaveInFlight = false;
+      if (scopeEl) scopeEl.disabled = false;
+      if (
+        !triggeredReload &&
+        state.policyLoadSeq === saveLoadSeq &&
+        state.draftScope === document.getElementById("policy-scope").value
+      ) {
+        setPolicyControlsDisabled(false);
+      }
     }
   });
 

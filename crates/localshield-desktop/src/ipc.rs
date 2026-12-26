@@ -3,6 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use localshield_vault::PolicyPreset;
 use serde::{Deserialize, Serialize};
 
 use crate::audit_bridge::AuditExportRequest;
@@ -42,6 +43,14 @@ pub enum DesktopCommand {
     LoadPolicyDraft {
         /// Target policy file (`global` or `project`).
         scope: PolicyScope,
+    },
+    /// Rebuilds preset-derived policy fields on `draft` for `preset` while preserving
+    /// dictionary entries, NER settings, and independent user customizations.
+    ApplyPolicyPreset {
+        /// Current policy draft.
+        draft: PolicyDraft,
+        /// Newly selected built-in preset.
+        preset: PolicyPreset,
     },
     /// Validates a policy draft without writing to disk.
     ValidatePolicyDraft {
@@ -91,6 +100,11 @@ impl fmt::Debug for DesktopCommand {
             Self::LoadPolicyDraft { scope } => f
                 .debug_struct("DesktopCommand::LoadPolicyDraft")
                 .field("scope", scope)
+                .finish(),
+            Self::ApplyPolicyPreset { draft, preset } => f
+                .debug_struct("DesktopCommand::ApplyPolicyPreset")
+                .field("draft", draft)
+                .field("preset", preset)
                 .finish(),
             Self::ValidatePolicyDraft { draft } => f
                 .debug_struct("DesktopCommand::ValidatePolicyDraft")
@@ -183,6 +197,9 @@ pub async fn dispatch(controller: &DesktopController, command: DesktopCommand) -
             Ok(draft) => DesktopResponse::ok_value(draft),
             Err(err) => DesktopResponse::err(err),
         },
+        DesktopCommand::ApplyPolicyPreset { draft, preset } => {
+            DesktopResponse::ok_value(controller.apply_policy_preset(draft, preset))
+        }
         DesktopCommand::ValidatePolicyDraft { draft } => {
             match controller.validate_policy_draft(&draft) {
                 Ok(res) => DesktopResponse::ok_value(res),
