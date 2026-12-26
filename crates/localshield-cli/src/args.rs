@@ -341,9 +341,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
         "-h" | "--help" | "help" => Ok(Command::Help(main_help())),
         "-V" | "--version" => Ok(Command::Version),
         "policy" if rest == ["pull"] => Ok(Command::PolicyPull),
-        "policy" if matches!(rest, [flag] if flag == "-h" || flag == "--help") => Ok(Command::Help(
-            "Usage: localshield policy pull\nLoad team/trust.toml from the global config directory and activate a signed policy.\n".into(),
-        )),
+        "policy"
+            if matches!(rest, [flag] if flag == "-h" || flag == "--help")
+                || matches!(rest, [sub, flag] if sub == "pull" && (flag == "-h" || flag == "--help")) =>
+        {
+            Ok(Command::Help(
+                "Usage: localshield policy pull\nLoad team/trust.toml from the global config directory and activate a signed policy.\n".into(),
+            ))
+        }
         "policy" => Err("expected: localshield policy pull".into()),
         "start" => parse_start(rest),
         "scan" => parse_scan(rest),

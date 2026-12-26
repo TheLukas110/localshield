@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parent
 BUNDLE = ROOT / "target/release/bundle"
@@ -56,13 +58,18 @@ def run(*args, env=None):
 def sign_and_verify(platform, path):
     if platform == "linux":
         signature = path.with_suffix(path.suffix + ".asc")
-        run("gpg", "--batch", "--yes", "--local-user", required("GPG_FINGERPRINT"),
+        fingerprint = required("GPG_FINGERPRINT")
+        run("gpg", "--batch", "--yes", "--local-user", fingerprint,
             "--armor", "--detach-sign", "--output", signature, path)
-        run("gpg", "--batch", "--verify", signature, path)
+        run("gpg", "--batch", "--assert-signer", fingerprint, "--verify", signature, path)
     elif platform == "darwin":
-        run("codesign", "--verify", "--deep", "--strict", BUNDLE / "macos/localshield.app")
-        run("codesign", "--force", "--timestamp", "--sign", required("APPLE_SIGNING_IDENTITY"), path)
-        run("codesign", "--verify", "--strict", path)
+        identity = required("APPLE_SIGNING_IDENTITY")
+        requirement = 'anchor apple generic and certificate leaf[subject.CN] = ' + json.dumps(
+            identity, ensure_ascii=False)
+        run("codesign", "--verify", "--deep", "--strict", "-R", requirement,
+            BUNDLE / "macos/localshield.app")
+        run("codesign", "--force", "--timestamp", "--sign", identity, path)
+        run("codesign", "--verify", "--strict", "-R", requirement, path)
         run("xcrun", "notarytool", "submit", path, "--keychain-profile",
             required("NOTARY_PROFILE"), "--wait")
         run("xcrun", "stapler", "staple", path)
@@ -77,8 +84,8 @@ def sign_and_verify(platform, path):
 
 
 def artifacts(formats):
-    return {path: path.stat().st_mtime_ns for folder, pattern in formats.items()
-            for path in (BUNDLE / folder).glob(pattern) if path.is_file()}
+    return {path: path.lstat() for folder, pattern in formats.items()
+            for path in (BUNDLE / folder).glob(pattern)}
 
 
 def build(platform, signed):
@@ -94,11 +101,18 @@ def build(platform, signed):
     before = artifacts(formats)
     print("Building native installers...", flush=True)
     env = dict(os.environ, CARGO_TARGET_DIR=str(ROOT / "target"))
+    # Allow for filesystem timestamps rounded down to whole seconds.
+    started = int(time.time())
     run(*command, "build", "--ci", *options, "--", "--locked", env=env)
-    fresh = [p for p, stamp in artifacts(formats).items() if before.get(p) != stamp]
+    fresh = artifacts(formats)
     for folder in formats:
-        if not any(p.parent.name == folder and p.stat().st_size for p in fresh):
+        if not any(path.parent.name == folder for path in fresh):
             raise ValueError(f"Missing fresh {folder} installer")
+    for path, info in fresh.items():
+        if (not stat.S_ISREG(info.st_mode) or not info.st_size
+                or info.st_mtime < started
+                or (path in before and info.st_mtime_ns <= before[path].st_mtime_ns)):
+            raise ValueError(f"Missing fresh non-empty {path.parent.name} installer")
     if signed:
         for path in fresh:
             sign_and_verify(platform, path)
@@ -106,7 +120,7 @@ def build(platform, signed):
         print(path.relative_to(ROOT))
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sign", action="store_true", help="Require signing and verification")
     args = parser.parse_args()
@@ -114,9 +128,13 @@ if __name__ == "__main__":
         sys.exit("Unsupported host")
     try:
         build(sys.platform, args.sign)
-    except ValueError as error:
-        sys.exit(str(error))
+    except ValueError:
+        sys.exit("Invalid signing configuration or installer. Do not distribute any output.")
     except subprocess.CalledProcessError as error:
-        sys.exit(f"{Path(error.cmd[0]).name} failed ({error.returncode}). Do not distribute any output.")
+        sys.exit(f"Packaging command failed ({error.returncode}). Do not distribute any output.")
     except OSError:
         sys.exit("Check native tools and file permissions. Do not distribute any output.")
+
+
+if __name__ == "__main__":
+    main()

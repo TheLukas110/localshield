@@ -1785,8 +1785,10 @@ name = "localshield-audit"
 version = "0.1.0"
 dependencies = [
  "localshield-core",
+ "ring",
  "serde",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]
@@ -1912,6 +1914,8 @@ version = "0.1.0"
 dependencies = [
  "localshield-core",
  "serde",
+ "thiserror 2.0.24",
+ "zeroize",
 ]
 
 [[package]]

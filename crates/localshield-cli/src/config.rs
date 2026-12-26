@@ -166,7 +166,7 @@ fn global_path() -> Option<PathBuf> {
                 .or_else(|| non_empty("USERPROFILE"))
                 .map(|p| p.join(".config"))
         })
-        .map(|p| p.join("localshield/policy.toml"))
+        .map(|p| p.join("localshield").join("policy.toml"))
 }
 
 fn resolve_relative_to(base_dir: Option<&Path>, candidate: PathBuf) -> PathBuf {

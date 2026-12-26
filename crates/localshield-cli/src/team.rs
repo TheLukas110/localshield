@@ -122,18 +122,51 @@ impl Detector for Expiry {
     }
 }
 
+fn open_regular(path: &Path) -> Result<File> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| IO_ERROR)?;
+        Ok(File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        File::open(path).map_err(|_| IO_ERROR)
+    }
+}
+
+#[cfg(unix)]
+fn open_dir(dir: &Path) -> Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| IO_ERROR)?;
+    Ok(File::from(fd))
+}
+
 fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     let meta = fs::symlink_metadata(path).map_err(|_| IO_ERROR)?;
     if !meta.is_file() || meta.len() > limit {
         return Err(IO_ERROR);
     }
-    let mut bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-    File::open(path)
-        .map_err(|_| IO_ERROR)?
-        .take(limit + 1)
+    let file = open_regular(path)?;
+    let open_meta = file.metadata().map_err(|_| IO_ERROR)?;
+    if !open_meta.is_file() || open_meta.len() > limit {
+        return Err(IO_ERROR);
+    }
+    let mut bytes = Zeroizing::new(Vec::with_capacity(open_meta.len() as usize));
+    file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| IO_ERROR)?;
-    if bytes.len() as u64 != meta.len() {
+    if bytes.len() as u64 != open_meta.len() {
         return Err(IO_ERROR);
     }
     Ok(bytes)
@@ -159,7 +192,10 @@ impl Cursor {
     fn read(dir: &Path) -> Result<Self> {
         let bytes = read(&dir.join("current"), 128)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| IO_ERROR)?;
-        let line = text.strip_suffix('\n').unwrap_or(text);
+        let line = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
         if line == "0" {
             for slot in ["a", "b"] {
                 if !matches!(fs::symlink_metadata(dir.join(slot)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
@@ -189,6 +225,13 @@ impl Cursor {
             slot,
             digest: digest.into(),
         })
+    }
+    fn verify_high_water(&self, dir: &Path, trust: &Trust) -> Result<()> {
+        // An expired or superseded policy still authenticates its high-water mark.
+        if self.version != 0 && trust.authenticate(&self.active(dir)?)?.0 != self.version {
+            return Err(INVALID);
+        }
+        Ok(())
     }
 }
 
@@ -231,9 +274,7 @@ fn create(path: &Path) -> Result<File> {
 
 fn sync_dir(dir: &Path) -> Result<()> {
     #[cfg(unix)]
-    File::open(dir)
-        .and_then(|f| f.sync_all())
-        .map_err(|_| IO_ERROR)?;
+    open_dir(dir)?.sync_all().map_err(|_| IO_ERROR)?;
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -242,7 +283,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
 // Keep the handle alive until after the commit. The OS releases it even on a crash.
 #[cfg(unix)]
 fn lock(dir: &Path) -> Result<File> {
-    let file = File::open(dir).map_err(|_| IO_ERROR)?;
+    let file = open_dir(dir)?;
     rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive)
         .map_err(|_| "team policy update lock unavailable")?;
     Ok(file)
@@ -275,11 +316,18 @@ fn clear_staging(path: &Path) -> Result<()> {
 
 fn replace(staging: &Path, target: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = create(staging)?;
-    file.write_all(bytes)
+    let write_res = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|_| IO_ERROR)?;
-    drop(file);
-    fs::rename(staging, target).map_err(|_| IO_ERROR)
+        .and_then(|()| {
+            drop(file);
+            fs::rename(staging, target)
+        });
+    if write_res.is_err() {
+        let _ = fs::remove_file(staging);
+        return Err(IO_ERROR);
+    }
+    Ok(())
 }
 
 fn install(dir: &Path, bytes: &[u8]) -> Result<u64> {
@@ -287,10 +335,7 @@ fn install(dir: &Path, bytes: &[u8]) -> Result<u64> {
     // Re-read trust and version data under the lock after a potentially slow fetch.
     let trust = Trust::read(dir)?;
     let current = Cursor::read(dir)?;
-    // An expired or superseded policy still authenticates its high-water mark.
-    if current.version != 0 && trust.authenticate(&current.active(dir)?)?.0 != current.version {
-        return Err(INVALID);
-    }
+    current.verify_high_water(dir, &trust)?;
     let (version, _) = trust.verify(bytes)?;
     if version <= current.version {
         return Err("team policy replay or rollback rejected");
@@ -301,10 +346,17 @@ fn install(dir: &Path, bytes: &[u8]) -> Result<u64> {
     let pending = dir.join("pending");
     clear_staging(&pending)?;
     clear_staging(&incoming)?;
-    replace(&incoming, &dir.join(slot), bytes)?;
+    let slot_path = dir.join(slot);
+    replace(&incoming, &slot_path, bytes)?;
     sync_dir(dir)?;
     let cursor = format!("{version} {slot} {}\n", sha256_hex(bytes));
-    replace(&pending, &dir.join("current"), cursor.as_bytes())?;
+    if let Err(err) = replace(&pending, &dir.join("current"), cursor.as_bytes()) {
+        if current.version == 0 {
+            let _ = fs::remove_file(&slot_path);
+            let _ = sync_dir(dir);
+        }
+        return Err(err);
+    }
     sync_dir(dir).map_err(|_| "team policy activated but durability unconfirmed")?;
     Ok(version)
 }
@@ -313,6 +365,9 @@ async fn pull() -> Result<u64> {
     let path = config::default_global_policy_path().ok_or(TRUST)?;
     let dir = directory(&path)?.ok_or(TRUST)?;
     let trust = Trust::read(&dir)?;
+    // Fail closed locally before any network or Git access when state is missing or damaged.
+    let current = Cursor::read(&dir)?;
+    current.verify_high_water(&dir, &trust)?;
     let bytes = tokio::time::timeout(Duration::from_secs(15), trust.source.fetch())
         .await
         .map_err(|_| "team policy pull timed out")??;
@@ -383,5 +438,35 @@ mod tests {
                 .is_err()
         );
         server.abort();
+    }
+
+    #[test]
+    fn replace_removes_staging_on_failure_and_open_regular_rejects_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("localshield-team-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let staging = dir.join("incoming");
+        let obstructed_target = dir.join("b");
+        fs::create_dir(&obstructed_target).unwrap();
+        assert!(replace(&staging, &obstructed_target, b"synthetic").is_err());
+        assert!(!staging.exists());
+
+        #[cfg(unix)]
+        {
+            let real = dir.join("real");
+            let link = dir.join("link");
+            fs::write(&real, b"0\n").unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(open_regular(&link).is_err());
+            assert!(read(&link, 128).is_err());
+
+            let dir_link = dir.join("dir_link");
+            std::os::unix::fs::symlink(&obstructed_target, &dir_link).unwrap();
+            assert!(open_dir(&dir_link).is_err());
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

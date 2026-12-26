@@ -35,10 +35,21 @@ impl Team {
     }
 
     fn git(&self, args: &[&str]) {
-        let output = Command::new("git")
+        let mut command = Command::new("git");
+        command
             .current_dir(&self.fixture.0)
             // A caller's Git hooks may already have exported GIT_DIR or GIT_INDEX_FILE.
-            .env_clear()
+            .env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
+        #[cfg(windows)]
+        for var in ["SystemRoot", "WINDIR"] {
+            if let Some(value) = std::env::var_os(var) {
+                command.env(var, value);
+            }
+        }
+        let output = command
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.fixture.0.join("empty.gitconfig"))
             .args([
@@ -452,4 +463,143 @@ fn abandoned_staging_files_do_not_block_the_next_verified_update() {
     team.publish(&team.signed(3, FUTURE, "preset='dach-kmu-dsgvo'"));
     team.pull(0);
     assert_eq!(team.load().unwrap().preset, PolicyPreset::DachKmuDsgvo);
+}
+
+#[test]
+fn policy_pull_help_flag_prints_usage() {
+    for args in [
+        &["policy", "--help"][..],
+        &["policy", "-h"][..],
+        &["policy", "pull", "--help"][..],
+        &["policy", "pull", "-h"][..],
+    ] {
+        let output = Command::new(BIN).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "failed for {args:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("localshield policy pull"),
+            "missing usage for {args:?}"
+        );
+    }
+}
+
+#[test]
+fn crlf_bootstrap_cursor_and_clean_staging_on_failure() {
+    let team = Team::new("team-crlf-staging");
+    // Windows enrollment (`echo 0 > team\current` / PowerShell `Set-Content`) writes CRLF.
+    fs::write(team.dir.join("current"), "0\r\n").unwrap();
+    team.publish(&team.signed(2, FUTURE, VALID));
+    team.pull(0);
+    assert_eq!(team.load().unwrap().preset, PolicyPreset::DevStrict);
+
+    // An obstructed target slot must fail cleanly without leaving an orphaned `incoming` file.
+    team.publish(&team.signed(3, FUTURE, "preset='dach-kmu-dsgvo'"));
+    fs::create_dir(team.dir.join("b")).unwrap();
+    team.pull(2);
+    assert!(!team.dir.join("incoming").exists());
+    assert!(!team.dir.join("pending").exists());
+    fs::remove_dir(team.dir.join("b")).unwrap();
+    team.pull(0);
+    assert_eq!(team.load().unwrap().preset, PolicyPreset::DachKmuDsgvo);
+}
+
+#[test]
+fn broken_cursor_fails_locally_before_any_https_connection() {
+    let team = Team::new("team-preflight");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let path = team.dir.join("trust.toml");
+    let trust = fs::read_to_string(&path).unwrap();
+    let (header, _) = trust.split_once("[source]").unwrap();
+    fs::write(
+        &path,
+        format!("{header}[source]\nhttps = 'https://{addr}/team.bundle'\n"),
+    )
+    .unwrap();
+
+    // Remove or corrupt `current`: pull must fail locally with zero TCP connections.
+    for broken in [
+        None,
+        Some("corrupt\n"),
+        Some("9 a 0000000000000000000000000000000000000000000000000000000000000000\n"),
+    ] {
+        match broken {
+            None => fs::remove_file(team.dir.join("current")).unwrap(),
+            Some(text) => fs::write(team.dir.join("current"), text).unwrap(),
+        }
+        team.pull(2);
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn git_source_honors_path_allows_admin_owned_mirror_and_strips_git_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let team = Team::new("team-git-env");
+    team.publish(&team.signed(2, FUTURE, VALID));
+
+    let real_git = std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("git"))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/git"));
+
+    let bin_dir = team.fixture.0.join("custom-bin");
+    fs::create_dir(&bin_dir).unwrap();
+    let argv_log = team.fixture.0.join("git-argv.log");
+    let env_log = team.fixture.0.join("git-env.log");
+    let wrapper = bin_dir.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n/usr/bin/env > '{}'\nexec '{}' \"$@\"\n",
+            argv_log.display(),
+            env_log.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let output = team
+        .fixture
+        .command()
+        .env("PATH", &bin_dir)
+        .env("GIT_DIR", team.fixture.0.join("unrelated.git"))
+        .env("GIT_CONFIG_PARAMETERS", "'core.pager=false'")
+        .args(["policy", "pull"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    assert!(argv_log.exists(), "git wrapper on custom PATH was not used");
+
+    let recorded_args = fs::read_to_string(&argv_log).unwrap();
+    assert!(
+        recorded_args.lines().any(|line| line == "safe.directory=*"),
+        "expected safe.directory=* for admin-owned mirrors, got:\n{recorded_args}"
+    );
+    assert!(
+        recorded_args
+            .lines()
+            .any(|line| line == "--no-replace-objects")
+    );
+    assert!(
+        recorded_args
+            .lines()
+            .any(|line| line == "core.fsmonitor=false")
+    );
+
+    let recorded_env = fs::read_to_string(&env_log).unwrap();
+    assert!(!recorded_env.contains("GIT_DIR="));
+    assert!(!recorded_env.contains("GIT_CONFIG_PARAMETERS="));
+    assert!(recorded_env.contains("GIT_CONFIG_NOSYSTEM=1"));
+    assert!(recorded_env.contains("GIT_NO_LAZY_FETCH=1"));
+    assert!(recorded_env.contains("GIT_ALLOW_PROTOCOL="));
 }

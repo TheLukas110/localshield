@@ -36,9 +36,21 @@ impl Source {
             }
             Self::GitDir(dir) => {
                 // Read a committed blob from an administrator-maintained mirror, never
-                // the worktree. Disable lazy network fetches, replacements and helpers.
-                let mut child = Command::new("git")
-                    .env_clear()
+                // the worktree. Disable lazy network fetches, replacements and helpers,
+                // while preserving executable lookup (`PATH` / Windows system roots) and
+                // permitting admin-owned mirror directories on Git >= 2.35.2.
+                let mut command = Command::new("git");
+                command.env_clear();
+                if let Some(path) = std::env::var_os("PATH") {
+                    command.env("PATH", path);
+                }
+                #[cfg(windows)]
+                for var in ["SystemRoot", "WINDIR"] {
+                    if let Some(value) = std::env::var_os(var) {
+                        command.env(var, value);
+                    }
+                }
+                let mut child = command
                     .env("GIT_CONFIG_NOSYSTEM", "1")
                     .env(
                         "GIT_CONFIG_GLOBAL",
@@ -47,10 +59,13 @@ impl Source {
                     .env("GIT_TERMINAL_PROMPT", "0")
                     .env("GIT_NO_LAZY_FETCH", "1")
                     .env("GIT_ALLOW_PROTOCOL", "")
+                    .arg("--no-pager")
                     .arg("--git-dir")
                     .arg(dir)
                     .args([
                         "--no-replace-objects",
+                        "-c",
+                        "safe.directory=*",
                         "-c",
                         "core.fsmonitor=false",
                         "cat-file",
@@ -72,9 +87,11 @@ impl Source {
                     .read_to_end(&mut bytes)
                     .await
                     .map_err(|_| FETCH)?;
-                if bytes.len() as u64 > MAX_BUNDLE
-                    || !child.wait().await.map_err(|_| FETCH)?.success()
-                {
+                if bytes.len() as u64 > MAX_BUNDLE {
+                    let _ = child.kill().await;
+                    return Err(FETCH);
+                }
+                if !child.wait().await.map_err(|_| FETCH)?.success() {
                     return Err(FETCH);
                 }
                 Ok(bytes)
@@ -88,6 +105,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .https_only(true)
         .no_proxy()
         .redirect(redirect::Policy::none())
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(14))
 }
