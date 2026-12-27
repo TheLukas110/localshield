@@ -216,9 +216,22 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | CLI, HTTP, MCP, Audit, Desktop und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
 | Repository-Bereinigung | DONE | 12 interne Berichte und Prüfprotokolle entfernt |
+| Proxy-Praxistest | DONE | Synthetisches Passwort erneut in Tool-Ausgabe sichtbar |
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-27 · Codex · `.env` auf Platzhalter geprüft: keiner gefunden; Klartextwerte nicht ausgegeben.
+
+- 2026-12-27 · Codex · Secret-Variablen in `.env` und `.beispiel.env` lokal verglichen: gemeinsame Werte identisch; Klartext nicht ausgegeben.
+
+- 2026-12-27 · Codex · Auf ausdrücklichen Wunsch vier Zeichen des synthetischen Testwerts aus `.beispiel.env` ausgegeben; `.env` nicht gelesen.
+
+- 2026-12-27 · Codex · .beispiel.env geprüft; synthetischen Testwert gelesen, nicht ausgegeben. Keine weiteren Änderungen.
+
+- 2026-12-27 · Codex · Lesetest wiederholt. Nur HANDOFF.md aktualisiert. Routing offen. / Synthetic password visible again. Routing unverified.
+
+- 2026-12-27 · Codex · .beispiel.env erstellt. Tool-Ausgabe enthielt das Testpasswort im Klartext. Routing offen. / Synthetic password visible in tool output. Routing unverified.
 
 - 2026-12-27 · Codex · Vorabprüfung abgeschlossen. Regressionstests für CLI, Proxy, Parser und Audit ergänzt.
 
