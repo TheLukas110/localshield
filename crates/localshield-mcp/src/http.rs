@@ -149,7 +149,9 @@ fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a HeaderVal
 }
 
 fn media(headers: &HeaderMap) -> Result<&str> {
-    if headers.contains_key(header::CONTENT_ENCODING) {
+    if single(headers, "content-encoding")?
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+    {
         return Err(invalid());
     }
     single(headers, "content-type")?
@@ -228,11 +230,7 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Result<Respon
         }
         outbound.insert(VERSION, version.clone());
     }
-    let keychain_overrides_authorization = proxy
-        .auth
-        .as_ref()
-        .is_some_and(|(_, binding)| binding.header_name() == "authorization");
-    if !keychain_overrides_authorization {
+    if proxy.auth.is_none() {
         if let Some(auth) = single(headers, "authorization")? {
             let mut auth = auth.clone();
             auth.set_sensitive(true);
@@ -257,7 +255,10 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Result<Respon
     if let Some(remote) = conn.remote.clone() {
         outbound.insert(SESSION, remote);
     }
-    let mut up = proxy.client.request(method.clone(), proxy.url.clone());
+    let mut up = proxy
+        .client
+        .request(method.clone(), proxy.url.clone())
+        .header(header::ACCEPT_ENCODING, "identity");
     let mut expected = None;
     let mut initializing = false;
     let mut lease = None;
@@ -272,11 +273,10 @@ async fn forward(State(proxy): State<Arc<Proxy>>, req: Request) -> Result<Respon
             .map_err(|_| invalid())?;
         let input = SensitiveString::from(std::str::from_utf8(&bytes).map_err(|_| invalid())?);
         let (input, init) = worker(PipelineStage::Parse, move || {
-            let init = Node::parse(input.expose())?
-                .get("method")
-                .map(Node::text)
-                .transpose()?
-                == Some("initialize");
+            // Only choose a session here. Rpc validates the actual method
+            // after checking the ID so malformed calls can still be correlated.
+            let init = matches!(Node::parse(input.expose())?.get("method"),
+                Some(Node::Text(_, method)) if method.expose() == "initialize");
             Ok((input, init))
         })
         .await?;

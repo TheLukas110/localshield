@@ -10,7 +10,7 @@ READY TO FIX
 
 **Ship-Readiness-Urteil: NO-GO (vor Behebung der Blocker).**
 
-Der technische Sicherheitskern von `localshield` (Loopback-Default, Fail-Closed-Grundarchitektur, alle 5 Daten-Tore, Stufe-1-DACH-Prüfziffern, SSE-Chunk-Rehydrierung, Ed25519-Kryptografie für P4.1/P4.3, CSP/XSS-Schutz im WebView) ist solide und alle 560 Workspace-, 7 Tauri-Shell- und 10 Packaging-Tests laufen offline grün. Vor einer Auslieferung bestehen in dieser Liste noch **2 CRITICAL-Blocker** und **14 HIGH-Befunde**, die reale Coding-Agent-Sitzungen (Claude Code, OpenAI Codex), Compliance-Audit-Ketten, macOS-Keychain-Operationen, die MSRV-1.85-CI sowie die Public-Repo-Hygiene unmittelbar brechen. *(Hinweis: 10 weitere Befunde — `BS-15`–`BS-17`, `BS-29`–`BS-33`, `BS-37`–`BS-38` — wurden in [GeminiOnlyBeforeShipping.md](GeminiOnlyBeforeShipping.md) ausgelagert.)*
+Der technische Sicherheitskern von `localshield` (Loopback-Default, Fail-Closed-Grundarchitektur, alle 5 Daten-Tore, Stufe-1-DACH-Prüfziffern, SSE-Chunk-Rehydrierung, Ed25519-Kryptografie für P4.1/P4.3, CSP/XSS-Schutz im WebView) ist solide und alle 560 Workspace-, 7 Tauri-Shell- und 10 Packaging-Tests laufen offline grün. Vor einer Auslieferung bestehen in dieser Liste noch **2 CRITICAL-Blocker** und **14 HIGH-Befunde**, die reale Coding-Agent-Sitzungen (Claude Code, OpenAI Codex), Compliance-Audit-Ketten, macOS-Keychain-Operationen, die MSRV-1.85-CI sowie die Public-Repo-Hygiene unmittelbar brechen. *(Hinweis: 8 weitere Befunde — `BS-15`–`BS-17`, `BS-29`–`BS-32`, `BS-37`, entsprechend ~1/4 des Gesamtaufwands — wurden in [GeminiOnlyBeforeShipping.md](GeminiOnlyBeforeShipping.md) ausgelagert.)*
 
 ### Befundübersicht nach Schweregrad & Perspektive
 
@@ -18,9 +18,9 @@ Der technische Sicherheitskern von `localshield` (Loopback-Default, Fail-Closed-
 |---|---:|---:|---:|---:|
 | **CRITICAL** | **2** | 0 | 1 | 1 |
 | **HIGH** | **14** | 1 | 6 | 7 |
-| **MEDIUM** | **9** | 0 | 3 | 6 |
-| **LOW** | **3** | 0 | 0 | 3 |
-| **Gesamt** | **28** | **1** | **10** | **17** |
+| **MEDIUM** | **10** | 0 | 3 | 7 |
+| **LOW** | **4** | 1 | 0 | 3 |
+| **Gesamt** | **30** | **2** | **10** | **18** |
 
 ### Automatisierte Basis-Verifikation (offline, CPU, `--locked`)
 
@@ -68,9 +68,11 @@ Der technische Sicherheitskern von `localshield` (Loopback-Default, Fail-Closed-
 | [BS-26](#bs-26) | `MEDIUM` | Kunde | `localshield-vault` (Keychain) | `LinuxSecretServiceBackend::delete` verweigert Löschen korrupter/mehrzeiliger Keychain-Einträge |
 | [BS-27](#bs-27) | `MEDIUM` | Kunde | `localshield-cli` (`doctor`) | `doctor`: Fehl-OK bei `NO_PROXY=localhost` & `OPENAI_BASE_URL` ohne `/v1`, `WARN` statt `FAIL` bei `@evil`, ignoriert Policy/Team-Policy |
 | [BS-28](#bs-28) | `MEDIUM` | Beide | `localshield-cli` (`args`) | CLI lehnt `--flag=value` ab, nennt unbekannte Optionen nicht und verwirft inkompatible Flags still |
+| [BS-33](#bs-33) | `MEDIUM` | Beide | Packaging, Icons & CI | Fehlende MIT-Lizenz im Bundle, unvollständige `.icns`/`.ico`, Windows-Signing-Bugs, Ubuntu-only Desktop-CI, 36 gedriftete Lockfile-Crates |
 | [BS-34](#bs-34) | `LOW` | Beide | `localshield-vault` (Keychain) | Windows Credential Manager 2.560-B-Limit vs. 16-KiB-Limit erzeugt opaken `Internal`-Fehler |
 | [BS-35](#bs-35) | `LOW` | Beide | `localshield-cli`, `proxy` | `--bind` lehnt gültige Loopback-Adressen (`::1`, `127.0.0.2`) mit falschem „non-loopback“-Fehler ab |
 | [BS-36](#bs-36) | `LOW` | Beide | `localshield-cli`, `audit` | Pfad-Präzedenz-/Whitespace-Inkonsistenz (`config.rs` vs. `lib.rs`) & RAM-Vollallokation in `JsonlAuditSink::open`/`verify_file` |
+| [BS-38](#bs-38) | `LOW` | Entwickler | Repo & Doku | `.gitignore` ohne `__pycache__/`, fehlendes `librsvg2-dev` in `apps/desktop/README.md`, `Cargo.toml`-Metadaten, defekter `HANDOFF.md`-Anker |
 
 ---
 
@@ -680,6 +682,32 @@ Hohe Alltagsreibung bei Standard-CLI-Aufrufen und stille Skript-Fehler (Exit 0 o
 
 ---
 
+### <a id="bs-33"></a>BS-33 — Desktop-Packaging, Icons & CI-Lücken: fehlende MIT-Lizenz im Bundle, unvollständige `.icns`/`.ico`, Windows-Signing-Bugs, Ubuntu-only Desktop-CI & 36 gedriftete Lockfile-Crates
+**Schweregrad:** `MEDIUM` | **Perspektive:** Beide | **Komponente:** `apps/desktop/src-tauri`, `.github/workflows/ci.yml`
+**Fundstellen:**
+- [apps/desktop/src-tauri/tauri.conf.json](apps/desktop/src-tauri/tauri.conf.json#L25-L39)
+- [apps/desktop/src-tauri/package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L24-L41)
+- [apps/desktop/src-tauri/package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L79-L85)
+- [.github/workflows/ci.yml](.github/workflows/ci.yml#L50-L84)
+- [apps/desktop/src-tauri/tests/test_packaging.py](apps/desktop/src-tauri/tests/test_packaging.py#L12)
+
+**Befund & Ursache:**
+1. **Fehlende Lizenz-Metadaten im Desktop-Bundle:** `tauri.conf.json:25-39` lässt `bundle.license`, `bundle.licenseFile` und `bundle.copyright` weg (Verstoß gegen MIT-Notice-Pflicht in `LICENSE:10-11` für MSI/NSIS/DMG/DEB).
+2. **Unvollständige macOS/Windows-Icons:** Header-Analyse von `icon.icns` (2.155 B) zeigt nur `icp5` (32×32), `ic07` (128×128), `ic08` (256×256) — es fehlen 16×16, 512×512, 1024×1024 und alle Retina-`@2x`-Größen; `icon.ico` enthält nur 2 PNG-Einträge (`32×32`, `256×256`) ohne `16×16`/`48×48` (und ohne BMP-Eintrag für 32×32). `icon.png` ist unreferenziert.
+3. **Windows-Signing-Bugs in `package_desktop.py`:** `sign_and_verify("win32")` ([package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L79-L85)) vergleicht gegen das ungetrimmte `$env:WINDOWS_CERTIFICATE_THUMBPRINT` (während `signing_config` trimmt → Whitespaces/CR im CI-Secret brechen die Verifikation nach erfolgreicher Signierung), und Zeile `39` nutzt unverschlüsseltes `http://timestamp.digicert.com` statt `https://`.
+4. **CI-Lücken & Lockfile-Drift:** `desktop-shell` läuft in CI nur auf `ubuntu-latest` (nie auf macOS/Windows), `msrv` prüft `apps/desktop/src-tauri/Cargo.toml` nicht, `test_packaging.py` läuft nie in CI (und scheitert vom Repo-Root wegen `import package_desktop`), und `Cargo.lock` vs. `apps/desktop/src-tauri/Cargo.lock` weichen bei 36 gemeinsamen Crates ab.
+
+**Reproduktion / Nachweis:**
+Empirische Header-Prüfung: `ICNS: b'icns' 2155 [('icp5', 209), ('ic07', 610), ('ic08', 1328)]`, `ICO: [(32, 32, 32, 201, 'PNG'), (256, 256, 32, 1320, 'PNG')]`; `python3 -m unittest discover -s apps/desktop/src-tauri/tests` vom Repo-Root → `ModuleNotFoundError: No module named 'package_desktop'`.
+
+**Auswirkung (Entwickler / Kunde):**
+Installationspakete ohne MIT-Lizenzhinweis und mit unscharfen Retina-/Taskbar-Icons, fehleranfällige Windows-Release-Signierung sowie ungetestete macOS/Windows-Desktop-Builds in CI.
+
+**Empfohlene Behebung (ohne Scope-Creep):**
+`license`/`licenseFile`/`copyright` in `tauri.conf.json` ergänzen; `icon.icns`/`icon.ico` vollständig über `cargo tauri icon` aus einer 1024×1024-Vorlage erzeugen; in `package_desktop.py` getrimmten Thumbprint an PowerShell übergeben und `https://timestamp.digicert.com` setzen; `desktop-shell`-CI auf macOS/Windows + `test_packaging.py` + `src-tauri`-MSRV erweitern und gemeinsame Patch-Versionen in den Lockfiles angleichen.
+
+---
+
 ## LOW
 
 ### <a id="bs-34"></a>BS-34 — Windows Credential Manager: 2.560-Byte-Limit (`CRED_MAX_CREDENTIAL_BLOB_SIZE`) vs. 16-KiB-Limit liefert opaken `Internal`-Fehler
@@ -743,6 +771,31 @@ Inkonsistente Pfade unter Windows-Shells (MSYS2/Git Bash) und unnötig hoher RAM
 
 **Empfohlene Behebung (ohne Scope-Creep):**
 Whitespace-Filter in `config.rs` angleichen, `USERPROFILE`-Fallback in `default_audit_log_path` ergänzen, Windows-Pfad in Help/`TEAM-POLICY.md` nennen und eine zeilenweise Streaming-Verifikation in `chain.rs` verwenden.
+
+---
+
+### <a id="bs-38"></a>BS-38 — Kleinere Release-Hygiene- & Doku-Mängel (`.gitignore`, `librsvg2-dev`, `Cargo.toml`-Metadaten, defekter `HANDOFF.md`-Anker)
+**Schweregrad:** `LOW` | **Perspektive:** Entwickler | **Komponente:** Repository & Dokumentation
+**Fundstellen:**
+- [.gitignore](.gitignore#L1-L73)
+- [apps/desktop/README.md](apps/desktop/README.md#L16)
+- [Cargo.toml](Cargo.toml#L5-L10)
+- [HANDOFF.md](HANDOFF.md#L436)
+
+**Befund & Ursache:**
+1. `.gitignore` ignoriert `__pycache__/` und `*.py[cod]` nicht, sodass normale Python-Testläufe untracked Dateien erzeugen.
+2. `apps/desktop/README.md:16` nennt `librsvg2-dev` nicht bei den Ubuntu/Debian-Systempaketen (obwohl `.github/workflows/ci.yml:68` es installiert).
+3. `[workspace.package]` (`Cargo.toml:5-10`) und `apps/desktop/src-tauri/Cargo.toml` enthalten noch keine `repository`/`homepage`/`readme`-Metadaten.
+4. `HANDOFF.md:436` verlinkt auf `[P0-Fälle](AstraTest.md#p0--zugangsdaten)` (Anker existiert nicht).
+
+**Reproduktion / Nachweis:**
+Link- und Dateiprüfung auf `HEAD` (`de22086`).
+
+**Auswirkung (Entwickler / Kunde):**
+Unnötig verschmutzter Arbeitsbaum bei Python-Tests, unvollständiger Linux-Build-Hinweis und ein toter interner Link.
+
+**Empfohlene Behebung (ohne Scope-Creep):**
+`__pycache__/` & `*.py[cod]` in `.gitignore` aufnehmen, `librsvg2-dev` in `apps/desktop/README.md:16` ergänzen, `HANDOFF.md:436` korrigieren und Paket-Metadaten vor crates.io-/Public-Release füllen.
 
 ---
 

@@ -17,6 +17,8 @@ Wenn ein Coding-Agent eine Rechnung liest, kann er deren Inhalt an ein Sprachmod
 ### Schutzumfang und Grenzen
 
 - Der Proxy prüft Nutzer- und Systemprompts, eingebettete Dateien und Suchtreffer, Tool-Argumente und Tool-Antworten. Er unterstützt JSON und SSE für Anthropic Messages sowie OpenAI Responses und Chat Completions.
+- Der HTTP-Proxy unterstützt ausschließlich `POST /v1/messages`, `POST /v1/chat/completions` und `POST /v1/responses`. Hilfsrouten wie `POST /v1/messages/count_tokens` und `GET /v1/models` liefern lokal HTTP 404.
+- Screenshots, Bilder, Base64-PDFs und externe Dateiverweise werden mit HTTP 422 blockiert. Übergib den zu prüfenden Inhalt als eingebetteten Text.
 - Regeln erkennen unter anderem Zugangsdaten, IBANs und DACH-Kennnummern. Ein lokales CPU-Modell ergänzt die Erkennung von Namen, Firmen und Adressen auf Deutsch und Englisch. Projektwörterbücher helfen bei internen Namen.
 - Die Zuordnung der Platzhalter bleibt pro Sitzung im RAM. Das lokale Audit-Log enthält Metadaten zu den Aktionen. Bei Prüfungsfehlern oder Zeitüberschreitungen blockiert der Proxy die Anfrage.
 - **Nur über den Proxy geleiteter Verkehr wird geprüft.** Lokale Tools können Klartext sehen. Die Erkennung kann Daten übersehen oder harmlose Inhalte markieren. Auch der Kontext kann Personen identifizierbar machen. Ein erforderlicher Auftragsverarbeitungsvertrag bleibt erforderlich.
@@ -36,6 +38,8 @@ When a coding agent reads an invoice, it may send the contents to a language mod
 ### Scope and limitations
 
 - The proxy checks user and system prompts, embedded files and retrieved text, tool arguments and tool results. It supports JSON and SSE for Anthropic Messages, OpenAI Responses and Chat Completions.
+- The HTTP proxy supports only `POST /v1/messages`, `POST /v1/chat/completions` and `POST /v1/responses`. Helper routes such as `POST /v1/messages/count_tokens` and `GET /v1/models` return a local HTTP 404.
+- Screenshots, images, base64 PDFs and external file references are blocked with HTTP 422. Supply the content as inline text for inspection.
 - Rules detect credentials, IBANs and identifiers from Germany, Austria and Switzerland. A local CPU model detects names, companies and addresses in German and English. Project dictionaries help cover internal names.
 - Placeholder mappings stay in memory for each session. The local audit log records action metadata. Inspection failures and timeouts block the request.
 - **Only traffic routed through the proxy is inspected.** Local tools may see plaintext. Detection can miss sensitive data or flag harmless content. Context may still identify individuals. Any applicable data processing agreement remains necessary.

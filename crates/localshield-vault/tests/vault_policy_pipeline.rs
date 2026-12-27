@@ -36,6 +36,52 @@ fn sid(s: &str) -> SessionId {
     SessionId::new(s).unwrap()
 }
 
+#[test]
+fn cancellation_during_vault_access_prevents_reservation_and_registration() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Cancel after the worker's pre-check, just before acquiring the write lock.
+    #[derive(Debug)]
+    struct CancellingClock(Arc<AtomicBool>);
+
+    impl localshield_vault::Clock for CancellingClock {
+        fn now(&self) -> Instant {
+            self.0.store(true, Ordering::Release);
+            Instant::now()
+        }
+    }
+
+    let session = sid("fixture-cancel");
+    let request =
+        PipelineRequest::new(&session, ScanInput::new(SYNTH_IBAN_PLAIN, Gate::UserPrompt));
+    for hard in [false, true] {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let clock = CancellingClock(cancelled.clone());
+        let vault = Arc::new(InMemoryVault::with_clock(VaultConfig::default(), clock).unwrap());
+        let pipeline = FailClosedPipeline::new(
+            vec![standard_detector()],
+            Arc::new(RulePolicyEngine::default()),
+            vault.clone(),
+        )
+        .unwrap()
+        .with_cancel_flag(cancelled.clone())
+        .with_hard_timeouts(hard);
+        cancelled.store(false, Ordering::Release);
+        let reserve = pipeline.reserve_literal(&session, Placeholder::parse("<IBAN_1>").unwrap());
+        assert_eq!(vault.active_sessions().unwrap(), 0);
+        assert!(reserve.is_err());
+        cancelled.store(false, Ordering::Release);
+        let registration = pipeline.redact_whole_value(
+            &request,
+            EntityType::Iban,
+            DetectorStage::Deterministic,
+            Reversibility::Reversible,
+        );
+        assert_eq!(vault.active_sessions().unwrap(), 0);
+        assert!(registration.is_err());
+    }
+}
+
 struct StubDetector {
     id: &'static str,
     stage: DetectorStage,
@@ -1178,4 +1224,100 @@ fn gate2_allow_or_redact_container_never_swallows_nested_block_redact_or_partial
         ))
         .unwrap_err();
     assert_eq!(err3.http_status(), 503);
+}
+
+#[test]
+fn nested_dictionary_and_ner_cover_the_entire_name_at_strictest_strength() {
+    let full = "Musterwerk Software GmbH";
+    let name: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.ner",
+        stage: DetectorStage::Ner,
+        needles: vec![(full, full, EntityType::Organization, "ner.organization")],
+    });
+    let terms: Arc<dyn Detector> = Arc::new(StubDetector {
+        id: "stub.dictionary",
+        stage: DetectorStage::Dictionary,
+        needles: vec![
+            (
+                "Musterwerk",
+                "Musterwerk",
+                EntityType::Person,
+                "dictionary.name",
+            ),
+            (
+                "Software",
+                "Software",
+                EntityType::Location,
+                "dictionary.label",
+            ),
+        ],
+    });
+    for detectors in [vec![name.clone(), terms.clone()], vec![terms, name]] {
+        let session = sid("fixture-nested");
+        let policy = RulePolicyEngine::new(
+            PolicyConfig::default().with_entity_action(EntityType::Person, Action::RedactOneWay),
+        )
+        .unwrap();
+        let pipeline =
+            FailClosedPipeline::new(detectors, Arc::new(policy), Arc::new(InMemoryVault::new()))
+                .unwrap();
+        let input = "Aussteller: Musterwerk Software GmbH.";
+        let out = pipeline
+            .process(&PipelineRequest::new(
+                &session,
+                ScanInput::new(input, Gate::ToolResult),
+            ))
+            .unwrap();
+        assert_eq!(out.redacted_text, "Aussteller: <KUNDE_1>.");
+        assert_eq!(out.redactions.len(), 1);
+        assert_eq!(out.redactions[0].action, Action::RedactOneWay);
+        assert!(
+            pipeline
+                .resolve_placeholder(
+                    &session,
+                    &out.redactions[0].placeholder,
+                    RehydrationTarget::ChatText
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn prepared_redactions_reject_a_different_session_gate_or_value_before_mutation() {
+    let detector = Arc::new(StubDetector {
+        id: "stub.iban",
+        stage: DetectorStage::Deterministic,
+        needles: vec![(
+            SYNTH_IBAN_PLAIN,
+            SYNTH_IBAN_PLAIN,
+            EntityType::Iban,
+            "pii.iban",
+        )],
+    });
+    let vault = Arc::new(InMemoryVault::new());
+    let pipeline = FailClosedPipeline::new(
+        vec![detector],
+        Arc::new(RulePolicyEngine::default()),
+        vault.clone(),
+    )
+    .unwrap();
+    let session = sid("fixture-scope");
+    let other = sid("other");
+    let req = PipelineRequest::new(&session, ScanInput::new(SYNTH_IBAN_PLAIN, Gate::UserPrompt));
+    for (id, value, gate) in [
+        (&other, SYNTH_IBAN_PLAIN, Gate::UserPrompt),
+        (&session, SYNTH_IBAN_PLAIN, Gate::SystemPrompt),
+        (&session, SYNTH_ES_IBAN_NORM, Gate::UserPrompt),
+    ] {
+        let plan = pipeline.prepare_redaction(&req).unwrap().unwrap();
+        assert!(!format!("{plan:?}").contains(SYNTH_IBAN_PLAIN));
+        assert!(
+            plan.apply(&PipelineRequest::new(id, ScanInput::new(value, gate)))
+                .is_err()
+        );
+    }
+    assert_eq!(vault.session_entry_count(&session).unwrap(), 0);
+    assert_eq!(vault.session_entry_count(&other).unwrap(), 0);
 }

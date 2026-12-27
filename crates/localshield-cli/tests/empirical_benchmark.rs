@@ -681,15 +681,21 @@ async fn spawn_recording_mock(
     (origin, recorded)
 }
 
+fn sse_values(body: &str) -> impl Iterator<Item = Value> + '_ {
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str(data).ok())
+}
+
 fn extract_anthropic_tool_json(sse_body: &str) -> Value {
     let mut joined = String::new();
-    for line in sse_body.lines() {
-        if let Some(data) = line.strip_prefix("data: ")
-            && let Ok(v) = serde_json::from_str::<Value>(data)
-            && v.get("type").and_then(Value::as_str) == Some("content_block_delta")
-            && v.pointer("/delta/type").and_then(Value::as_str) == Some("input_json_delta")
-            && let Some(part) = v.pointer("/delta/partial_json").and_then(Value::as_str)
+    for v in sse_values(sse_body) {
+        if v.get("type").and_then(Value::as_str) != Some("content_block_delta")
+            || v.pointer("/delta/type").and_then(Value::as_str) != Some("input_json_delta")
         {
+            continue;
+        }
+        if let Some(part) = v.pointer("/delta/partial_json").and_then(Value::as_str) {
             joined.push_str(part);
         }
     }
@@ -698,13 +704,11 @@ fn extract_anthropic_tool_json(sse_body: &str) -> Value {
 
 fn extract_openai_responses_tool_json(sse_body: &str) -> Value {
     let mut joined = String::new();
-    for line in sse_body.lines() {
-        if let Some(data) = line.strip_prefix("data: ")
-            && let Ok(v) = serde_json::from_str::<Value>(data)
-            && v.get("type").and_then(Value::as_str)
-                == Some("response.function_call_arguments.delta")
-            && let Some(part) = v.get("delta").and_then(Value::as_str)
-        {
+    for v in sse_values(sse_body) {
+        if v.get("type").and_then(Value::as_str) != Some("response.function_call_arguments.delta") {
+            continue;
+        }
+        if let Some(part) = v.get("delta").and_then(Value::as_str) {
             joined.push_str(part);
         }
     }
@@ -714,13 +718,10 @@ fn extract_openai_responses_tool_json(sse_body: &str) -> Value {
 
 fn extract_openai_chat_tool_json(sse_body: &str) -> Value {
     let mut joined = String::new();
-    for line in sse_body.lines() {
-        if let Some(data) = line.strip_prefix("data: ")
-            && data != "[DONE]"
-            && let Ok(v) = serde_json::from_str::<Value>(data)
-            && let Some(part) = v
-                .pointer("/choices/0/delta/tool_calls/0/function/arguments")
-                .and_then(Value::as_str)
+    for v in sse_values(sse_body) {
+        if let Some(part) = v
+            .pointer("/choices/0/delta/tool_calls/0/function/arguments")
+            .and_then(Value::as_str)
         {
             joined.push_str(part);
         }

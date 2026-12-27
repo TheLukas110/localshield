@@ -125,6 +125,14 @@ impl Mock {
     }
 }
 
+fn local_error(code: &str, stage: &str, message: &str, timeout: Option<u64>) -> String {
+    let mut error = json!({"code":code,"type":"localshield_error","stage":stage,"message":message});
+    if let Some(ms) = timeout {
+        error["timeout_ms"] = json!(ms);
+    }
+    json!({"error":error}).to_string()
+}
+
 fn replaced(input: &str, pairs: &[(&str, &str)]) -> String {
     pairs.iter().fold(input.to_owned(), |body, (from, to)| {
         assert!(body.contains(from));
@@ -569,14 +577,35 @@ impl AuditSink for Fault {
 #[tokio::test]
 async fn chaos_no_tcp_connection_even_after_late_worker_completion() {
     let (listener, url) = listen().await;
-    for (pipeline, code) in [
-        (pipeline(Fault("panic")), "localshield_internal_panic"),
-        (pipeline(Fault("missing")), "localshield_detector_failure"),
+    for (pipeline, code, stage, message, timeout) in [
+        (
+            pipeline(Fault("panic")),
+            "localshield_internal_panic",
+            "detect",
+            "Inspection stopped unexpectedly.",
+            None,
+        ),
+        (
+            pipeline(Fault("missing")),
+            "localshield_detector_failure",
+            "detect",
+            "Detector unavailable or inspection failed.",
+            None,
+        ),
         (
             pipeline(Stage1Detector::default()).with_audit(Arc::new(Fault("audit"))),
             "localshield_audit_failure",
+            "audit",
+            "Audit recording failed.",
+            None,
         ),
-        (pipeline(Fault("timeout")), "localshield_timeout"),
+        (
+            pipeline(Fault("timeout")),
+            "localshield_timeout",
+            "detect",
+            "Inspection timed out.",
+            Some(2000),
+        ),
     ] {
         let origin = start(custom(&url, pipeline)).await;
         let reply = post(&origin, RESPONSES, r#"{"input":"fixture"}"#)
@@ -586,7 +615,7 @@ async fn chaos_no_tcp_connection_even_after_late_worker_completion() {
         assert_eq!(reply.status(), 503);
         assert_eq!(
             reply.text().await.unwrap(),
-            json!({"error":{"code":code}}).to_string()
+            local_error(code, stage, message, timeout)
         );
     }
     assert!(
@@ -685,16 +714,28 @@ async fn policy_and_vault_failures_never_connect() {
         policy: Some(Duration::ZERO),
         ..StageBudgets::default()
     });
-    for (pipeline, code) in [
-        (limited, "localshield_vault_failure"),
-        (policy_timeout, "localshield_timeout"),
+    for (pipeline, code, stage, message, timeout) in [
+        (
+            limited,
+            "localshield_vault_failure",
+            "vault",
+            "Vault or credential store unavailable.",
+            None,
+        ),
+        (
+            policy_timeout,
+            "localshield_timeout",
+            "policy",
+            "Inspection timed out.",
+            Some(0),
+        ),
     ] {
         let origin = start(custom(&url, pipeline)).await;
         let reply = post(&origin, MESSAGES, SYSTEM).send().await.unwrap();
         assert_eq!(reply.status(), 503);
         assert_eq!(
             reply.text().await.unwrap(),
-            json!({"error":{"code":code}}).to_string()
+            local_error(code, stage, message, timeout)
         );
     }
     assert!(
@@ -835,7 +876,7 @@ async fn gate2_anthropic_system_only_string_and_block_array_redact_and_block() {
         let res = post(&block_origin, MESSAGES, &req).send().await.unwrap();
         assert_eq!(res.status(), 422);
         let body = res.text().await.unwrap();
-        assert_eq!(body, r#"{"error":{"code":"localshield_blocked"}}"#);
+        assert_eq!(body, json!({"error":{"code":"localshield_blocked","type":"localshield_error","stage":"policy","message":"Request blocked by policy.","gate":"system_prompt","entity_types":["API_KEY"]}}).to_string());
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
@@ -1090,7 +1131,12 @@ async fn gate2_sse_1byte_special_char_tool_json_and_rehydration_audit_events() {
     let fail_body = fail_res.text().await.unwrap();
     assert_eq!(
         fail_body,
-        r#"{"error":{"code":"localshield_audit_failure"}}"#
+        local_error(
+            "localshield_audit_failure",
+            "audit",
+            "Audit recording failed.",
+            None
+        )
     );
     assert!(!fail_body.contains(MAIL));
 }
@@ -1843,3 +1889,6 @@ async fn cancelled_request_after_slow_detector_skips_vault_and_audit() {
     assert!(audit.0.lock().unwrap().is_empty());
     assert!(mock.requests.lock().unwrap().is_empty());
 }
+
+#[path = "http/shipping.rs"]
+mod shipping;

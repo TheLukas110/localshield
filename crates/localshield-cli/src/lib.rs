@@ -13,6 +13,7 @@ pub mod doctor;
 pub mod keychain_cmd;
 pub mod mcp;
 pub mod scan;
+mod shutdown;
 pub mod start;
 mod team;
 
@@ -65,31 +66,27 @@ where
 /// 2. `XDG_DATA_HOME/localshield/audit.jsonl`
 /// 3. `LOCALAPPDATA/localshield/audit.jsonl`
 /// 4. `HOME/.local/share/localshield/audit.jsonl`
-/// 5. `./.localshield-audit.jsonl`
+/// 5. `USERPROFILE/.local/share/localshield/audit.jsonl`
+/// 6. `./.localshield-audit.jsonl`
 pub fn default_audit_log_path() -> PathBuf {
-    if let Some(path) = non_empty_env("LOCALSHIELD_AUDIT_LOG") {
-        return PathBuf::from(path);
+    if let Some(path) = env_path("LOCALSHIELD_AUDIT_LOG") {
+        return path;
     }
-    if let Some(xdg) = non_empty_env("XDG_DATA_HOME") {
-        return PathBuf::from(xdg).join("localshield").join("audit.jsonl");
-    }
-    if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
-        return PathBuf::from(local_app_data)
-            .join("localshield")
-            .join("audit.jsonl");
-    }
-    if let Some(home) = non_empty_env("HOME") {
-        return PathBuf::from(home)
-            .join(".local")
-            .join("share")
-            .join("localshield")
-            .join("audit.jsonl");
-    }
-    PathBuf::from(".localshield-audit.jsonl")
+    env_path("XDG_DATA_HOME")
+        .or_else(|| env_path("LOCALAPPDATA"))
+        .or_else(|| home_path().map(|home| home.join(".local").join("share")))
+        .map(|dir| dir.join("localshield").join("audit.jsonl"))
+        .unwrap_or_else(|| PathBuf::from(".localshield-audit.jsonl"))
 }
 
-fn non_empty_env(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+fn env_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn home_path() -> Option<PathBuf> {
+    env_path("HOME").or_else(|| env_path("USERPROFILE"))
 }
 
 /// Parses a built-in [`PolicyPreset`] name.

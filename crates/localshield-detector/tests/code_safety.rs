@@ -326,3 +326,99 @@ mod review;
 mod robustness;
 #[path = "code_safety/source.rs"]
 mod source;
+
+#[test]
+fn shipping_source_and_prose_do_not_open_credential_exports() {
+    let detector = Stage1Detector::default();
+    for (i, text) in [
+        "def login(\n    username, password\n):\n    return True\n",
+        "import {\n  username, password\n} from './auth';\n",
+        "use crate::auth::{\n    user, token\n};\n",
+        "let Auth {\n    user, secret\n} = auth;\n",
+        "We copy items (see docs\n",
+        "Copy items (see docs\n",
+        "username, password\n):\n",
+        "let query = \"BEGIN; COPY account (id,password) FROM stdin;\";\nrun(query);\n",
+        "query = 'BEGIN; COPY account (id,password) FROM stdin;'\nexecute(query)\n",
+        r#"{"sql":"BEGIN; COPY account (id,password) FROM stdin;"}
+{"run":true}"#,
+        r#"{"code":"let query = \"BEGIN; COPY account (id,password) FROM stdin;\";"}
+{"run":true}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        for gate in Gate::ALL {
+            let findings = detector
+                .detect(&ScanInput::new(text, gate))
+                .unwrap_or_else(|_| panic!("fixture {i} at {gate}"));
+            assert!(findings.is_empty(), "fixture {i} at {gate}");
+        }
+    }
+}
+
+#[test]
+fn shipping_exports_protect_values_before_trailing_summary() {
+    let detector = Stage1Detector::default();
+    for (i, text) in [
+        "user,password\nfixture,Fixture!17\n1 row exported\n",
+        "user;password\nfixture;Fixture!17\nTotal: 1\n",
+        "user\tpassword\nfixture\tFixture!17\nEnd of export\n",
+        "copy account (id,password) FROM stdin;\n1\tFixture!17\n\\.\n",
+        // Keep real COPY rows and delimiters visible when scanning this source file.
+        r"BEGIN; COPY account (id,password) FROM stdin;
+1	Fixture!17
+\.
+",
+        r"BEGIN; COPY account (id,password) FROM stdin; -- fixture
+1	Fixture!17
+\.
+",
+        "  COPY account (id,password) FROM stdin;\n1\tFixture!17\n\\.\n",
+        "COPY account (\"id;ref\",password) FROM stdin;\n1\tFixture!17\n\\.\n",
+        "COPY account (\"id)ref\",\n password)\nFROM stdin;\n1\tFixture!17\n\\.\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let findings = detector
+            .detect(&ScanInput::new(text, Gate::ToolResult))
+            .unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.entity_type.category() == EntityCategory::Secret
+                    && f.span.slice(text) == Some("Fixture!17")),
+            "fixture {i}"
+        );
+    }
+    for text in [
+        "user,password\nfixture,Fixture!17\n2,extra,columns\n",
+        "id,password,role\n1,Fixture!17\n",
+        "COPY account (id,password) FROM stdin;\n1\n\\.\n",
+    ] {
+        assert!(
+            detector
+                .detect(&ScanInput::new(text, Gate::ToolResult))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn shipping_yaml_backwards_lookup_never_panics_or_uses_a_future_anchor() {
+    let detector = Stage1Detector::default();
+    for text in [
+        "\"password\"\n/*\nsecret: *x\n*/: *y\n",
+        "\"password\"\n/*\nsource: &y 'Fixture!17'\nsecret: *x\n*/: *y\n",
+    ] {
+        let findings = detector
+            .detect(&ScanInput::new(text, Gate::SystemPrompt))
+            .unwrap();
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.span.slice(text) != Some("Fixture!17"))
+        );
+    }
+}

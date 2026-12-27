@@ -29,9 +29,9 @@ pub use keychain::{
     resolve_stdio_env, validate_http_header_secret, validate_secret,
 };
 pub use pipeline::{
-    FailClosedPipeline, PipelineOutcome, PipelineRequest, RedactionRecord, StageBudgets,
-    StageThreadHook, guard_stage, guard_stage_with_budget, guard_stage_with_timeout,
-    resolve_overlaps,
+    FailClosedPipeline, PipelineOutcome, PipelineRequest, PreparedRedaction, RedactionRecord,
+    StageBudgets, StageThreadHook, coalesce_nested_pii, guard_stage, guard_stage_with_budget,
+    guard_stage_with_timeout, resolve_overlaps,
 };
 pub use policy::{
     PolicyConfig, PolicyPreset, RulePolicyEngine, default_tech_terms, is_non_public_ip,

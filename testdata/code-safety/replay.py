@@ -25,7 +25,7 @@ SAMPLE = {
     "pin-project-lite-0.2.19": (1, {}),
     "reqwest-0.12.28": (40, {"secret.basic_auth": 3, "secret.private_key": 1, "secret.env": 10}),
     "serde_json-1.0.157": (37, {"ner.person": 9, "ner.location": 6}),
-    "thiserror-2.0.21": (6, {}),
+    "thiserror-2.0.24": (6, {}),
     "toml-0.8.23": (14, {}),
     "tracing-0.1.45": (8, {"ner.person": 1, "contact.email": 3}),
     "zeroize-1.9.2": (6, {}),

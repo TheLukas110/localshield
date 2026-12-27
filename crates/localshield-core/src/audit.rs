@@ -195,6 +195,18 @@ pub enum AuditError {
 pub trait AuditSink: Send + Sync {
     /// Appends one event.
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError>;
+    /// Appends only while the request is active. Sinks that wait for a lock
+    /// must repeat `check` after waiting and before committing the event.
+    /// Wrappers must forward the guard to the sink that performs the write.
+    fn record_guarded(
+        &self,
+        event: &AuditEvent,
+        check: &dyn Fn() -> Result<(), AuditError>,
+    ) -> Result<(), AuditError> {
+        check()?;
+        self.record(event)
+    }
+
     /// Flushes buffered events to durable storage.
     fn flush(&self) -> Result<(), AuditError>;
 }

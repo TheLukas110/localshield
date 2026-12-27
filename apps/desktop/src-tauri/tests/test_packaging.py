@@ -4,15 +4,76 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_desktop as package
 
 
 class PackagingTests(unittest.TestCase):
+    def test_license_is_included_in_every_installer(self):
+        base = json.loads((package.ROOT / "tauri.conf.json").read_text(encoding="utf-8"))["bundle"]
+        self.assertEqual(base["license"], "MIT")
+        notice = package.ROOT / base["licenseFile"]
+        self.assertEqual(notice.resolve(), package.ROOT.parents[2] / "LICENSE")
+        self.assertIn(base["copyright"], notice.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(base["resources"][base["licenseFile"]], "LICENSE")
+
+    def test_native_icon_sizes(self):
+        icons = package.ROOT / "icons"
+        mac = (icons / "icon.icns").read_bytes()
+        self.assertEqual(struct.unpack_from(">4sI", mac), (b"icns", len(mac)))
+        pos = 8
+        kinds = set()
+        while pos < len(mac):
+            kind, size = struct.unpack_from(">4sI", mac, pos)
+            self.assertGreater(size, 8)
+            kinds.add(kind)
+            pos += size
+        self.assertEqual(pos, len(mac))
+        self.assertTrue(kinds & {b"icp4", b"is32"}, kinds)
+        self.assertTrue({b"ic07", b"ic08", b"ic09", b"ic10", b"ic11", b"ic12",
+                         b"ic13", b"ic14"} <= kinds, kinds)
+        ico = (icons / "icon.ico").read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", ico)
+        self.assertEqual((reserved, kind), (0, 1))
+        sizes = set()
+        for i in range(count):
+            w, h, size, offset = struct.unpack_from("<BB6xII", ico, 6 + 16 * i)
+            self.assertEqual(w, h)
+            self.assertLessEqual(offset + size, len(ico))
+            if w == 32:
+                self.assertEqual(struct.unpack_from("<I", ico, offset)[0], 40)
+            sizes.add(w or 256)
+        self.assertTrue({16, 32, 48, 256} <= sizes, sizes)
+
+    @patch.dict(os.environ, {"WINDOWS_CERTIFICATE_THUMBPRINT": "  " + "A" * 40 + "\r\n"})
+    @patch.object(package, "run")
+    def test_signing_uses_one_trimmed_identity_and_https_timestamp(self, run):
+        windows = package.signing_config("win32")["windows"]
+        package.sign_and_verify("win32", Path("test.msi"))
+        self.assertEqual(run.call_args.kwargs["env"]["WINDOWS_CERTIFICATE_THUMBPRINT"],
+                         windows["certificateThumbprint"])
+        self.assertEqual(windows["timestampUrl"], "https://timestamp.digicert.com")
+
+    @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib requires Python 3.11")
+    def test_shared_crates_use_workspace_versions(self):
+        import tomllib
+
+        def versions(root):
+            lock = tomllib.loads((root / "Cargo.lock").read_text(encoding="utf-8"))
+            return {(p["name"], p["version"]) for p in lock["package"] if "source" in p}
+
+        shell = versions(package.ROOT)
+        workspace = versions(package.ROOT.parents[2])
+        shared = {name for name, _ in shell}
+        self.assertEqual({pair for pair in workspace - shell if pair[0] in shared}, set())
+
     def test_native_targets_and_icons(self):
         def config(name):
             return json.loads((package.ROOT / name).read_text(encoding="utf-8"))["bundle"]

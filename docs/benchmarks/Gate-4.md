@@ -1,6 +1,6 @@
 # Gate 4 · Alltagstauglichkeit und Nutzung / Daily use and adoption
 
-2026-12-22 · [ANLEITUNG.md, §5](../../ANLEITUNG.md) · Linux x86_64 · CPU · offline
+2026-12-22 · Linux x86_64 · CPU · offline
 
 > **Nachprüfung vom 24.12.2026** · Die gemeldeten 15 Fehlblockaden sind behoben. Die folgenden Tabellen dokumentieren den ursprünglichen Stand. [Ergebnisse und Grenzen / Follow-up results and limits](Gate-4-code-safety.md) · [Testanleitung / How to reproduce](../../testdata/code-safety/README.md)
 

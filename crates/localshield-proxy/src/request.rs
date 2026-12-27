@@ -1,9 +1,10 @@
 //! Classify protocol envelopes before descending into arbitrary user data.
 //! In particular, a "role" or "type" inside a tool argument cannot change its gate.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::http::WorkCancellation;
 use localshield_core::placeholder::find_placeholders;
 use localshield_core::{
     Action, EntityCategory, EntityType, Gate, PipelineStage, Placeholder, ScalarKind, ScanInput,
@@ -15,15 +16,24 @@ use localshield_detector::{
     is_ui_kind, is_ui_label, is_value_key, names_credential, scalar_kind,
 };
 use localshield_streaming::Protocol;
-use localshield_vault::PipelineRequest;
+use localshield_vault::{PipelineRequest, PreparedRedaction};
 use serde::de::IgnoredAny;
-use tokio::sync::watch;
 
 use crate::json::{Edits, Node};
 use crate::{Result, Session, malformed};
 
-fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<()> {
-    if cancel.is_some_and(|rx| *rx.borrow()) {
+pub(super) const BINARY_MESSAGE: &str =
+    "Images, PDFs and opaque file references cannot be inspected. Provide inline text.";
+
+fn binary_content() -> ShieldError {
+    ShieldError::Malformed {
+        stage: PipelineStage::Parse,
+        reason: BINARY_MESSAGE.into(),
+    }
+}
+
+fn check_cancelled(cancel: Option<&WorkCancellation>) -> Result<()> {
+    if cancel.is_some_and(WorkCancellation::cancelled) {
         return Err(ShieldError::Timeout {
             stage: PipelineStage::Parse,
             timeout_ms: 0,
@@ -65,7 +75,19 @@ impl Scope {
                 if protocol == Protocol::Responses {
                     match node.get("type").map(Node::text).transpose()? {
                         Some("function_call") => return Ok(Self::Function),
-                        Some("function_call_output") => {
+                        Some("custom_tool_call") => {
+                            node.require("input")?.text()?;
+                            return Ok(Self::Data(McpToolArgs));
+                        }
+                        Some("local_shell_call") => {
+                            visit_shell_args(node.require("action")?, |_| Ok(()))?;
+                            return Ok(Self::Data(McpToolArgs));
+                        }
+                        Some(
+                            "function_call_output"
+                            | "custom_tool_call_output"
+                            | "local_shell_call_output",
+                        ) => {
                             optional_content(node.require("output")?)?;
                             return Ok(Self::Content(ToolResult));
                         }
@@ -85,7 +107,7 @@ impl Scope {
                 };
                 let calls = node
                     .get("tool_calls")
-                    .is_some_and(|v| !matches!(v, Node::Literal("null")))
+                    .is_some_and(|v| matches!(v, Node::Array(items) if !items.is_empty()))
                     || node
                         .get("function_call")
                         .is_some_and(|v| !matches!(v, Node::Literal("null")));
@@ -121,6 +143,24 @@ impl Scope {
                     }
                     Ok(Self::Content(ToolResult))
                 }
+                "web_search_tool_result" | "web_fetch_tool_result" => {
+                    if !matches!(node.require("content")?, Node::Object(_) | Node::Array(_)) {
+                        return Err(malformed());
+                    }
+                    Ok(Self::Content(ToolResult))
+                }
+                "web_fetch_result" if gate == ToolResult => {
+                    node.require("content")?;
+                    Ok(Self::Content(ToolResult))
+                }
+                "web_search_result"
+                | "web_search_tool_result_error"
+                | "web_fetch_tool_result_error"
+                    if gate == ToolResult =>
+                {
+                    Ok(Self::Data(ToolResult))
+                }
+                "image" | "input_image" | "image_url" => Err(binary_content()),
                 "document" => {
                     let source = node.require("source")?;
                     match source.kind()? {
@@ -128,6 +168,7 @@ impl Scope {
                             source.require("data")?.text()?;
                         }
                         "content" => content(source.require("content")?)?,
+                        "base64" | "file" | "url" => return Err(binary_content()),
                         _ => return Err(malformed()),
                     }
                     Ok(Self::Content(RagChunk))
@@ -141,7 +182,7 @@ impl Scope {
                             .iter()
                             .any(|key| field.get(key).is_some())
                         {
-                            return Err(malformed());
+                            return Err(binary_content());
                         }
                     }
                     file.require("text")?.text()?;
@@ -187,7 +228,7 @@ impl Scope {
                 if matches!(value, Node::Literal("null")) {
                     Self::Data(self.gate())
                 } else {
-                    nonempty_objects(value)?;
+                    objects_allow_empty(value)?;
                     Self::Call
                 }
             }
@@ -248,12 +289,43 @@ fn optional_content(value: &Node<'_>) -> Result<()> {
     }
 }
 
+/// Validate the same executable fields on both paths. The request walker still
+/// scans all values, but the response must never rehydrate arbitrary metadata.
+pub(super) fn visit_shell_args(
+    action: &Node<'_>,
+    mut visit: impl FnMut(&Node<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut argument = |value: &Node<'_>| {
+        value.text()?;
+        visit(value)
+    };
+    for value in action.require("command")?.array()? {
+        argument(value)?;
+    }
+    match action.get("env") {
+        None | Some(Node::Literal("null")) => (),
+        Some(Node::Object(fields)) => {
+            for (_, value) in fields {
+                argument(value)?;
+            }
+        }
+        _ => return Err(malformed()),
+    }
+    for key in ["working_directory", "user"] {
+        match action.get(key) {
+            None | Some(Node::Literal("null")) => (),
+            Some(value) => argument(value)?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn rewrite(
     session: &Session,
     protocol: Protocol,
     host: &str,
     input: &str,
-    cancel: Option<&watch::Receiver<bool>>,
+    cancel: Option<&WorkCancellation>,
 ) -> Result<(SensitiveString, bool)> {
     check_cancelled(cancel)?;
     let root = Node::parse(input)?;
@@ -286,7 +358,7 @@ impl Session {
             host,
             timestamp,
             phase: Phase::Verify,
-            dirty_tokens: &mut HashSet::new(),
+            plans: &mut HashMap::new(),
             redacted_any: &mut false,
             cancel: None,
         }
@@ -319,7 +391,7 @@ fn protect(
     scope: Scope,
     host: &str,
     input: &str,
-    cancel: Option<&watch::Receiver<bool>>,
+    cancel: Option<&WorkCancellation>,
 ) -> Result<SensitiveString> {
     check_cancelled(cancel)?;
     let started = Instant::now();
@@ -332,7 +404,7 @@ fn protect(
     // 1. Preflight all structural tokens and content fields for blocks/errors
     //    before mutating the vault or writing Redacted/Allowed audit records,
     //    recording which string tokens actually require redaction.
-    let mut dirty_tokens: HashSet<(usize, usize)> = HashSet::new();
+    let mut plans = HashMap::new();
     let mut redacted_any = false;
     {
         let mut preflight = Pass {
@@ -340,7 +412,7 @@ fn protect(
             host,
             timestamp,
             phase: Phase::Preflight,
-            dirty_tokens: &mut dirty_tokens,
+            plans: &mut plans,
             redacted_any: &mut redacted_any,
             cancel,
         };
@@ -365,7 +437,7 @@ fn protect(
             host,
             timestamp,
             phase,
-            dirty_tokens: &mut dirty_tokens,
+            plans: &mut plans,
             redacted_any: &mut redacted_any,
             cancel,
         };
@@ -392,14 +464,27 @@ enum Phase {
     Redact,
 }
 
-struct Pass<'a> {
-    session: &'a Session,
+// A plan is indexed by the original JSON token, including for fields of
+// embedded documents. No detector or policy call is made under mutation_lock.
+enum Plan<'s> {
+    Nested,
+    Replace(PreparedRedaction<'s>),
+    Labeled(PreparedRedaction<'s>),
+    Whole(
+        EntityType,
+        localshield_core::DetectorStage,
+        localshield_core::Reversibility,
+    ),
+}
+
+struct Pass<'a, 's> {
+    session: &'s Session,
     host: &'a str,
     timestamp: u64,
     phase: Phase,
-    dirty_tokens: &'a mut HashSet<(usize, usize)>,
+    plans: &'a mut HashMap<(usize, usize), Plan<'s>>,
     redacted_any: &'a mut bool,
-    cancel: Option<&'a watch::Receiver<bool>>,
+    cancel: Option<&'a WorkCancellation>,
 }
 
 fn token_key(raw: &str) -> (usize, usize) {
@@ -509,7 +594,7 @@ fn is_cli_long_flag(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-impl Pass<'_> {
+impl Pass<'_, '_> {
     fn pipeline_request<'b>(&'b self, text: &'b str, gate: Gate) -> PipelineRequest<'b> {
         PipelineRequest::new(&self.session.id, ScanInput::new(text, gate)).with_audit_metadata(
             None,
@@ -524,54 +609,80 @@ impl Pass<'_> {
         let Session { pipeline, id, .. } = self.session;
         for (_, ph) in find_placeholders(text) {
             check_cancelled(self.cancel)?;
-            pipeline.vault().reserve(id, &ph)?;
+            pipeline.reserve_literal(id, ph)?;
         }
         Ok(())
     }
 
-    fn scan(
-        &mut self,
-        raw_token: &str,
-        text: &str,
-        gate: Gate,
-        field: FieldCtx<'_>,
-    ) -> Result<Option<SensitiveString>> {
+    fn scan(&mut self, raw_token: &str, text: &str, gate: Gate, field: FieldCtx<'_>) -> Result<()> {
         check_cancelled(self.cancel)?;
-        let Session { pipeline, .. } = self.session;
         let mut request = self.pipeline_request(text, gate);
         request.input.scalar = field.scalar();
         match self.phase {
-            Phase::Preflight | Phase::Verify => {
-                let decided = pipeline.inspect(&request)?;
-                if self.phase == Phase::Verify
-                    && decided.iter().any(|(finding, action)| {
-                        finding.entity_type.category() == EntityCategory::Secret
-                            || *action == localshield_core::Action::RedactOneWay
-                    })
-                {
+            Phase::Preflight => {
+                let key = token_key(raw_token);
+                // Contextual plans already checked the complete standalone value.
+                if !self.plans.contains_key(&key) {
+                    if let Some(plan) = self.session.pipeline.prepare_redaction(&request)? {
+                        self.plans.insert(key, Plan::Replace(plan));
+                    }
+                }
+                Ok(())
+            }
+            Phase::Verify => {
+                let decided = self.session.pipeline.inspect(&request)?;
+                if decided.iter().any(|(finding, action)| {
+                    finding.entity_type.category() == EntityCategory::Secret
+                        || *action == Action::RedactOneWay
+                }) {
                     return Err(malformed());
                 }
-                if !decided.is_empty() {
-                    self.dirty_tokens.insert(token_key(raw_token));
-                }
-                Ok(None)
+                Ok(())
             }
-            Phase::Reserve => {
-                self.reserve_literals(text)?;
-                Ok(None)
-            }
-            Phase::Redact => {
-                if !self.dirty_tokens.contains(&token_key(raw_token)) {
-                    return Ok(None);
-                }
-                check_cancelled(self.cancel)?;
-                let outcome = pipeline.redact_if_needed(&request)?;
-                if outcome.is_some() {
-                    *self.redacted_any = true;
-                }
-                Ok(outcome)
-            }
+            Phase::Reserve => self.reserve_literals(text),
+            // Clean tokens and replacement plans are handled before decoding
+            // nested JSON. A Nested plan must always take a document branch.
+            Phase::Redact => Err(malformed()),
         }
+    }
+
+    fn apply_plan(
+        &mut self,
+        plan: Plan<'_>,
+        value: &str,
+        gate: Gate,
+        field: FieldCtx<'_>,
+    ) -> Result<SensitiveString> {
+        check_cancelled(self.cancel)?;
+        let mut request = self.pipeline_request(value, gate);
+        request.input.scalar = field.scalar();
+        let safe = match plan {
+            Plan::Nested => return Err(malformed()),
+            Plan::Replace(plan) => plan.apply(&request)?,
+            Plan::Whole(entity, stage, reversibility) => {
+                let placeholder = self.session.pipeline.redact_whole_value(
+                    &request,
+                    entity,
+                    stage,
+                    reversibility,
+                )?;
+                SensitiveString::from(placeholder.to_string())
+            }
+            Plan::Labeled(plan) => {
+                let key = field.label().ok_or_else(malformed)?;
+                let text = SensitiveString::new(format!("{key}: {value}"));
+                let prefix = &text.expose()[..text.len() - value.len()];
+                let replaced = plan.apply(&self.pipeline_request(text.expose(), gate))?;
+                SensitiveString::from(
+                    replaced
+                        .expose()
+                        .strip_prefix(prefix)
+                        .ok_or_else(malformed)?,
+                )
+            }
+        };
+        *self.redacted_any = true;
+        Ok(safe)
     }
 
     // Replacing a key could collapse two properties. Replacing a numeric
@@ -652,6 +763,8 @@ impl Pass<'_> {
                 }
             }
             Node::Object(fields) => {
+                let assistant = matches!(scope, Scope::Message(Protocol::Anthropic))
+                    && node.require("role")?.text()? == "assistant";
                 let scope = scope.classify(node)?;
                 if matches!(scope, Scope::Function) {
                     node.require("arguments")?.text()?;
@@ -678,6 +791,25 @@ impl Pass<'_> {
                     let key = key.expose();
                     let child = scope.child(key, value)?;
                     self.structural(key, child.gate(), None)?;
+                    if assistant && key == "content" {
+                        if let Node::Array(blocks) = value {
+                            for block in blocks {
+                                if let Some(digest) = crate::thinking::digest(block)? {
+                                    if !self.session.thinking.contains(digest)? {
+                                        return Err(malformed());
+                                    }
+                                    if self.phase == Phase::Reserve {
+                                        if let Some(text) = block.get("thinking") {
+                                            self.reserve_literals(text.text()?)?;
+                                        }
+                                    }
+                                } else {
+                                    self.walk(block, child, edits)?;
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // A decoded credential key or explicit personal field can
                     // appear at any gate, including defaults in tool schemas.
                     // Only treat the ambiguous "name" as a person in payloads
@@ -743,30 +875,31 @@ impl Pass<'_> {
                 self.structural(raw, scope.gate(), field.scalar())?;
             }
             Node::Text(raw_token, text) => {
-                if let Some(key) = field.label() {
-                    if let Some(redacted) =
-                        self.contextual_value(key, raw_token, text.expose(), scope.gate())?
-                    {
-                        edits.replace(node, redacted.expose())?;
-                        return Ok(());
-                    }
-                }
                 let value = text.expose();
-                if matches!(scope, Scope::Arguments) {
-                    if self.phase == Phase::Redact
-                        && !self.dirty_tokens.contains(&token_key(raw_token))
-                    {
-                        return Ok(());
+                if self.phase == Phase::Redact {
+                    match self.plans.remove(&token_key(raw_token)) {
+                        None => return Ok(()),
+                        Some(Plan::Nested) => {}
+                        Some(plan) => {
+                            let safe = self.apply_plan(plan, value, scope.gate(), field)?;
+                            return edits.replace(node, safe.expose());
+                        }
                     }
+                } else if let Some(key) = field.label() {
+                    self.contextual_value(key, raw_token, value, scope.gate())?;
+                }
+                if matches!(scope, Scope::Arguments) {
                     let inner = Node::parse(value)?;
                     if !matches!(inner, Node::Object(_)) {
                         return Err(malformed());
                     }
-                    let before_dirty = self.dirty_tokens.len();
+                    let before_dirty = self.plans.len();
                     let mut nested = Edits::new(value);
                     self.walk(&inner, Scope::Data(scope.gate()), &mut nested)?;
-                    if self.phase == Phase::Preflight && self.dirty_tokens.len() > before_dirty {
-                        self.dirty_tokens.insert(token_key(raw_token));
+                    if self.phase == Phase::Preflight && self.plans.len() > before_dirty {
+                        self.plans
+                            .entry(token_key(raw_token))
+                            .or_insert(Plan::Nested);
                     }
                     if self.phase == Phase::Redact {
                         edits.replace(node, nested.apply()?.expose())?;
@@ -777,27 +910,22 @@ impl Pass<'_> {
                     } else {
                         Scope::Data(scope.gate())
                     };
-                    if self.phase == Phase::Redact
-                        && !self.dirty_tokens.contains(&token_key(raw_token))
-                    {
-                        return Ok(());
-                    }
                     match classify_tool_result_text(value)? {
                         ToolTextKind::SingleJson(inner) => {
-                            let before_dirty = self.dirty_tokens.len();
+                            let before_dirty = self.plans.len();
                             let mut nested = Edits::new(value);
                             self.walk(&inner, inner_scope, &mut nested)?;
-                            if self.phase == Phase::Preflight
-                                && self.dirty_tokens.len() > before_dirty
-                            {
-                                self.dirty_tokens.insert(token_key(raw_token));
+                            if self.phase == Phase::Preflight && self.plans.len() > before_dirty {
+                                self.plans
+                                    .entry(token_key(raw_token))
+                                    .or_insert(Plan::Nested);
                             }
                             if self.phase == Phase::Redact {
                                 edits.replace(node, nested.apply()?.expose())?;
                             }
                         }
                         ToolTextKind::JsonLines(lines) => {
-                            let before_dirty = self.dirty_tokens.len();
+                            let before_dirty = self.plans.len();
                             let mut out = if self.phase == Phase::Redact {
                                 String::with_capacity(value.len())
                             } else {
@@ -815,10 +943,10 @@ impl Pass<'_> {
                                     pos = range.end;
                                 }
                             }
-                            if self.phase == Phase::Preflight
-                                && self.dirty_tokens.len() > before_dirty
-                            {
-                                self.dirty_tokens.insert(token_key(raw_token));
+                            if self.phase == Phase::Preflight && self.plans.len() > before_dirty {
+                                self.plans
+                                    .entry(token_key(raw_token))
+                                    .or_insert(Plan::Nested);
                             }
                             if self.phase == Phase::Redact {
                                 out.push_str(value.get(pos..).ok_or_else(malformed)?);
@@ -827,9 +955,7 @@ impl Pass<'_> {
                             }
                         }
                         ToolTextKind::PlainText => {
-                            if let Some(safe) = self.scan(raw_token, value, scope.gate(), field)? {
-                                edits.replace(node, safe.expose())?;
-                            }
+                            self.scan(raw_token, value, scope.gate(), field)?;
                         }
                     }
                 } else if matches!(scope, Scope::Embedded(_))
@@ -837,8 +963,8 @@ impl Pass<'_> {
                 {
                     // More layers of encoded documents would bypass inspection.
                     return Err(malformed());
-                } else if let Some(safe) = self.scan(raw_token, value, scope.gate(), field)? {
-                    edits.replace(node, safe.expose())?;
+                } else {
+                    self.scan(raw_token, value, scope.gate(), field)?;
                 }
             }
         }
@@ -854,16 +980,13 @@ impl Pass<'_> {
         raw_token: &str,
         raw_val: &str,
         gate: Gate,
-    ) -> Result<Option<SensitiveString>> {
+    ) -> Result<()> {
         check_cancelled(self.cancel)?;
         if matches!(self.phase, Phase::Reserve) {
-            return Ok(None);
+            return Ok(());
         }
         if Placeholder::parse(raw_val.trim()).is_ok() {
-            return Ok(None);
-        }
-        if self.phase == Phase::Redact && !self.dirty_tokens.contains(&token_key(raw_token)) {
-            return Ok(None);
+            return Ok(());
         }
 
         if is_contact_key(key) || is_address_key(key) {
@@ -885,18 +1008,11 @@ impl Pass<'_> {
             return if contextual.is_some() {
                 Err(malformed())
             } else {
-                Ok(None)
+                Ok(())
             };
         }
-        if self.phase == Phase::Preflight {
-            if contextual.is_some() {
-                self.dirty_tokens.insert(token_key(raw_token));
-            }
-            return Ok(None);
-        }
-
         let Some((finding, _)) = contextual else {
-            return Ok(None);
+            return Ok(());
         };
 
         // A field-level secret can cover a stricter finding in the decoded
@@ -904,56 +1020,52 @@ impl Pass<'_> {
         let standalone = self
             .session
             .pipeline
-            .inspect(&self.pipeline_request(raw_val, gate))?;
+            .prepare_redaction(&self.pipeline_request(raw_val, gate))?;
+        let raw_decisions = standalone
+            .as_ref()
+            .map(PreparedRedaction::decisions)
+            .unwrap_or_default();
         let strictest = decided
             .iter()
-            .chain(&standalone)
+            .chain(raw_decisions)
             .map(|(_, action)| *action)
             .max()
             .ok_or_else(malformed)?;
         let reversibility = strictest.reversibility().ok_or_else(malformed)?;
         // Prefer a more specific standalone rule only if it protects the
         // entire field with the same strength.
-        if standalone.iter().any(|(f, action)| {
+        let plan = if raw_decisions.iter().any(|(f, action)| {
             *action == strictest
                 && f.entity_type.category() == EntityCategory::Secret
                 && f.span.start() == 0
                 && f.span.end() == raw_val.len()
         }) {
-            return Ok(None);
-        }
-
-        let placeholder = self.session.pipeline.redact_whole_value(
-            &self.pipeline_request(raw_val, gate),
-            finding.entity_type.clone(),
-            finding.stage,
-            reversibility,
-        )?;
-        *self.redacted_any = true;
-        Ok(Some(SensitiveString::from(placeholder.to_string())))
+            Plan::Replace(standalone.ok_or_else(malformed)?)
+        } else {
+            Plan::Whole(finding.entity_type.clone(), finding.stage, reversibility)
+        };
+        self.plans.insert(token_key(raw_token), plan);
+        Ok(())
     }
 
     // A name or address can share a field with a second value, e.g. a
     // mail address or a one-way credential. Run the normal pipeline over
     // the complete field, removing only the synthetic label afterwards.
-    fn contact_value(
-        &mut self,
-        key: &str,
-        raw_token: &str,
-        value: &str,
-        gate: Gate,
-    ) -> Result<Option<SensitiveString>> {
+    fn contact_value(&mut self, key: &str, raw_token: &str, value: &str, gate: Gate) -> Result<()> {
         if value.len() > 256
             || !value.contains(char::is_whitespace)
             || value.trim_start().starts_with(['{', '[', '"'])
         {
-            return Ok(None);
+            return Ok(());
         }
         let labeled = SensitiveString::new(format!("{key}: {value}"));
         let text = labeled.expose();
         let offset = text.len() - value.len();
         let pipeline = &self.session.pipeline;
-        let contextual = pipeline.inspect(&self.pipeline_request(text, gate))?;
+        let Some(plan) = pipeline.prepare_redaction(&self.pipeline_request(text, gate))? else {
+            return Ok(());
+        };
+        let contextual = plan.decisions();
         if !contextual.iter().any(|(f, _)| {
             f.span.start() == text.len() - value.trim_start().len()
                 && matches!(
@@ -961,7 +1073,7 @@ impl Pass<'_> {
                     EntityType::Person | EntityType::Organization | EntityType::Location
                 )
         }) {
-            return Ok(None);
+            return Ok(());
         }
         if self.phase == Phase::Verify {
             if contextual.iter().any(|(f, a)| {
@@ -969,7 +1081,7 @@ impl Pass<'_> {
             }) {
                 return Err(malformed());
             }
-            return Ok(None);
+            return Ok(());
         }
 
         // Adding a field label must never omit an independent finding
@@ -987,18 +1099,7 @@ impl Pass<'_> {
         {
             return Err(malformed());
         }
-        if self.phase == Phase::Preflight {
-            self.dirty_tokens.insert(token_key(raw_token));
-            return Ok(None);
-        }
-        let replaced = pipeline
-            .redact_if_needed(&self.pipeline_request(text, gate))?
-            .ok_or_else(malformed)?;
-        let output = replaced
-            .expose()
-            .strip_prefix(&text[..offset])
-            .ok_or_else(malformed)?;
-        *self.redacted_any = true;
-        Ok(Some(SensitiveString::from(output)))
+        self.plans.insert(token_key(raw_token), Plan::Labeled(plan));
+        Ok(())
     }
 }

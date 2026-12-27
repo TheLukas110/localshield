@@ -24,7 +24,7 @@ pub use values::{is_address_key, is_contact_key, is_ui_kind, is_ui_label};
 pub(crate) mod model_builder;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
@@ -42,6 +42,7 @@ use self::proto::MAX_ONNX_MODEL_BYTES;
 use self::sha256::{bytes_to_hex, verify_sha256};
 use self::tokenizer::{SubwordToken, WordPieceTokenizer};
 use ort::session::Session;
+use zeroize::Zeroizing;
 
 const ID: &str = "stage2.ner";
 const MAX_TOKENIZER_BYTES: usize = 32 * 1024 * 1024;
@@ -375,6 +376,15 @@ impl Detector for Stage2NerDetector {
     }
 
     fn detect(&self, input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+        self.detect_guarded(input, &|| Ok(()))
+    }
+
+    fn detect_guarded(
+        &self,
+        input: &ScanInput<'_>,
+        check: &dyn Fn() -> Result<(), DetectorError>,
+    ) -> Result<Vec<Finding>, DetectorError> {
+        check()?;
         let Some(loaded) = &self.model else {
             return Ok(Vec::new());
         };
@@ -388,8 +398,10 @@ impl Detector for Stage2NerDetector {
         let max_subwords = self.config.max_seq_len - 2;
         let mut tokens = loaded.tokenizer.pieces(input.text, max_subwords);
         let mut window = Vec::with_capacity(max_subwords + 1);
+        let mut recent = (self.config.mode == NerMode::Bundled).then(VecDeque::new);
         let mut raw_findings = Vec::new();
         loop {
+            check()?;
             let remaining = max_subwords + 1 - window.len();
             window.extend(tokens.by_ref().take(remaining));
             if window.is_empty() {
@@ -397,9 +409,18 @@ impl Detector for Stage2NerDetector {
             }
             let (end, advance) = window_boundary(&window, input.text, max_subwords)?;
             let chunk_sw = &window[..end];
+            // finalize_candidate trims standalone punctuation at both ends.
+            // Preserve the usual overlap into the next window, but avoid an
+            // inference when no span in this window can survive that trim.
+            if !input.text[chunk_sw[0].byte_start..chunk_sw[end - 1].byte_end]
+                .contains(char::is_alphanumeric)
+            {
+                window.drain(..advance);
+                continue;
+            }
             let chunk_findings = decode_chunk_entities(
                 input.text,
-                loaded.predict_words(chunk_sw)?,
+                loaded.predict_words(chunk_sw, recent.as_mut())?,
                 &code_ctx,
                 &self.config,
                 &self.tech_allowlist_lower,
@@ -409,8 +430,16 @@ impl Detector for Stage2NerDetector {
         }
 
         if self.config.code_awareness {
-            values::recover(self, loaded, input.text, &code_ctx, &mut raw_findings)?;
+            values::recover(
+                self,
+                loaded,
+                input.text,
+                &code_ctx,
+                &mut raw_findings,
+                check,
+            )?;
         }
+        check()?;
         validate_findings(self, input, &raw_findings)?;
         super::resolve_overlaps(raw_findings)
     }
@@ -698,13 +727,49 @@ fn repair_boundaries(text: &str, preds: &mut [WordPred], tech_terms: &BTreeSet<S
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static MODEL_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// Only cache the bundled model's deterministic function of the complete
+// token sequence. Recompute word boundaries, offsets and context on each hit.
+// Both IDs and scores are bounded to eight windows and wiped within detect().
+struct Inference {
+    ids: Zeroizing<Vec<i64>>,
+    logits: Zeroizing<Vec<f32>>,
+}
+
 impl LoadedModel {
-    fn predict_words(&self, chunk_sw: &[SubwordToken]) -> Result<Vec<WordPred>, DetectorError> {
-        let mut ids = Vec::with_capacity(chunk_sw.len() + 2);
+    fn predict_words(
+        &self,
+        chunk_sw: &[SubwordToken],
+        recent: Option<&mut VecDeque<Inference>>,
+    ) -> Result<Vec<WordPred>, DetectorError> {
+        let mut ids = Zeroizing::new(Vec::with_capacity(chunk_sw.len() + 2));
         ids.push(self.tokenizer.cls_id());
         ids.extend(chunk_sw.iter().map(|sw| sw.id));
         ids.push(self.tokenizer.sep_id());
-        let logits = run_model_chunk(self, &ids)?;
+        if let Some(hit) = recent
+            .as_ref()
+            .and_then(|entries| entries.iter().find(|e| e.ids == ids))
+        {
+            return Ok(self.word_predictions(chunk_sw, &hit.logits));
+        }
+        #[cfg(test)]
+        MODEL_CALLS.set(MODEL_CALLS.get() + 1);
+        let logits = Zeroizing::new(run_model_chunk(self, &ids)?);
+        let predictions = self.word_predictions(chunk_sw, &logits);
+        if let Some(entries) = recent {
+            if entries.len() == 8 {
+                entries.pop_back();
+            }
+            entries.push_front(Inference { ids, logits });
+        }
+        Ok(predictions)
+    }
+
+    fn word_predictions(&self, chunk_sw: &[SubwordToken], logits: &[f32]) -> Vec<WordPred> {
         let labels = &self.labels;
         let num_labels = labels.len();
         let mut probs_buf = vec![0.0f32; num_labels];
@@ -754,7 +819,7 @@ impl LoadedModel {
             });
         }
 
-        Ok(word_preds)
+        word_preds
     }
 }
 
@@ -1112,6 +1177,66 @@ mod generator_tests {
 mod tests {
     use super::*;
     use localshield_core::ContentHint;
+
+    #[test]
+    fn repeated_windows_reuse_inference_but_keep_offsets_and_unique_tail() {
+        let detector = Stage2NerDetector::new(
+            NerConfig::default()
+                .with_max_seq_len(64)
+                .with_code_awareness(false),
+        )
+        .unwrap();
+        let line = "Kontakt: Dr. Hannah Bergmann\n";
+        let mut text = line.repeat(300);
+        text.push_str("Firma: Musterwerk Software GmbH\n");
+        for _ in 0..2 {
+            MODEL_CALLS.set(0);
+            let findings = detector
+                .detect(&ScanInput::new(&text, localshield_core::Gate::UserPrompt))
+                .unwrap();
+            let offsets: Vec<_> = findings
+                .iter()
+                .filter(|f| f.span.slice(&text) == Some("Dr. Hannah Bergmann"))
+                .map(|f| f.span.start())
+                .collect();
+            let expected: Vec<_> = text
+                .match_indices("Dr. Hannah Bergmann")
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(offsets, expected);
+            assert!(
+                findings
+                    .iter()
+                    .any(|f| f.span.slice(&text) == Some("Musterwerk Software GmbH"))
+            );
+            assert!(
+                (2..=4).contains(&MODEL_CALLS.get()),
+                "model calls: {}",
+                MODEL_CALLS.get()
+            );
+        }
+    }
+
+    #[test]
+    fn shipping_dense_punctuation_does_not_hide_following_entities() {
+        let detector = Stage2NerDetector::bundled().unwrap();
+        let mut text = String::new();
+        for width in 1..900 {
+            text.extend(std::iter::repeat_n('`', width));
+            text.push(' ');
+        }
+        text.push_str("\nKontakt: Dr. Hannah Bergmann");
+        let start = std::time::Instant::now();
+        let found = detector
+            .detect(&ScanInput::new(&text, localshield_core::Gate::UserPrompt))
+            .unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+        assert!(
+            found
+                .iter()
+                .any(|f| f.span.slice(&text) == Some("Dr. Hannah Bergmann"))
+        );
+    }
 
     #[test]
     fn embedded_tokenizer_matches_the_synthetic_exporter() {

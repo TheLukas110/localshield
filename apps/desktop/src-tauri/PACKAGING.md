@@ -17,6 +17,8 @@ python3 -B package_desktop.py --sign
 ```
 
 Die ersten beiden Befehle prüfen das separate Tauri-Lockfile und die Paketierung.
+Nach Änderungen an `icons/source.svg` erzeugt `cargo run --locked --example desktop_icons`
+die Desktop-Icons einschließlich des 32-Pixel-Bitmap-Eintrags für Windows neu.
 Bei fehlenden Abhängigkeiten zuerst den Cargo-Cache vorbereiten. Bei veraltetem
 Lockfile mit gefülltem Cache `cargo tree --offline --depth 0` ausführen, den
 Diff von `Cargo.lock` prüfen und beide Prüfungen wiederholen.
@@ -59,6 +61,8 @@ The first two commands check the separate Tauri lockfile and packaging. Populate
 the Cargo cache first if dependencies are missing. For a stale lockfile with a
 populated cache, run `cargo tree --offline --depth 0`, review the `Cargo.lock`
 diff and repeat both checks.
+After editing `icons/source.svg`, run `cargo run --locked --example desktop_icons`
+to regenerate desktop icons including the 32-pixel Windows bitmap entry.
 
 Omitting `--sign` builds unsigned test installers. Use `--sign` for releases.
 Only distribute the listed files under `target/release/bundle/` after exit code 0.

@@ -12,6 +12,7 @@
 mod delta;
 mod protocol;
 mod sse;
+mod thinking;
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -23,6 +24,7 @@ use localshield_core::{
 
 use delta::Deltas;
 pub use sse::Framer;
+pub use thinking::ThinkingDigest;
 
 /// The protocol selected by the HTTP route. Never infer it from untrusted data.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,6 +97,15 @@ impl<'a> SseRehydrator<'a> {
             ended: false,
             failed: false,
         }
+    }
+
+    /// Observe only completed signed or redacted assistant blocks for this session.
+    pub fn with_thinking_observer(
+        mut self,
+        observer: impl Fn(ThinkingDigest) -> Result<()> + Send + Sync + 'a,
+    ) -> Self {
+        self.deltas.thinking.observer = Some(Box::new(observer));
+        self
     }
 
     /// Return all safely dispatchable SSE frames, possibly none.

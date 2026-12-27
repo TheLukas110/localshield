@@ -86,13 +86,18 @@ pub fn default_tech_terms() -> BTreeSet<String> {
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyPreset {
     /// Strict developer default: block all secrets, redact PII reversibly,
-    /// allowlist private/documentation IPs and NER tech terms.
+    /// allowlist private/documentation IPs and NER tech terms. Materializes
+    /// [`PolicyConfig::default`].
     DevStrict,
     /// DACH SMB GDPR preset (Art. 25 / Art. 32 DSGVO): block secrets, reversible
-    /// DACH/EU PII pseudonymization.
+    /// DACH/EU PII pseudonymization. Currently materializes the same rules as
+    /// [`PolicyPreset::DevStrict`] and serves as the semantic label for
+    /// GDPR-oriented setups.
     DachKmuDsgvo,
-    /// German professional secrecy preset (§ 203 StGB): blocks all secrets and payment
-    /// cards, pseudonymizes all DACH/EU PII, keeps every NER finding regardless of score.
+    /// German professional secrecy preset (§ 203 StGB): blocks all secrets and
+    /// payment cards, and pseudonymizes all DACH/EU PII reversibly. The Stage 2
+    /// NER confidence threshold is NOT relaxed: `min_ner_confidence_bp` stays
+    /// unset, so the detector's built-in default thresholds apply unchanged.
     #[serde(rename = "kanzlei-203-stgb", alias = "kanzlei203-stgb")]
     Kanzlei203Stgb,
 }
@@ -802,6 +807,49 @@ mod tests {
         );
         assert_eq!(
             engine.decide(&high_ner, Gate::UserPrompt).unwrap(),
+            Action::RedactReversible
+        );
+    }
+
+    /// BS-23 (BeforeShipping.md): the preset Rustdoc and `docs/policy.md` must
+    /// describe exactly what the presets materialize. This test pins the
+    /// implemented semantics so the documentation cannot silently drift again:
+    /// * `dev-strict` and `dach-kmu-dsgvo` share the secure defaults,
+    /// * `kanzlei-203-stgb` only hardens credit cards to `BLOCK`,
+    /// * no preset lowers the Stage 2 NER confidence threshold
+    ///   (`min_ner_confidence_bp` stays `None`, so the detector defaults apply).
+    #[test]
+    fn bs_23_preset_materialization_matches_documentation() {
+        assert_eq!(PolicyPreset::DevStrict.to_config(), PolicyConfig::default());
+        assert_eq!(
+            PolicyPreset::DachKmuDsgvo.to_config(),
+            PolicyConfig::default()
+        );
+
+        let kanzlei = PolicyPreset::Kanzlei203Stgb.to_config();
+        assert_eq!(
+            kanzlei,
+            PolicyConfig::default().with_entity_action(EntityType::CreditCard, Action::Block)
+        );
+        assert_eq!(kanzlei.min_ner_confidence_bp, None);
+        assert_eq!(PolicyConfig::default().min_ner_confidence_bp, None);
+
+        // Credit-card hardening is observable through the engine.
+        let card = make_finding(
+            EntityType::CreditCard,
+            DetectorStage::Deterministic,
+            "credit_card.synthetic",
+            "synthetic-card",
+            Confidence::CERTAIN,
+        );
+        let kanzlei_engine = RulePolicyEngine::from_preset(PolicyPreset::Kanzlei203Stgb);
+        assert_eq!(
+            kanzlei_engine.decide(&card, Gate::UserPrompt).unwrap(),
+            Action::Block
+        );
+        let dev_engine = RulePolicyEngine::from_preset(PolicyPreset::DevStrict);
+        assert_eq!(
+            dev_engine.decide(&card, Gate::UserPrompt).unwrap(),
             Action::RedactReversible
         );
     }

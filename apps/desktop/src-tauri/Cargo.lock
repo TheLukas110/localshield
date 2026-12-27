@@ -900,6 +900,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs2"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
+dependencies = [
+ "libc",
+ "winapi",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1784,6 +1794,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 name = "localshield-audit"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "localshield-core",
  "ring",
  "serde",
@@ -1841,6 +1852,7 @@ dependencies = [
 name = "localshield-desktop-app"
 version = "0.1.0"
 dependencies = [
+ "ico",
  "localshield-cli",
  "localshield-desktop",
  "localshield-vault",
@@ -1877,6 +1889,7 @@ dependencies = [
  "localshield-streaming",
  "localshield-vault",
  "reqwest 0.12.28",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
@@ -1906,6 +1919,7 @@ dependencies = [
  "localshield-core",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

@@ -31,6 +31,7 @@ const SYNTH_IBAN: &str = "DE89 3704 0044 0532 0130 00";
 #[derive(Debug, Clone)]
 struct RecordedMcpRequest {
     method: String,
+    accept_encoding: Option<String>,
     authorization: Option<String>,
     custom_header: Option<String>,
     body: String,
@@ -48,6 +49,10 @@ async fn spawn_mock_mcp_upstream() -> (String, Arc<Mutex<Vec<RecordedMcpRequest>
             let body = String::from_utf8(body_bytes.to_vec()).unwrap();
             state.lock().unwrap().push(RecordedMcpRequest {
                 method: method.clone(),
+                accept_encoding: headers
+                    .get("accept-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned),
                 authorization: headers
                     .get("authorization")
                     .and_then(|v| v.to_str().ok())
@@ -208,6 +213,7 @@ async fn mcp_http_injects_bearer_and_custom_keychain_headers_and_redacts_args_an
     let init2 = client
         .post(format!("http://{addr2}/mcp"))
         .header("content-type", "application/json")
+        .header("authorization", DUMMY_CLIENT_AUTH)
         .body(r#"{"jsonrpc":"2.0","id":10,"method":"initialize","params":{}}"#)
         .send()
         .await
@@ -216,6 +222,10 @@ async fn mcp_http_injects_bearer_and_custom_keychain_headers_and_redacts_args_an
     let seen = recorded.lock().unwrap().clone();
     assert_eq!(seen.len(), 4);
     assert_eq!(seen[3].custom_header.as_deref(), Some(SYNTH_MCP_CUSTOM));
+    assert!(seen[3].authorization.is_none());
+    for req in &seen {
+        assert_eq!(req.accept_encoding.as_deref(), Some("identity"));
+    }
 }
 
 #[tokio::test]

@@ -69,14 +69,14 @@ impl CodeContext {
 
     /// Re-evaluate the content of short strings/comments without their source
     /// delimiters. Unmarked code and structured payloads may be classed as prose.
-    pub(super) fn visit_values<E>(
+    pub(super) fn visit_values<'a, E>(
         &self,
-        text: &str,
-        mut visit: impl FnMut(usize, &str) -> Result<(), E>,
+        text: &'a str,
+        mut visit: impl FnMut(usize, &'a str) -> Result<(), E>,
     ) -> Result<(), E> {
         for region in &self.regions {
             let raw = &text[region.start..region.end];
-            if region.kind == RegionKind::CodeSyntax {
+            if region.kind == RegionKind::CodeSyntax || !raw.contains(char::is_alphanumeric) {
                 continue;
             }
             // Documentation often contains another quoted value (for
@@ -155,6 +155,16 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
             let mut at = s;
             let mut csv_delim: Option<char> = None;
             for line in full_text[base + s..base + e].split_inclusive('\n') {
+                // A quoted fragment in the middle of a line is not a new
+                // line. Re-reading its entire prefix for every quote made
+                // long Markdown lines quadratic during value recovery.
+                let before = &full_text[..base + at];
+                let previous = before.strip_suffix('\n').map(|s| {
+                    s.rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim_end_matches('\r')
+                });
                 let is_csv_row =
                     csv_delim.is_some_and(|d| !line.trim().is_empty() && line.contains(d));
                 let promoted = is_csv_row
@@ -162,14 +172,9 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
                     || super::values::xml_contact_line(line)
                     || super::values::prose_cue_line(line)
                     || super::phrases::is_closing_signoff(line)
-                    || full_text[..base + at]
-                        .lines()
-                        .next_back()
-                        .is_some_and(super::phrases::is_closing_signoff)
+                    || previous.is_some_and(super::phrases::is_closing_signoff)
                     || super::values::locality(line)
-                        && full_text[..base + at]
-                            .lines()
-                            .next_back()
+                        && previous
                             .and_then(|s| s.split_once(':'))
                             .is_some_and(|(key, _)| super::values::is_address_key(key.trim()));
                 if !is_csv_row {
@@ -519,6 +524,20 @@ fn looks_like_unfenced_code_line(line: &str) -> bool {
 fn scan_inline_backticks(text: &str, start: usize, end: usize, out: &mut Vec<ByteRange>) {
     let bytes = &text.as_bytes()[start..end];
     let len = bytes.len();
+    // Index the final run for each width. Only matched openers perform
+    // lookahead, and a match advances past its closer, so scans are disjoint.
+    let mut last_run = std::collections::HashMap::new();
+    let mut index = 0;
+    while index < len {
+        let run = index;
+        while index < len && bytes[index] == b'`' {
+            index += 1;
+        }
+        if index > run {
+            last_run.insert(index - run, run);
+        }
+        index += 1;
+    }
     let mut prose_start = 0usize;
     let mut i = 0usize;
 
@@ -530,6 +549,10 @@ fn scan_inline_backticks(text: &str, start: usize, end: usize, out: &mut Vec<Byt
                 ticks += 1;
             }
             let content_start = i + ticks;
+            if last_run.get(&ticks) == Some(&i) {
+                i = content_start;
+                continue;
+            }
             let mut scan = content_start;
             let mut close_pos = None;
             while scan < len {
@@ -1068,4 +1091,31 @@ pub(super) fn is_non_entity_german_label(first_word: &str) -> bool {
             | "Abrechnungskonto"
             | "Projektkontext"
     )
+}
+
+#[cfg(test)]
+mod shipping_tests {
+    use super::*;
+
+    #[test]
+    fn shipping_unclosed_backticks_keep_prose_and_find_inner_pairs() {
+        // Adversarial, synthetic Markdown line with no equal-length closer.
+        let mut text = String::new();
+        for n in 3..1800 {
+            text.extend(std::iter::repeat_n('`', n));
+            text.push(' ');
+        }
+        let start = text.len();
+        text.push_str("``x ` y`` tail");
+        let before = std::time::Instant::now();
+        let mut ranges = Vec::new();
+        scan_inline_backticks(&text, 0, text.len(), &mut ranges);
+        assert!(before.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(ranges.len(), 3);
+        assert_eq!(ranges[0].kind, RegionKind::Prose);
+        assert_eq!(ranges[0].end, start);
+        assert_eq!(ranges[1].kind, RegionKind::InlineCode);
+        assert_eq!(&text[ranges[1].start..ranges[1].end], "``x ` y``");
+        assert_eq!(ranges[2].kind, RegionKind::Prose);
+    }
 }

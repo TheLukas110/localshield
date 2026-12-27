@@ -26,8 +26,13 @@ use super::{
 /// Default wall-clock timeout for a native OS keychain call (5 seconds).
 pub const DEFAULT_OS_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum stdout/stderr bytes accepted from an OS keychain helper process (32 KiB).
+/// Output is bounded even if the native helper misbehaves.
 const MAX_HELPER_OUTPUT_BYTES: usize = 32 * 1024;
+// security -g can print hex and a second representation with four bytes per
+// octal escape. The command itself is limited by SecurityTool MAX_LINE_LEN.
+const MAC_PASSWORD_OUTPUT_BYTES: usize = 6 * super::MAX_CREDENTIAL_BYTES + 64;
+const MAC_COMMAND_BYTES: usize = 4096;
+const WINDOWS_BLOB_BYTES: usize = 5 * 512;
 
 /// Captured subprocess output with zeroizing buffers so secrets do not linger in RAM.
 pub struct SubprocessOutput {
@@ -111,10 +116,24 @@ impl SubprocessRunner for OsSubprocessRunner {
             reason: Cow::Borrowed("missing child stderr pipe"),
         })?;
 
-        let stdout_reader =
-            thread::spawn(move || read_bounded(stdout_pipe, MAX_HELPER_OUTPUT_BYTES));
-        let stderr_reader =
-            thread::spawn(move || read_bounded(stderr_pipe, MAX_HELPER_OUTPUT_BYTES));
+        let lookup =
+            backend == KeychainBackendKind::LinuxSecretService && args.first() == Some(&"lookup");
+        let stdout_reader = thread::spawn(move || {
+            if lookup {
+                // Drain external entries of arbitrary size so deletion can
+                // check the exit code. Even after stripping CRLF, a truncated
+                // prefix is always too large to pass get() validation.
+                read_bounded(stdout_pipe, super::MAX_CREDENTIAL_BYTES + 3, true)
+            } else {
+                read_bounded(stdout_pipe, MAX_HELPER_OUTPUT_BYTES, false)
+            }
+        });
+        let stderr_limit = if backend == KeychainBackendKind::MacOsKeychain {
+            MAC_PASSWORD_OUTPUT_BYTES
+        } else {
+            MAX_HELPER_OUTPUT_BYTES
+        };
+        let stderr_reader = thread::spawn(move || read_bounded(stderr_pipe, stderr_limit, false));
 
         let stdin_writer = if let Some(payload) = stdin_data {
             let owned = Zeroizing::new(payload.to_vec());
@@ -220,20 +239,25 @@ impl SubprocessRunner for OsSubprocessRunner {
     }
 }
 
-fn read_bounded<R: Read>(mut reader: R, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
-    let mut buf = Zeroizing::new(Vec::new());
-    let mut chunk = [0u8; 1024];
+fn read_bounded<R: Read>(
+    mut reader: R,
+    limit: usize,
+    drain_excess: bool,
+) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(limit));
+    let mut chunk = Zeroizing::new([0u8; 1024]);
     loop {
-        let n = reader.read(&mut chunk)?;
+        let n = reader.read(&mut chunk[..])?;
         if n == 0 {
             break;
         }
-        if buf.len().saturating_add(n) > limit {
+        let keep = n.min(limit - buf.len());
+        if keep != n && !drain_excess {
             return Err(io::Error::other(
                 "keychain helper output exceeded size limit",
             ));
         }
-        buf.extend_from_slice(&chunk[..n]);
+        buf.extend_from_slice(&chunk[..keep]);
     }
     Ok(buf)
 }
@@ -249,8 +273,11 @@ fn strip_single_trailing_newline(bytes: &[u8]) -> &[u8] {
 }
 
 fn decode_utf8_secret(raw: &[u8]) -> Result<SensitiveString, KeychainError> {
-    let trimmed = strip_single_trailing_newline(raw);
-    let text = std::str::from_utf8(trimmed).map_err(|_| KeychainError::InvalidSecret {
+    validate_utf8_secret(strip_single_trailing_newline(raw))
+}
+
+fn validate_utf8_secret(raw: &[u8]) -> Result<SensitiveString, KeychainError> {
+    let text = std::str::from_utf8(raw).map_err(|_| KeychainError::InvalidSecret {
         reason: Cow::Borrowed("keychain entry is not valid UTF-8"),
     })?;
     let secret = SensitiveString::new(text);
@@ -261,6 +288,44 @@ fn decode_utf8_secret(raw: &[u8]) -> Result<SensitiveString, KeychainError> {
 // ============================================================================
 // macOS Keychain backend (`/usr/bin/security`)
 // ============================================================================
+
+// security find-generic-password -g writes the password to stderr.
+// Printable ASCII is quoted verbatim, even if it looks like hex. When a
+// binary representation is present its bytes are authoritative.
+fn decode_macos_secret(stderr: &[u8]) -> Result<SensitiveString, KeychainError> {
+    let invalid = || KeychainError::InvalidSecret {
+        reason: Cow::Borrowed("invalid macOS keychain password response"),
+    };
+    let value = strip_single_trailing_newline(stderr)
+        .strip_prefix(b"password: ")
+        .ok_or_else(invalid)?;
+    if value.contains(&b'\n') || value.contains(&b'\r') {
+        return Err(invalid());
+    }
+    if let Some(quoted) = value
+        .strip_prefix(b"\"")
+        .and_then(|v| v.strip_suffix(b"\""))
+    {
+        return validate_utf8_secret(quoted);
+    }
+    let encoded = value.strip_prefix(b"0x").ok_or_else(invalid)?;
+    let hex_len = encoded.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    let (hex, rest) = encoded.split_at(hex_len);
+    let rest = rest.trim_ascii();
+    if hex_len == 0
+        || hex_len % 2 != 0
+        || hex_len > 2 * super::MAX_CREDENTIAL_BYTES
+        || !(rest.is_empty() || rest.len() >= 2 && rest.starts_with(b"\"") && rest.ends_with(b"\""))
+    {
+        return Err(invalid());
+    }
+    let mut decoded = Zeroizing::new(Vec::with_capacity(hex_len / 2));
+    for pair in hex.chunks_exact(2) {
+        let part = std::str::from_utf8(pair).map_err(|_| invalid())?;
+        decoded.push(u8::from_str_radix(part, 16).map_err(|_| invalid())?);
+    }
+    validate_utf8_secret(&decoded)
+}
 
 /// Native macOS Keychain backend using `/usr/bin/security`.
 ///
@@ -288,11 +353,15 @@ impl<R: SubprocessRunner> MacOsKeychainBackend<R> {
         if output.status_code == Some(44) {
             return KeychainError::NotFound;
         }
-        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let mut bytes = Zeroizing::new(output.stderr.to_vec());
+        bytes.make_ascii_lowercase();
+        let stderr_lower = std::str::from_utf8(&bytes).unwrap_or_default();
         if output.status_code == Some(36)
             || output.status_code == Some(128)
             || stderr_lower.contains("user interaction is not allowed")
             || stderr_lower.contains("canceled")
+            || stderr_lower.contains("cancelled")
+            || stderr_lower.contains("passphrase you entered is not correct")
             || stderr_lower.contains("denied")
             || stderr_lower.contains("locked")
         {
@@ -340,7 +409,7 @@ impl<R: SubprocessRunner> CredentialStore for MacOsKeychainBackend<R> {
                 reference.service(),
                 "-a",
                 reference.account(),
-                "-w",
+                "-g",
             ],
             None,
             self.timeout,
@@ -348,7 +417,7 @@ impl<R: SubprocessRunner> CredentialStore for MacOsKeychainBackend<R> {
         if output.status_code != Some(0) {
             return Err(self.classify_failure(&output));
         }
-        decode_utf8_secret(&output.stdout)
+        decode_macos_secret(&output.stderr)
     }
 
     fn set(
@@ -369,6 +438,13 @@ impl<R: SubprocessRunner> CredentialStore for MacOsKeychainBackend<R> {
         stdin_cmd.extend_from_slice(hex.as_bytes());
         stdin_cmd.push(b'\n');
         drop(hex);
+        if stdin_cmd.len() >= MAC_COMMAND_BYTES {
+            return Err(KeychainError::InvalidSecret {
+                reason: Cow::Borrowed(
+                    "encoded command exceeds macOS security -i limit (4096 bytes)",
+                ),
+            });
+        }
 
         let output = self.runner.run(
             KeychainBackendKind::MacOsKeychain,
@@ -377,18 +453,9 @@ impl<R: SubprocessRunner> CredentialStore for MacOsKeychainBackend<R> {
             Some(&stdin_cmd),
             self.timeout,
         )?;
-        if output.status_code != Some(0) {
+        // A failing command may still produce exit 0 at interactive EOF.
+        if output.status_code != Some(0) || !output.stderr.is_empty() {
             return Err(self.classify_failure(&output));
-        }
-        // `security -i` may exit 0 even when an interactive command fails on stderr.
-        if !output.stderr.is_empty() {
-            let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            if stderr_lower.contains("error")
-                || stderr_lower.contains("denied")
-                || stderr_lower.contains("not allowed")
-            {
-                return Err(self.classify_failure(&output));
-            }
         }
         Ok(())
     }
@@ -461,7 +528,9 @@ impl<R: SubprocessRunner> LinuxSecretServiceBackend<R> {
     }
 
     fn classify_failure(&self, output: &SubprocessOutput, allow_not_found: bool) -> KeychainError {
-        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let mut bytes = Zeroizing::new(output.stderr.to_vec());
+        bytes.make_ascii_lowercase();
+        let stderr_lower = std::str::from_utf8(&bytes).unwrap_or_default();
         if stderr_lower.contains("cannot autolaunch")
             || stderr_lower.contains("dbus")
             || stderr_lower.contains("d-bus")
@@ -490,6 +559,29 @@ impl<R: SubprocessRunner> LinuxSecretServiceBackend<R> {
         KeychainError::Internal {
             reason: Cow::Borrowed("Linux secret-tool command failed"),
         }
+    }
+
+    fn lookup(&self, reference: &CredentialRef) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
+        let output = self.runner.run(
+            KeychainBackendKind::LinuxSecretService,
+            "secret-tool",
+            &[
+                "lookup",
+                "service",
+                reference.service(),
+                "account",
+                reference.account(),
+            ],
+            None,
+            self.timeout,
+        )?;
+        if output.status_code != Some(0) {
+            return Err(self.classify_failure(&output, true));
+        }
+        if output.stdout.is_empty() {
+            return Err(KeychainError::NotFound);
+        }
+        Ok(output.stdout)
     }
 }
 
@@ -521,26 +613,7 @@ impl<R: SubprocessRunner> CredentialStore for LinuxSecretServiceBackend<R> {
     }
 
     fn get(&self, reference: &CredentialRef) -> Result<SensitiveString, KeychainError> {
-        let output = self.runner.run(
-            KeychainBackendKind::LinuxSecretService,
-            "secret-tool",
-            &[
-                "lookup",
-                "service",
-                reference.service(),
-                "account",
-                reference.account(),
-            ],
-            None,
-            self.timeout,
-        )?;
-        if output.status_code != Some(0) {
-            return Err(self.classify_failure(&output, true));
-        }
-        if output.stdout.is_empty() {
-            return Err(KeychainError::NotFound);
-        }
-        decode_utf8_secret(&output.stdout)
+        decode_utf8_secret(&self.lookup(reference)?)
     }
 
     fn set(
@@ -576,9 +649,11 @@ impl<R: SubprocessRunner> CredentialStore for LinuxSecretServiceBackend<R> {
     }
 
     fn delete(&self, reference: &CredentialRef) -> Result<bool, KeychainError> {
-        let existed = self.exists(reference)?;
-        if !existed {
-            return Ok(false);
+        // Deletion must also work for corrupt or non-UTF-8 values.
+        match self.lookup(reference) {
+            Ok(raw) => drop(raw),
+            Err(KeychainError::NotFound) => return Ok(false),
+            Err(error) => return Err(error),
         }
         let output = self.runner.run(
             KeychainBackendKind::LinuxSecretService,
@@ -806,7 +881,7 @@ impl<R: SubprocessRunner> CredentialStore for WindowsCredentialManagerBackend<R>
             });
         };
         let decoded = decode_base64(encoded)?;
-        decode_utf8_secret(&decoded)
+        validate_utf8_secret(&decoded)
     }
 
     fn set(
@@ -814,6 +889,12 @@ impl<R: SubprocessRunner> CredentialStore for WindowsCredentialManagerBackend<R>
         reference: &CredentialRef,
         secret: &SensitiveString,
     ) -> Result<(), KeychainError> {
+        let too_large = || KeychainError::InvalidSecret {
+            reason: Cow::Borrowed("Windows Credential Manager supports at most 2560 bytes"),
+        };
+        if secret.len() > WINDOWS_BLOB_BYTES {
+            return Err(too_large());
+        }
         validate_secret(secret)?;
         let target = Self::target_name(reference);
         let b64 = encode_base64(secret.expose().as_bytes());
@@ -825,6 +906,7 @@ impl<R: SubprocessRunner> CredentialStore for WindowsCredentialManagerBackend<R>
         drop(b64);
         let line = self.run_script(&invocation)?;
         match line.as_str() {
+            "ERROR:1783" => Err(too_large()),
             "OK" => Ok(()),
             "ACCESS_DENIED" => Err(KeychainError::AccessDenied),
             _ => Err(KeychainError::Internal {

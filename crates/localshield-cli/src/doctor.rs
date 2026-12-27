@@ -16,6 +16,7 @@ use localshield_vault::{CredentialStore, OsKeychain};
 use serde::Serialize;
 
 use crate::args::{DoctorOptions, OutputFormat};
+use crate::config::NerCliOverrides;
 use crate::default_audit_log_path;
 
 /// Status of a single diagnostic check.
@@ -88,6 +89,7 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     check_key_presence(&mut checks, "OPENAI_API_KEY");
 
     check_proxy_env(&mut checks);
+    check_policy_config(&mut checks);
 
     if !opts.no_probe {
         check_local_listener(&mut checks, opts.port);
@@ -140,56 +142,50 @@ fn check_base_url(
         return;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("0.0.0.0") {
-        checks.push(CheckItem {
-            name: var_name.to_owned(),
-            status: CheckStatus::Fail,
-            message: "points to 0.0.0.0 (violates Invariant 1: use 127.0.0.1)".to_owned(),
-        });
-        return;
-    }
-
-    let expected_v4 = format!("http://127.0.0.1:{port}");
-    let expected_v4_v1 = format!("http://127.0.0.1:{port}/v1");
-    let expected_lh = format!("http://localhost:{port}");
-    let expected_lh_v1 = format!("http://localhost:{port}/v1");
-    let trimmed_no_slash = lower.trim_end_matches('/');
-
-    let exact_ok = if expect_v1 {
-        trimmed_no_slash == expected_v4_v1 || trimmed_no_slash == expected_v4
-    } else {
-        trimmed_no_slash == expected_v4
+    // URL parsers normalize alternate IPv4 spellings, empty userinfo and
+    // dot segments. Require the literal loopback URL the client should use
+    // and never print the environment value, even on a successful check.
+    let path = if expect_v1 { "/v1" } else { "/" };
+    let expected = format!("http://127.0.0.1:{port}{path}");
+    let valid_spelling = |base: &str| {
+        trimmed.eq_ignore_ascii_case(base)
+            || (!expect_v1 && trimmed.eq_ignore_ascii_case(base.trim_end_matches('/')))
     };
-    if exact_ok {
-        checks.push(CheckItem {
-            name: var_name.to_owned(),
-            status: CheckStatus::Ok,
-            message: format!("configured for loopback proxy ({trimmed})"),
-        });
-    } else if trimmed_no_slash == expected_lh || trimmed_no_slash == expected_lh_v1 {
-        checks.push(CheckItem {
-            name: var_name.to_owned(),
-            status: CheckStatus::Warn,
-            message: format!("uses `localhost`; prefer `127.0.0.1` (`{hint}`)"),
-        });
-    } else if lower.starts_with("http://127.0.0.1:") {
-        checks.push(CheckItem {
-            name: var_name.to_owned(),
-            status: CheckStatus::Warn,
-            message: format!(
-                "points to a different loopback port than {port} (recommended: `{hint}`)"
-            ),
-        });
-    } else {
-        checks.push(CheckItem {
-            name: var_name.to_owned(),
-            status: CheckStatus::Fail,
-            message: format!(
-                "does not point to local 127.0.0.1:{port} proxy (recommended: `{hint}`)"
-            ),
-        });
-    }
+    let reason = match reqwest::Url::parse(trimmed) {
+        Err(_) => Some("invalid URL"),
+        Ok(url) if !url.username().is_empty() || url.password().is_some() => {
+            Some("must not contain credentials")
+        }
+        Ok(url) if url.query().is_some() || url.fragment().is_some() => {
+            Some("must not contain a query or fragment")
+        }
+        Ok(url) if url.scheme() != "http" => Some("must use http"),
+        Ok(url) if url.host_str() != Some("127.0.0.1") => Some("must use 127.0.0.1"),
+        Ok(url) if url.port_or_known_default() != Some(port) => Some("incorrect proxy port"),
+        Ok(url) if url.path() != path => Some("incorrect provider path"),
+        Ok(_)
+            if !valid_spelling(&expected)
+                && !(port == 80 && valid_spelling(&format!("http://127.0.0.1{path}"))) =>
+        {
+            Some("use the literal loopback URL")
+        }
+        Ok(_) => None,
+    };
+    let (status, message) = match reason {
+        Some(reason) => (
+            CheckStatus::Fail,
+            format!("{reason} (recommended: `{hint}`)"),
+        ),
+        None => (
+            CheckStatus::Ok,
+            format!("configured for loopback proxy ({expected})"),
+        ),
+    };
+    checks.push(CheckItem {
+        name: var_name.to_owned(),
+        status,
+        message,
+    });
 }
 
 fn check_key_presence(checks: &mut Vec<CheckItem>, var_name: &str) {
@@ -235,11 +231,14 @@ fn check_proxy_env(checks: &mut Vec<CheckItem>) {
         return;
     }
 
-    let no_proxy = std::env::var("NO_PROXY")
-        .or_else(|_| std::env::var("no_proxy"))
-        .unwrap_or_default();
-    let bypasses_loopback = no_proxy.split(',').map(str::trim).any(|entry| {
-        entry == "127.0.0.1" || entry.eq_ignore_ascii_case("localhost") || entry == "*"
+    let no_proxy = ["NO_PROXY", "no_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()));
+    // A localhost entry does not cover the IP literal used here.
+    let bypasses_loopback = no_proxy.is_some_and(|list| {
+        list.split(',')
+            .map(str::trim)
+            .any(|entry| matches!(entry, "127.0.0.1" | "127.0.0.0/8" | "*"))
     });
 
     if bypasses_loopback {
@@ -260,6 +259,33 @@ fn check_proxy_env(checks: &mut Vec<CheckItem>) {
                 set_vars.join(", ")
             ),
         });
+    }
+}
+
+/// BS-27: `doctor` must load the effective policy exactly like `localshield start`
+/// does, so invalid policy files or a missing required team policy
+/// (`LOCALSHIELD_REQUIRE_TEAM`) fail the checkup instead of passing with exit 0.
+fn check_policy_config(checks: &mut Vec<CheckItem>) {
+    match crate::config::load_with_ner(std::path::Path::new("."), None, &NerCliOverrides::default())
+    {
+        Ok(loaded) => {
+            let detail = if loaded.team_expiry.is_some() {
+                "signed team policy active and verified"
+            } else {
+                "global/project policy valid"
+            };
+            checks.push(CheckItem {
+                name: "policy_config".to_owned(),
+                status: CheckStatus::Ok,
+                message: format!("{detail} (same load path as `start`)"),
+            });
+        }
+        Err(_) => checks.push(CheckItem {
+            name: "policy_config".to_owned(),
+            status: CheckStatus::Fail,
+            message: "policy configuration rejected, check local rules and signed team policy"
+                .to_owned(),
+        }),
     }
 }
 

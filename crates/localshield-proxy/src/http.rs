@@ -1,10 +1,11 @@
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream;
 use localshield_core::{AuditError, PipelineStage, SensitiveString, ShieldError, VaultError};
@@ -18,7 +19,7 @@ use crate::{
     response,
 };
 
-const WORK_BUDGET: Duration = Duration::from_secs(2);
+const SHORT_WORK_BUDGET: Duration = Duration::from_secs(2);
 const BODY_BUDGET: Duration = Duration::from_secs(30);
 const JSON_CHUNK_SIZE: usize = 16 * 1024;
 
@@ -79,38 +80,17 @@ impl From<ShieldError> for Failure {
     }
 }
 
+mod diagnostics;
+pub(super) use diagnostics::unsupported_endpoint;
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        // Never echo provider bodies, panic payloads, arbitrary error reasons or URLs.
         match self {
-            Self::Shield(e) => error(
-                StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-                e.code(),
-            ),
-            Self::Upstream => error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "localshield_upstream_failure",
-            ),
-            Self::Stopped => (
-                StatusCode::SERVICE_UNAVAILABLE,
-                [
-                    (header::CONTENT_TYPE, "application/json"),
-                    (header::CONNECTION, "close"),
-                ],
-                r#"{"error":{"code":"localshield_proxy_stopped"}}"#,
-            )
-                .into_response(),
+            Self::Shield(e) => diagnostics::shield(e),
+            Self::Upstream => diagnostics::unavailable(false),
+            Self::Stopped => diagnostics::unavailable(true),
         }
     }
-}
-
-fn error(status: StatusCode, code: &'static str) -> Response {
-    (
-        status,
-        [(header::CONTENT_TYPE, "application/json")],
-        format!(r#"{{"error":{{"code":"{code}"}}}}"#),
-    )
-        .into_response()
 }
 
 fn expired(stage: PipelineStage, duration: Duration) -> ShieldError {
@@ -120,56 +100,88 @@ fn expired(stage: PipelineStage, duration: Duration) -> ShieldError {
     }
 }
 
+// The asynchronous owner's drop path runs on timeout, cancellation and client
+// disconnect even though an already-running spawn_blocking task cannot be aborted.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+pub(super) struct WorkCancellation {
+    flag: Arc<AtomicBool>,
+    shutdown: Option<watch::Receiver<bool>>,
+}
+
+impl WorkCancellation {
+    pub fn cancelled(&self) -> bool {
+        self.flag.load(Ordering::Acquire) || self.shutdown.as_ref().is_some_and(|rx| *rx.borrow())
+    }
+
+    fn session(&self, shared: &Session) -> Session {
+        Session {
+            pipeline: Arc::new(
+                (*shared.pipeline)
+                    .clone()
+                    .with_cancel_flag(Arc::clone(&self.flag)),
+            ),
+            id: shared.id.clone(),
+            mutation_lock: Arc::clone(&shared.mutation_lock),
+            thinking: Arc::clone(&shared.thinking),
+        }
+    }
+}
+
 // The worker owns only the transformation. A timed-out or cancelled worker can never
 // initiate network I/O, and holds an `InFlightGuard` until the blocking thread exits so
 // shutdown waits for all reserve/redact workers before completing.
 async fn worker<T: Send + 'static>(
     stage: PipelineStage,
+    budget: Duration,
     tracker: &Arc<InFlightTracker>,
     hub: &Arc<CancelHub>,
     cancel: &mut Option<watch::Receiver<bool>>,
-    job: impl FnOnce(Option<&watch::Receiver<bool>>) -> Result<T> + Send + 'static,
+    job: impl FnOnce(&WorkCancellation) -> Result<T> + Send + 'static,
 ) -> std::result::Result<T, Failure> {
     if is_cancelled(cancel, hub) {
         return Err(Failure::Stopped);
     }
     let worker_guard = tracker.enter();
-    let worker_cancel = cancel.clone();
+    let owner = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+    let worker_cancel = WorkCancellation {
+        flag: Arc::clone(&owner.0),
+        shutdown: cancel.clone(),
+    };
     let worker_hub = Arc::clone(hub);
     let handle = tokio::task::spawn_blocking(move || {
         let _guard = worker_guard;
-        if is_cancelled(&worker_cancel, &worker_hub) {
+        if worker_cancel.cancelled() || worker_hub.is_cancelled() {
             return Err(Failure::Stopped);
         }
-        match job(worker_cancel.as_ref()) {
-            Ok(val) => {
-                if is_cancelled(&worker_cancel, &worker_hub) {
-                    Err(Failure::Stopped)
-                } else {
-                    Ok(val)
-                }
-            }
-            Err(err) => {
-                if is_cancelled(&worker_cancel, &worker_hub) {
-                    Err(Failure::Stopped)
-                } else {
-                    Err(Failure::Shield(err))
-                }
-            }
+        let result = job(&worker_cancel);
+        if worker_cancel.cancelled() || worker_hub.is_cancelled() {
+            return Err(Failure::Stopped);
         }
+        result.map_err(Failure::Shield)
     });
     tokio::select! {
         biased;
         () = wait_cancelled(cancel, hub) => Err(Failure::Stopped),
-        res = timeout(WORK_BUDGET, handle) => {
-            res.map_err(|_| Failure::Shield(expired(stage, WORK_BUDGET)))?
+        res = timeout(budget, handle) => {
+            res.map_err(|_| Failure::Shield(expired(stage, budget)))?
                 .map_err(|_| Failure::Shield(ShieldError::Panicked { stage }))?
         }
     }
 }
 
 fn media_type(headers: &HeaderMap) -> Result<&str> {
-    if headers.contains_key(header::CONTENT_ENCODING)
+    let mut encodings = headers.get_all(header::CONTENT_ENCODING).iter();
+    if encodings
+        .next()
+        .is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"identity"))
+        || encodings.next().is_some()
         || headers.get_all(header::CONTENT_TYPE).iter().count() != 1
     {
         return Err(malformed());
@@ -263,12 +275,19 @@ pub(crate) async fn forward(
     let req_host = host.clone();
     let (safe, streaming) = worker(
         PipelineStage::Parse,
+        proxy.work_budget,
         &proxy.tracker,
         &hub,
         &mut cancel,
         move |worker_cancel| {
             let raw = std::str::from_utf8(&input).map_err(|_| malformed())?;
-            request::rewrite(&session, protocol, &req_host, raw, worker_cancel)
+            request::rewrite(
+                &worker_cancel.session(&session),
+                protocol,
+                &req_host,
+                raw,
+                Some(worker_cancel),
+            )
         },
     )
     .await?;
@@ -285,6 +304,7 @@ pub(crate) async fn forward(
                 let auth = auth.clone();
                 let value = worker(
                     PipelineStage::Vault,
+                    SHORT_WORK_BUDGET,
                     &proxy.tracker,
                     &hub,
                     &mut cancel,
@@ -316,6 +336,7 @@ pub(crate) async fn forward(
                 let auth = auth.clone();
                 let value = worker(
                     PipelineStage::Vault,
+                    SHORT_WORK_BUDGET,
                     &proxy.tracker,
                     &hub,
                     &mut cancel,
@@ -364,13 +385,6 @@ pub(crate) async fn forward(
         return Err(Failure::Stopped);
     }
     let status = upstream.status();
-    if !status.is_success() {
-        if status.is_client_error() || status.is_server_error() {
-            return Ok(error(status, "localshield_upstream_error"));
-        }
-        return Err(Failure::Upstream);
-    }
-    let kind = media_type(upstream.headers())?;
     let mut reply_headers = passthrough(
         upstream.headers(),
         &[
@@ -381,6 +395,21 @@ pub(crate) async fn forward(
         ],
     )?;
     reply_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if status.is_client_error() || status.is_server_error() {
+        let mut reply = tokio::select! {
+            biased;
+            () = wait_cancelled(&mut cancel, &hub) => return Err(Failure::Stopped),
+            res = timeout(BODY_BUDGET, diagnostics::provider(&mut upstream)) => {
+                res.map_err(|_| expired(PipelineStage::Rehydrate, BODY_BUDGET))??
+            }
+        };
+        reply.headers_mut().extend(reply_headers);
+        return Ok(reply);
+    }
+    if !status.is_success() {
+        return Err(Failure::Upstream);
+    }
+    let kind = media_type(upstream.headers())?;
     let body = if streaming && kind.eq_ignore_ascii_case("text/event-stream") {
         reply_headers.insert(
             header::CONTENT_TYPE,
@@ -390,6 +419,7 @@ pub(crate) async fn forward(
         let resolver_session = Arc::clone(&session);
         let resolved_items: Arc<Mutex<Vec<ResolvedItem>>> = Arc::new(Mutex::new(Vec::new()));
         let resolver_items = Arc::clone(&resolved_items);
+        let history = Arc::clone(&session.thinking);
         let sse = SseRehydrator::with_resolver(protocol, move |key, target| {
             let Some(entry) = resolver_session.pipeline.resolve_placeholder_entry(
                 &resolver_session.id,
@@ -408,7 +438,8 @@ pub(crate) async fn forward(
                 placeholder: key.clone(),
             });
             Ok(Some(entry.original))
-        });
+        })
+        .with_thinking_observer(move |digest| history.remember(digest));
         let stream_guard = proxy.tracker.enter();
         stream_body(
             upstream,
@@ -429,7 +460,7 @@ pub(crate) async fn forward(
         let input = tokio::select! {
             biased;
             () = wait_cancelled(&mut cancel, &hub) => return Err(Failure::Stopped),
-            res = timeout(BODY_BUDGET, read_json(&mut upstream)) => {
+            res = timeout(BODY_BUDGET, read_json(&mut upstream, LIMIT)) => {
                 res.map_err(|_| expired(PipelineStage::Rehydrate, BODY_BUDGET))??
             }
         };
@@ -439,11 +470,18 @@ pub(crate) async fn forward(
         let session = proxy.session;
         let output = worker(
             PipelineStage::Rehydrate,
+            proxy.work_budget,
             &proxy.tracker,
             &hub,
             &mut cancel,
             move |worker_cancel| {
-                response::rewrite(&session, protocol, &host, input.expose(), worker_cancel)
+                response::rewrite(
+                    &worker_cancel.session(&session),
+                    protocol,
+                    &host,
+                    input.expose(),
+                    Some(worker_cancel),
+                )
             },
         )
         .await?;
@@ -468,10 +506,11 @@ const OPENAI_HEADERS: &[&str] = &[
 
 async fn read_json(
     upstream: &mut reqwest::Response,
+    limit: usize,
 ) -> std::result::Result<SensitiveString, Failure> {
     let mut input = Vec::new();
     while let Some(chunk) = upstream.chunk().await.map_err(|_| Failure::Upstream)? {
-        if chunk.len() > LIMIT - input.len() {
+        if chunk.len() > limit - input.len() {
             return Err(malformed().into());
         }
         input.extend_from_slice(&chunk);
@@ -575,6 +614,7 @@ fn stream_body(
                 let step_items = Arc::clone(&resolved_items);
                 let (next, output) = worker(
                     PipelineStage::Rehydrate,
+                    SHORT_WORK_BUDGET,
                     &tracker,
                     &hub,
                     &mut cancel,
@@ -587,7 +627,7 @@ fn stream_body(
                             }
                             None => (None, sse.finish()?),
                         };
-                        if worker_cancel.is_some_and(|rx| *rx.borrow()) {
+                        if worker_cancel.cancelled() {
                             return Err(expired(PipelineStage::Rehydrate, Duration::ZERO));
                         }
                         let items = {
@@ -599,7 +639,12 @@ fn stream_body(
                         if !items.is_empty() {
                             let latency_us =
                                 u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                            record_rehydrated_batch(&step_session, &step_host, items, latency_us)?;
+                            record_rehydrated_batch(
+                                &worker_cancel.session(&step_session),
+                                &step_host,
+                                items,
+                                latency_us,
+                            )?;
                         }
                         Ok((next, output))
                     },

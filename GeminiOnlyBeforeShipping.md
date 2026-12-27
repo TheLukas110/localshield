@@ -1,6 +1,6 @@
 # GeminiOnlyBeforeShipping — Ausgelagerte Pre-Ship-Aufgaben (`localshield`)
 
-**Ausgelagert aus:** [BeforeShipping.md](BeforeShipping.md) · **Datum:** 2026-12-26 · **Geprüfter Commit:** `de22086` (`main`) · **Umfang:** 10 von 38 Pre-Ship-Befunden (~1/4), gebündelt nach disjunkten Modulen (Desktop-App/Tauri-Shell/WebView-UI, Packaging/Desktop-CI, P4.3-Monatsberichte & Doku-/Repo-Kleinkram) für konfliktfreie Parallelbearbeitung.
+**Ausgelagert aus:** [BeforeShipping.md](BeforeShipping.md) · **Datum:** 2026-12-26 · **Geprüfter Commit:** `de22086` (`main`) · **Umfang:** 8 von 38 Pre-Ship-Befunden (~1/4 des Gesamtaufwands), gebündelt nach disjunkten Modulen (Desktop-App/Tauri-Shell/WebView-UI & P4.3-Monatsberichte) für konfliktfreie Parallelbearbeitung.
 
 ---
 
@@ -9,9 +9,9 @@
 | Schweregrad | Anzahl | Entwickler | Kunde | Beide |
 |---|---:|---:|---:|---:|
 | **HIGH** | **3** | 0 | 2 | 1 |
-| **MEDIUM** | **5** | 1 | 1 | 3 |
-| **LOW** | **2** | 1 | 1 | 0 |
-| **Gesamt** | **10** | **2** | **4** | **4** |
+| **MEDIUM** | **4** | 1 | 1 | 2 |
+| **LOW** | **1** | 0 | 1 | 0 |
+| **Gesamt** | **8** | **1** | **4** | **3** |
 
 ---
 
@@ -26,9 +26,7 @@
 | [BS-30](#bs-30) | `MEDIUM` | Kunde | Desktop Shell & UI | Startup-Event-Race (`Pausiert`), fehlendes macOS Dock `RunEvent::Reopen`, Setup-Assistent dauerhaft `WARN` & ohne PowerShell-Cards |
 | [BS-31](#bs-31) | `MEDIUM` | Beide | Desktop UI & IPC | Policy-Editor bricht bei validen CLI-Policies mit `ALLOW`/`REDACT_REVERSIBLE` (oder Float `max_seq_len`) mit opakem IPC-Fehler |
 | [BS-32](#bs-32) | `MEDIUM` | Entwickler | `localshield-desktop`, CLI | Arbitrary-Path-IPC ohne `O_NOFOLLOW`, nicht-atomarer Policy-Rollback, Pfad-Leaks in `Debug`-Impls |
-| [BS-33](#bs-33) | `MEDIUM` | Beide | Packaging, Icons & CI | Fehlende MIT-Lizenz im Bundle, unvollständige `.icns`/`.ico`, Windows-Signing-Bugs, Ubuntu-only Desktop-CI, 36 gedriftete Lockfile-Crates |
 | [BS-37](#bs-37) | `LOW` | Kunde | `apps/desktop/ui` | Fehlende `catch`-Handler, `(Pausiert)`-Label im `Error`-Zustand, 6 deutsche Rest-Strings im EN-Modus, fehlendes `Enter`/`:disabled`-CSS |
-| [BS-38](#bs-38) | `LOW` | Entwickler | Repo & Doku | `.gitignore` ohne `__pycache__/`, fehlendes `librsvg2-dev` in `apps/desktop/README.md`, `Cargo.toml`-Metadaten, defekter `HANDOFF.md`-Anker |
 
 ---
 
@@ -200,32 +198,6 @@ Unnötig breite Datei-Überschreibungsfläche im IPC, nicht-atomarer Policy-Roll
 
 ---
 
-### <a id="bs-33"></a>BS-33 — Desktop-Packaging, Icons & CI-Lücken: fehlende MIT-Lizenz im Bundle, unvollständige `.icns`/`.ico`, Windows-Signing-Bugs, Ubuntu-only Desktop-CI & 36 gedriftete Lockfile-Crates
-**Schweregrad:** `MEDIUM` | **Perspektive:** Beide | **Komponente:** `apps/desktop/src-tauri`, `.github/workflows/ci.yml`
-**Fundstellen:**
-- [apps/desktop/src-tauri/tauri.conf.json](apps/desktop/src-tauri/tauri.conf.json#L25-L39)
-- [apps/desktop/src-tauri/package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L24-L41)
-- [apps/desktop/src-tauri/package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L79-L85)
-- [.github/workflows/ci.yml](.github/workflows/ci.yml#L50-L84)
-- [apps/desktop/src-tauri/tests/test_packaging.py](apps/desktop/src-tauri/tests/test_packaging.py#L12)
-
-**Befund & Ursache:**
-1. **Fehlende Lizenz-Metadaten im Desktop-Bundle:** `tauri.conf.json:25-39` lässt `bundle.license`, `bundle.licenseFile` und `bundle.copyright` weg (Verstoß gegen MIT-Notice-Pflicht in `LICENSE:10-11` für MSI/NSIS/DMG/DEB).
-2. **Unvollständige macOS/Windows-Icons:** Header-Analyse von `icon.icns` (2.155 B) zeigt nur `icp5` (32×32), `ic07` (128×128), `ic08` (256×256) — es fehlen 16×16, 512×512, 1024×1024 und alle Retina-`@2x`-Größen; `icon.ico` enthält nur 2 PNG-Einträge (`32×32`, `256×256`) ohne `16×16`/`48×48` (und ohne BMP-Eintrag für 32×32). `icon.png` ist unreferenziert.
-3. **Windows-Signing-Bugs in `package_desktop.py`:** `sign_and_verify("win32")` ([package_desktop.py](apps/desktop/src-tauri/package_desktop.py#L79-L85)) vergleicht gegen das ungetrimmte `$env:WINDOWS_CERTIFICATE_THUMBPRINT` (während `signing_config` trimmt → Whitespaces/CR im CI-Secret brechen die Verifikation nach erfolgreicher Signierung), und Zeile `39` nutzt unverschlüsseltes `http://timestamp.digicert.com` statt `https://`.
-4. **CI-Lücken & Lockfile-Drift:** `desktop-shell` läuft in CI nur auf `ubuntu-latest` (nie auf macOS/Windows), `msrv` prüft `apps/desktop/src-tauri/Cargo.toml` nicht, `test_packaging.py` läuft nie in CI (und scheitert vom Repo-Root wegen `import package_desktop`), und `Cargo.lock` vs. `apps/desktop/src-tauri/Cargo.lock` weichen bei 36 gemeinsamen Crates ab.
-
-**Reproduktion / Nachweis:**
-Empirische Header-Prüfung: `ICNS: b'icns' 2155 [('icp5', 209), ('ic07', 610), ('ic08', 1328)]`, `ICO: [(32, 32, 32, 201, 'PNG'), (256, 256, 32, 1320, 'PNG')]`; `python3 -m unittest discover -s apps/desktop/src-tauri/tests` vom Repo-Root → `ModuleNotFoundError: No module named 'package_desktop'`.
-
-**Auswirkung (Entwickler / Kunde):**
-Installationspakete ohne MIT-Lizenzhinweis und mit unscharfen Retina-/Taskbar-Icons, fehleranfällige Windows-Release-Signierung sowie ungetestete macOS/Windows-Desktop-Builds in CI.
-
-**Empfohlene Behebung (ohne Scope-Creep):**
-`license`/`licenseFile`/`copyright` in `tauri.conf.json` ergänzen; `icon.icns`/`icon.ico` vollständig über `cargo tauri icon` aus einer 1024×1024-Vorlage erzeugen; in `package_desktop.py` getrimmten Thumbprint an PowerShell übergeben und `https://timestamp.digicert.com` setzen; `desktop-shell`-CI auf macOS/Windows + `test_packaging.py` + `src-tauri`-MSRV erweitern und gemeinsame Patch-Versionen in den Lockfiles angleichen.
-
----
-
 ## LOW
 
 ### <a id="bs-37"></a>BS-37 — WebView-UI-Feinschliff: fehlende `catch`-Handler, falsches `(Pausiert)`-Label im `Error`-Zustand, 6 deutsche Rest-Strings im EN-Modus & fehlendes `Enter`/`:disabled`-Styling
@@ -250,28 +222,3 @@ Widersprüchliches Status-Label bei Fehlern, gemischte DE/EN-Oberfläche und kle
 
 **Empfohlene Behebung (ohne Scope-Creep):**
 `t(\`status_${status}\`)` in `app.js:341` nutzen, `catch`-Handler ergänzen, die 6 Strings lokalisieren, `Enter`-Key-Handler auf `#dict-new-term` und `:disabled`-CSS hinzufügen.
-
----
-
-### <a id="bs-38"></a>BS-38 — Kleinere Release-Hygiene- & Doku-Mängel (`.gitignore`, `librsvg2-dev`, `Cargo.toml`-Metadaten, defekter `HANDOFF.md`-Anker)
-**Schweregrad:** `LOW` | **Perspektive:** Entwickler | **Komponente:** Repository & Dokumentation
-**Fundstellen:**
-- [.gitignore](.gitignore#L1-L73)
-- [apps/desktop/README.md](apps/desktop/README.md#L16)
-- [Cargo.toml](Cargo.toml#L5-L10)
-- [HANDOFF.md](HANDOFF.md#L436)
-
-**Befund & Ursache:**
-1. `.gitignore` ignoriert `__pycache__/` und `*.py[cod]` nicht, sodass normale Python-Testläufe untracked Dateien erzeugen.
-2. `apps/desktop/README.md:16` nennt `librsvg2-dev` nicht bei den Ubuntu/Debian-Systempaketen (obwohl `.github/workflows/ci.yml:68` es installiert).
-3. `[workspace.package]` (`Cargo.toml:5-10`) und `apps/desktop/src-tauri/Cargo.toml` enthalten noch keine `repository`/`homepage`/`readme`-Metadaten.
-4. `HANDOFF.md:436` verlinkt auf `[P0-Fälle](AstraTest.md#p0--zugangsdaten)` (Anker existiert nicht).
-
-**Reproduktion / Nachweis:**
-Link- und Dateiprüfung auf `HEAD` (`de22086`).
-
-**Auswirkung (Entwickler / Kunde):**
-Unnötig verschmutzter Arbeitsbaum bei Python-Tests, unvollständiger Linux-Build-Hinweis und ein toter interner Link.
-
-**Empfohlene Behebung (ohne Scope-Creep):**
-`__pycache__/` & `*.py[cod]` in `.gitignore` aufnehmen, `librsvg2-dev` in `apps/desktop/README.md:16` ergänzen, `HANDOFF.md:436` korrigieren und Paket-Metadaten vor crates.io-/Public-Release füllen.

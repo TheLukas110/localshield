@@ -120,6 +120,7 @@ fn rows<'a>(
     format: Format,
     known: &HashSet<(usize, usize)>,
 ) -> Result<&'a str, DetectorError> {
+    let mut have_row = false;
     while !input.is_empty() {
         if format == Format::Sql {
             let Some(rest) = input.trim_start().strip_prefix('(') else {
@@ -131,8 +132,18 @@ fn rows<'a>(
         }
         let (fields, after) = row(input, format)?;
         if fields.len() != columns.len() {
+            // A final, non-delimited summary is outside the export. Never
+            // discard ragged rows or silently skip later credential rows.
+            if have_row
+                && matches!(format, Format::Csv(_))
+                && fields.len() == 1
+                && after.trim().is_empty()
+            {
+                break;
+            }
             return Err(invalid());
         }
+        have_row = true;
         for (&key, range) in columns.iter().zip(fields) {
             if let Some(key) = key {
                 cell(scan, key, input, range, format, known)?;
@@ -156,7 +167,7 @@ fn column(label: &str) -> &str {
         .trim_matches(['"', '`', '[', ']'])
 }
 
-fn csv_header_cell(raw: &str) -> Option<(&str, bool)> {
+fn csv_header_cell(raw: &str) -> Option<&str> {
     let trimmed = raw.trim().trim_start_matches('\u{feff}');
     let quoted = trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"');
     let inner = if quoted {
@@ -181,39 +192,30 @@ fn csv_header_cell(raw: &str) -> Option<(&str, bool)> {
     {
         return None;
     }
-    let extended = (!quoted && words.len() > 1) || inner.contains(['.', ':', '-']);
-    Some((inner, extended))
+    Some(inner)
 }
 
 fn csv_header(line: &str, next: &str) -> Option<(u8, Vec<Option<Key>>)> {
     let line = line.trim_end_matches('\r');
-    let indented = line.starts_with([' ', '\t']);
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    let next_line = next.lines().next()?;
     for delim in *b",;\t" {
         let ch = char::from(delim);
-        if !line.contains(ch) {
+        if !line.contains(ch) || !next_line.contains(ch) {
             continue;
         }
         let mut columns = Vec::new();
-        let mut extended = false;
         let mut valid = true;
         for part in line.split(ch) {
-            let Some((name, ext)) = csv_header_cell(part) else {
+            let Some(name) = csv_header_cell(part) else {
                 valid = false;
                 break;
             };
-            extended |= ext;
             columns.push(structured::named_key(name));
         }
         if !valid || columns.len() < 2 || !columns.iter().any(Option::is_some) {
-            continue;
-        }
-        // Require non-indented header and a matching delimiter on the immediately
-        // following data row when a header relies on extended cell syntax (spaces,
-        // dotted/colon names) or non-comma separators, avoiding false positives
-        // on prose, code arguments (`state.token, status`), or semicolon statements.
-        if (extended || delim != b',')
-            && (indented || !next.lines().next().is_some_and(|row| row.contains(ch)))
-        {
             continue;
         }
         return Some((delim, columns));
@@ -235,6 +237,42 @@ fn csv(scan: &mut Scan<'_>, known: &HashSet<(usize, usize)>) -> Result<(), Detec
 fn take_word<'a>(input: &'a str, keyword: &str) -> Option<&'a str> {
     let (word, rest) = input.trim_start().split_at_checked(keyword.len())?;
     (word.eq_ignore_ascii_case(keyword) && !rest.starts_with(char::is_alphanumeric)).then_some(rest)
+}
+
+// Recognize a COPY statement only at a statement boundary with a
+// PostgreSQL stdin source. A prose fragment is not a malformed export.
+fn copy_from_stdin<'a>(text: &str, op: &str, columns: &'a str) -> Option<&'a str> {
+    let start = op.as_ptr() as usize - text.as_ptr() as usize;
+    let prefix = text[..start].trim_end_matches([' ', '\t', '\r']);
+    if !prefix.is_empty() && !prefix.ends_with([';', '\n']) {
+        return None;
+    }
+    // COPY column names may contain semicolons and parentheses inside
+    // double quotes. A second unquoted '(' starts a different construct.
+    let mut quoted = false;
+    for (i, b) in columns.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b';' | b'(' if !quoted => return None,
+            b')' if !quoted => {
+                let source = take_word(&columns[i + 1..], "from")?;
+                let tail = take_word(source, "stdin")?.trim_start().strip_prefix(';')?;
+                let (suffix, body) = tail.split_once('\n')?;
+                // A query string ending here cannot own the following source
+                // lines. SQL comments after the terminator still allow data.
+                if suffix
+                    .trim_start()
+                    .trim_start_matches('\\')
+                    .starts_with(['"', '\'', '`'])
+                {
+                    return None;
+                }
+                return Some(body);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub(super) fn scan(
@@ -268,7 +306,14 @@ pub(super) fn scan(
             continue;
         }
         let input = &text[pos + 1..];
-        // Do not interpret COPY calls or function arguments as exports.
+        let copy_body = if copy {
+            let Some(body) = copy_from_stdin(text, op, input) else {
+                continue;
+            };
+            Some(body)
+        } else {
+            None
+        };
         let (fields, rest) = row(input, Format::Sql)?;
         let mut columns = Vec::with_capacity(fields.len());
         for range in fields {
@@ -306,14 +351,8 @@ pub(super) fn scan(
             if let Some(body) = take_word(rest, "values") {
                 rows(scan, body, &columns, Format::Sql, known)?;
             }
-        } else if copy {
-            if let Some(body) = take_word(rest, "from")
-                .and_then(|s| take_word(s, "stdin"))
-                .and_then(|s| s.trim_start().strip_prefix(';'))
-                .and_then(|s| s.split_once('\n').map(|(_, body)| body))
-            {
-                rows(scan, body, &columns, Format::Copy, known)?;
-            }
+        } else if let Some(body) = copy_body {
+            rows(scan, body, &columns, Format::Copy, known)?;
         }
     }
     Ok(())

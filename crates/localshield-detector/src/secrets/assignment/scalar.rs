@@ -281,7 +281,16 @@ fn properties(mut rhs: &str) -> (Option<&str>, &str) {
 
 impl<'a> Anchors<'a> {
     fn lookup(&mut self, text: &'a str, before: usize, alias: &str) -> Option<(usize, usize)> {
-        for line in text[self.through..before].split_inclusive('\n') {
+        // A binding after a block comment can revisit an earlier operator.
+        // Never consult a future anchor or slice backwards through the index.
+        if before <= self.through {
+            return self
+                .offsets
+                .get(alias)
+                .copied()
+                .filter(|(offset, _)| *offset < before);
+        }
+        for line in text.get(self.through..before)?.split_inclusive('\n') {
             if !line.ends_with('\n') {
                 break;
             }

@@ -128,6 +128,18 @@ pub trait Detector: Send + Sync {
     fn stage(&self) -> DetectorStage;
     /// Scans `input` and returns all findings.
     fn detect(&self, input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError>;
+
+    /// Like [`Self::detect`], but long-running implementations can also check
+    /// the request's cancellation and deadline between units of work. A check
+    /// failure must discard partial results and propagate the error.
+    fn detect_guarded(
+        &self,
+        input: &ScanInput<'_>,
+        check: &dyn Fn() -> Result<(), DetectorError>,
+    ) -> Result<Vec<Finding>, DetectorError> {
+        check()?;
+        self.detect(input)
+    }
 }
 
 /// Verifies the [`Detector`] contract for `findings` produced on `input`.

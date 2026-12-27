@@ -7,6 +7,16 @@
 /lcov.info
 /tarpaulin-report.*
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local code index and internal working material
+/.spannercg/
+/P2_2_AgentsThoughtProcess.md
+/Softwarelücken_im_KI-Ökosystem_(H2_2026).pdf
+/ANLEITUNG.md
+
 # Fuzzing / Property testing / Benchmarks
 /fuzz/corpus/
 /fuzz/artifacts/

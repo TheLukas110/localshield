@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, Read};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Stdout};
-use tokio::process::{ChildStdin, ChildStdout, Command};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, mpsc};
 use zeroize::Zeroizing;
 
@@ -112,7 +112,7 @@ async fn receive(rpc: &Arc<Rpc>, pipe: ChildStdout, out: &Mutex<Stdout>) -> io::
 /// Launch a trusted local server without invoking a shell. Only JSON-RPC is
 /// written to stdout. Never inherit untrusted server diagnostics.
 pub async fn wrap(command: &[OsString], pipeline: FailClosedPipeline) -> io::Result<()> {
-    wrap_inner(command, pipeline, Vec::new()).await
+    wrap_inner(command, pipeline, Vec::new(), std::future::pending()).await
 }
 
 /// Launch a trusted local server while injecting OS keychain credentials exclusively
@@ -124,19 +124,56 @@ pub async fn wrap_with_credentials(
     bindings: &[McpStdioEnvBinding],
     store: &dyn CredentialStore,
 ) -> io::Result<()> {
+    wrap_with_shutdown(command, pipeline, bindings, store, std::future::pending()).await
+}
+
+/// Run a local MCP server, terminating and reaping the child on shutdown.
+/// Empty bindings do not access the credential store.
+pub async fn wrap_with_shutdown(
+    command: &[OsString],
+    pipeline: FailClosedPipeline,
+    bindings: &[McpStdioEnvBinding],
+    store: &dyn CredentialStore,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
     let resolved = resolve_stdio_env(bindings, store)
         .map_err(|_| io::Error::other("MCP keychain credentials unavailable"))?;
-    wrap_inner(command, pipeline, resolved).await
+    wrap_inner(command, pipeline, resolved, shutdown).await
+}
+
+async fn terminate(child: &mut Child) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        // The child's own process group includes shell-launched helpers.
+        // Its PID cannot be reused until we reap it below.
+        if let Some(pid) = child.id().and_then(|id| Pid::from_raw(id as i32)) {
+            match kill_process_group(pid, Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {
+                    child.wait().await?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    child.kill().await?;
+                    return Err(error.into());
+                }
+            }
+        }
+    }
+    child.kill().await
 }
 
 async fn wrap_inner(
     command: &[OsString],
     pipeline: FailClosedPipeline,
     injected_env: Vec<(String, SensitiveString)>,
+    shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let (program, args) = command.split_first().ok_or_else(stopped)?;
     let rpc = Rpc::new(Arc::new(pipeline), "mcp-stdio", true).map_err(|_| stopped())?;
     let mut cmd = Command::new(program);
+    #[cfg(unix)]
+    cmd.process_group(0);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -147,12 +184,13 @@ async fn wrap_inner(
     }
     let child_res = cmd.spawn();
     // Immediately drop and zeroize all resolved credentials in the parent process.
+    drop(cmd);
     drop(injected_env);
     let mut child = child_res.map_err(|_| stopped())?;
     let out = Mutex::new(tokio::io::stdout());
     let input = child.stdin.take().ok_or_else(stopped)?;
     let output = child.stdout.take().ok_or_else(stopped)?;
-    let result = {
+    let transport = async {
         let recv = receive(&rpc, output, &out);
         tokio::pin!(recv);
         tokio::select! {
@@ -163,16 +201,24 @@ async fn wrap_inner(
             result = &mut recv => result,
         }
     };
-    if result.is_err() {
-        child.kill().await?;
-        return result;
+    tokio::pin!(shutdown);
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => return terminate(&mut child).await,
+        result = transport => if let Err(error) = result {
+            terminate(&mut child).await?;
+            return Err(error);
+        },
     }
-    match timeout(WORK, child.wait()).await {
-        Ok(Ok(status)) if status.success() => Ok(()),
-        Ok(_) => Err(stopped()),
-        Err(_) => {
-            child.kill().await?;
-            Err(stopped())
+    tokio::select! {
+        _ = shutdown => terminate(&mut child).await,
+        result = timeout(WORK, child.wait()) => match result {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(_) => Err(stopped()),
+            Err(_) => {
+                terminate(&mut child).await?;
+                Err(stopped())
+            }
         }
     }
 }

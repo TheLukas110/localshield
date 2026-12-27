@@ -18,6 +18,18 @@ Ein in der Projektdatei gewähltes Preset überschreibt das globale Preset. Ein 
 Schlüssel globale Regeln. Tabellen werden rekursiv zusammengeführt, einzelne Werte und
 Listen unter `[policy]` werden ersetzt. Die beiden `dictionary`-Listen werden vereinigt.
 
+Preset-Vergleich (BS-23, Stand der Implementierung):
+
+| Preset | Secrets | DACH/EU-PII | Kreditkarten | NER-Konfidenzschwelle |
+|---|---|---|---|---|
+| `dev-strict` (Standard) | `BLOCK` | `REDACT_REVERSIBLE` | `REDACT_REVERSIBLE` | unverändert (Default 5800 bp Prosa / 8000 bp Code) |
+| `dach-kmu-dsgvo` | `BLOCK` | `REDACT_REVERSIBLE` | `REDACT_REVERSIBLE` | unverändert — derzeit identische Regeln wie `dev-strict` |
+| `kanzlei-203-stgb` | `BLOCK` | `REDACT_REVERSIBLE` | `BLOCK` | unverändert — `min_ner_confidence_bp` wird nicht abgesenkt |
+
+Kein Preset senkt die NER-Konfidenzschwelle ab oder überspringt ein Daten-Tor;
+`kanzlei-203-stgb` hebt zusätzlich Kreditkarten auf `BLOCK`. Die Zeilen der Tabelle
+sind durch einen Regressionstest in `crates/localshield-vault/src/policy.rs` fixiert.
+
 **Synthetisches Beispiel** für die globale `policy.toml`
 
 ```toml
@@ -195,6 +207,18 @@ Preset selection precedence is CLI `--preset`, project, global, default. The `[p
 rules in the examples above overlay the selected preset. Project rules override matching
 global keys, tables merge recursively, scalar and array values replace earlier values.
 The two `dictionary` arrays are additive.
+
+Preset comparison (BS-23, as implemented):
+
+| Preset | Secrets | DACH/EU PII | Credit cards | NER confidence threshold |
+|---|---|---|---|---|
+| `dev-strict` (default) | `BLOCK` | `REDACT_REVERSIBLE` | `REDACT_REVERSIBLE` | unchanged (defaults: 5800 bp prose / 8000 bp code) |
+| `dach-kmu-dsgvo` | `BLOCK` | `REDACT_REVERSIBLE` | `REDACT_REVERSIBLE` | unchanged — currently identical rules to `dev-strict` |
+| `kanzlei-203-stgb` | `BLOCK` | `REDACT_REVERSIBLE` | `BLOCK` | unchanged — `min_ner_confidence_bp` is not lowered |
+
+No preset lowers the NER confidence threshold or skips a data gate;
+`kanzlei-203-stgb` additionally escalates credit cards to `BLOCK`. The table rows
+are pinned by a regression test in `crates/localshield-vault/src/policy.rs`.
 
 Dictionary terms are exact case-sensitive UTF-8 substring matches across all five gates.
 The default action replaces them with session-consistent `<KUNDE_N>` placeholders.

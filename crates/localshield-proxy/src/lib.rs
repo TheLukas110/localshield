@@ -10,6 +10,7 @@ mod http;
 mod json;
 mod request;
 mod response;
+mod thinking;
 
 pub use json::Node as JsonNode;
 
@@ -359,7 +360,8 @@ fn malformed() -> ShieldError {
 pub struct Session {
     pipeline: Arc<FailClosedPipeline>,
     id: SessionId,
-    mutation_lock: Mutex<()>,
+    mutation_lock: Arc<Mutex<()>>,
+    thinking: Arc<thinking::History>,
 }
 
 impl fmt::Debug for Session {
@@ -374,7 +376,8 @@ impl Session {
         Self {
             id,
             pipeline,
-            mutation_lock: Mutex::new(()),
+            mutation_lock: Arc::new(Mutex::new(())),
+            thinking: Arc::default(),
         }
     }
 }
@@ -386,6 +389,7 @@ pub struct Proxy {
     anthropic: Url,
     openai: Url,
     session: Arc<Session>,
+    work_budget: Duration,
     upstream_auth: Option<(Arc<dyn CredentialStore>, UpstreamAuthConfig)>,
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
     cancel_hub: Arc<CancelHub>,
@@ -461,11 +465,19 @@ impl Proxy {
                 .build()
                 .map_err(|_| io::Error::other("HTTP client unavailable"))?,
             session: Arc::new(Session::new(id, Arc::new(pipeline))),
+            work_budget: Duration::from_secs(30),
             upstream_auth: None,
             cancel: None,
             cancel_hub,
             tracker,
         })
+    }
+
+    /// Set the aggregate deadline per complete JSON transformation (default 30 s).
+    /// Individual stage budgets remain independently enforced.
+    pub fn with_work_budget(mut self, budget: Duration) -> Self {
+        self.work_budget = budget;
+        self
     }
 
     /// Attaches an OS keychain credential store and upstream API-key bindings.
@@ -546,6 +558,7 @@ impl Server {
             .route("/v1/messages", post(http::forward))
             .route("/v1/chat/completions", post(http::forward))
             .route("/v1/responses", post(http::forward))
+            .fallback(http::unsupported_endpoint)
             .with_state(proxy)
     }
 

@@ -9,11 +9,11 @@ use std::time::Instant;
 
 use localshield_audit::JsonlAuditSink;
 use localshield_core::{
-    Action, AuditAction, AuditEvent, AuditFinding, AuditSink, ContentHint, DetectorStage,
-    EntityType, EventId, Gate, PipelineStage, PolicyEngine, ScanInput, SensitiveString, SessionId,
-    ShieldError, Span, validate_findings,
+    Action, AuditAction, AuditEvent, AuditFinding, AuditSink, ContentHint, EntityType, EventId,
+    Gate, PipelineStage, PolicyEngine, ScanInput, SensitiveString, SessionId, ShieldError,
+    validate_findings,
 };
-use localshield_vault::guard_stage;
+use localshield_vault::{coalesce_nested_pii, guard_stage};
 use serde::Serialize;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -171,13 +171,18 @@ fn read_text(
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut raw)
         .map_err(|e| format!("failed to read `{label}`: {}", e.kind()))?;
+    // At the size boundary an incomplete trailing UTF-8 sequence can be
+    // valid text. Only a definite encoding error establishes binary data.
+    if raw.contains(&0) {
+        return Ok(None);
+    }
     if raw.len() > max_bytes {
+        if std::str::from_utf8(&raw).is_err_and(|e| e.error_len().is_some()) {
+            return Ok(None);
+        }
         return Err(format!(
             "input `{label}` exceeds --max-file-bytes ({max_bytes})"
         ));
-    }
-    if raw.contains(&0) {
-        return Ok(None);
     }
     match String::from_utf8(std::mem::take(&mut *raw)) {
         Ok(text) => Ok(Some(SensitiveString::new(text))),
@@ -275,29 +280,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         .map_err(|e| format!("fail-closed detector error scanning `{display}`: {e}"))?;
 
         let mut actionable = Vec::with_capacity(found.len());
-        let mut higher_spans: Vec<(Span, Action)> = Vec::new();
         for finding in found {
             let action = guard_stage(PipelineStage::Policy, || policy.decide(&finding, gate))
                 .map_err(|e| format!("fail-closed policy error scanning `{display}`: {e}"))?;
             if action == Action::Allow {
                 continue;
             }
-            if finding.stage != DetectorStage::Ner {
-                higher_spans.push((finding.span, action));
-            }
             actionable.push((finding, action));
         }
 
-        // Suppress redundant NER redactions only. A stricter rule (especially
-        // BLOCK) and any uncovered bytes must remain visible in the dry run.
-        actionable.retain(|(finding, action)| {
-            finding.stage != DetectorStage::Ner
-                || *action == Action::Block
-                || !higher_spans
-                    .iter()
-                    .any(|(higher, other)| higher.contains(&finding.span) && other >= action)
-        });
-        actionable.sort_by_key(|(finding, _)| (finding.span.start(), finding.span.end()));
+        // Match the protected extent and strength of the HTTP and MCP pipeline.
+        // Blocks remain visible even when the same bytes would be redacted.
+        let actionable = coalesce_nested_pii(actionable);
 
         let mut line_starts = vec![0usize];
         for (idx, b) in text.bytes().enumerate() {

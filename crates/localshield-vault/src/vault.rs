@@ -480,6 +480,16 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
         session: &SessionId,
         registration: &Registration<'_>,
     ) -> Result<Placeholder, VaultError> {
+        self.placeholder_for_guarded(session, registration, &|| Ok(()))
+    }
+
+    fn placeholder_for_guarded(
+        &self,
+        session: &SessionId,
+        registration: &Registration<'_>,
+        check: &dyn Fn() -> Result<(), VaultError>,
+    ) -> Result<Placeholder, VaultError> {
+        check()?;
         if registration.normalized.is_empty() || registration.surface.is_empty() {
             return Err(VaultError::Internal {
                 reason: Cow::Borrowed("registration normalized and surface must not be empty"),
@@ -495,6 +505,7 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
 
         let now_ns = self.now_ns();
         let mut inner = self.write_inner()?;
+        check()?;
         if inner.closed {
             return Err(closed_vault());
         }
@@ -512,6 +523,7 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
                     reason: Cow::Borrowed("vault key index out of sync with entries"),
                 })?;
             // Strictest reversibility wins (never downgrade OneWay → Reversible).
+            check()?;
             entry.reversibility = entry.reversibility.max(registration.reversibility);
             return Ok(existing);
         }
@@ -537,6 +549,7 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
             }
         };
 
+        check()?;
         state.next_index.insert(tag, next);
         state.entries.insert(
             placeholder.clone(),
@@ -551,12 +564,24 @@ impl<C: Clock> SessionVault for InMemoryVault<C> {
     }
 
     fn reserve(&self, session: &SessionId, placeholder: &Placeholder) -> Result<(), VaultError> {
+        self.reserve_guarded(session, placeholder, &|| Ok(()))
+    }
+
+    fn reserve_guarded(
+        &self,
+        session: &SessionId,
+        placeholder: &Placeholder,
+        check: &dyn Fn() -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        check()?;
         let now_ns = self.now_ns();
         let mut inner = self.write_inner()?;
+        check()?;
         if inner.closed {
             return Err(closed_vault());
         }
         let state = self.get_or_create_session_mut(&mut inner.sessions, session, now_ns)?;
+        check()?;
         self.reserve_in_state(state, placeholder)
     }
 

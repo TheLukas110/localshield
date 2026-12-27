@@ -35,7 +35,7 @@ def signing_config(platform):
         return {"windows": {
             "certificateThumbprint": thumbprint,
             "digestAlgorithm": "sha256",
-            "timestampUrl": "http://timestamp.digicert.com",
+            "timestampUrl": "https://timestamp.digicert.com",
             "tsp": True,
         }}
     if platform == "darwin":
@@ -75,12 +75,14 @@ def sign_and_verify(platform, path):
         run("xcrun", "stapler", "staple", path)
         run("xcrun", "stapler", "validate", path)
     else:
+        thumbprint = signing_config(platform)["windows"]["certificateThumbprint"]
         run("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
             "$s = Get-AuthenticodeSignature -LiteralPath $env:INSTALLER_PATH; "
             "if ($s.Status -ne 'Valid' -or "
             "$s.SignerCertificate.Thumbprint -ne $env:WINDOWS_CERTIFICATE_THUMBPRINT "
             "-or !$s.TimeStamperCertificate) {exit 1}",
-            env=dict(os.environ, INSTALLER_PATH=str(path)))
+            env=dict(os.environ, INSTALLER_PATH=str(path),
+                     WINDOWS_CERTIFICATE_THUMBPRINT=thumbprint))
 
 
 def artifacts(formats):

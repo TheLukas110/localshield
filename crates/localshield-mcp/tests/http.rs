@@ -112,6 +112,56 @@ async fn mock(req: Request, log: Arc<Mutex<Vec<String>>>) -> axum::response::Res
 }
 
 #[tokio::test]
+async fn identity_is_accepted_but_compression_and_ambiguous_headers_stay_blocked() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = start(&listener, pipeline(Stage1Detector::default())).await;
+    let app = Router::new().fallback(|req: Request| async move {
+        assert_eq!(req.headers()["accept-encoding"], "identity");
+        assert_eq!(req.headers()["authorization"], "Bearer synthetic");
+        (
+            [
+                ("content-type", "application/json"),
+                ("content-encoding", "identity"),
+            ],
+            REPLY,
+        )
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for encodings in [
+        vec!["gzip"],
+        vec!["identity", "identity"],
+        vec!["br, identity"],
+    ] {
+        let mut req = post(&url, CALL);
+        for encoding in encodings {
+            req = req.header("content-encoding", encoding);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 422);
+    }
+    let reply = post(&url, CALL)
+        .header("content-encoding", "Identity")
+        .header("authorization", "Bearer synthetic")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    assert!(!reply.text().await.unwrap().contains("DE89"));
+}
+
+#[tokio::test]
+async fn malformed_method_http_error_uses_the_validated_id() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = start(&listener, pipeline(Stage1Detector::default())).await;
+    let reply = post(&url, r#"{"jsonrpc":"2.0","method":[],"id":7}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 422);
+    let data: serde_json::Value = serde_json::from_str(&reply.text().await.unwrap()).unwrap();
+    assert_eq!(data["id"], 7);
+}
+
+#[tokio::test]
 async fn initialize_json_sse_get_notifications_and_delete() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = start(&listener, pipeline(Stage1Detector::default())).await;

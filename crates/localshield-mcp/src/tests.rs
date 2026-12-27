@@ -23,6 +23,52 @@ const RESULT: &str = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"te
 const AGAIN: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"nested":["<IBAN_1>","<EMAIL_4>"]}}}"#;
 
 #[test]
+fn nullable_optional_fields_survive_both_transports_and_required_fields_stay_required() {
+    for local in [true, false] {
+        let rpc = Rpc::new(pipeline(), "nullable", local).unwrap();
+        let ping = r#"{"jsonrpc":"2.0","method":"ping","params":null,"id":2}"#;
+        assert_eq!(rpc.process(ping, Flow::Client).unwrap().body.expose(), ping);
+        let call = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read","arguments":null},"id":1}"#;
+        let request = rpc.process(call, Flow::Client).unwrap();
+        assert_eq!(request.body.expose(), call);
+        let result = RESULT.replace(r#""content":"#, r#""structuredContent":null,"content":"#);
+        let reply = rpc.process(&result, Flow::Server).unwrap();
+        assert_eq!(
+            reply.body.expose(),
+            result.replace("DE89 3704 0044 0532 0130 00", "<IBAN_1>")
+        );
+    }
+}
+
+#[test]
+fn only_checked_ids_are_echoed_on_preflight_failure() {
+    let rpc = local();
+    for params in [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"name":"read","arguments":42}),
+    ] {
+        let frame = json!({"jsonrpc":"2.0","id":"op-3","method":"tools/call","params":params});
+        let failure = rpc.process(&frame.to_string(), Flow::Client).err().unwrap();
+        let reply: Value = serde_json::from_str(&failure.json()).unwrap();
+        assert_eq!(reply["id"], "op-3");
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+    for (id, expected) in [
+        (json!(7), json!(7)),
+        (json!(false), json!(null)),
+        (json!("id@synthetic.example"), json!(null)),
+    ] {
+        let frame = json!({"jsonrpc":"2.0","id":id,"method":[]});
+        let failure = rpc.process(&frame.to_string(), Flow::Client).err().unwrap();
+        let reply: Value = serde_json::from_str(&failure.json()).unwrap();
+        assert_eq!(reply["id"], expected);
+        assert!(!failure.json().contains("synthetic.example"));
+    }
+}
+
+#[test]
 fn round_trip_is_reversible_only_in_local_arguments() {
     let rpc = local();
     rpc.process(CALL, Flow::Client).unwrap();

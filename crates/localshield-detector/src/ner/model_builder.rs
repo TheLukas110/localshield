@@ -1016,7 +1016,7 @@ fn gen_person(rng: &mut Rng) -> String {
                 s.replace_range(0..first_ch.len_utf8(), &up);
             }
         }
-        s.push_str(rng.choose(P2));
+        s.push_str(rng.choose::<&str>(P2));
         s
     } else {
         rng.choose(GIVEN_NAMES).trim().to_owned()
@@ -1061,7 +1061,7 @@ fn gen_person(rng: &mut Rng) -> String {
                 s.replace_range(0..first_ch.len_utf8(), &up);
             }
         }
-        s.push_str(rng.choose(S2));
+        s.push_str(rng.choose::<&str>(S2));
         s
     } else {
         (*rng.choose(SURNAMES_KNOWN)).to_owned()

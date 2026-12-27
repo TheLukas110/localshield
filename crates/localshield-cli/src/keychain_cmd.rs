@@ -5,7 +5,7 @@
 //! * Secret values are NEVER printed to stdout, stderr, or error diagnostics.
 //! * All secret buffers are stored in [`SensitiveString`] / [`Zeroizing`] and zeroized on drop.
 
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::process::ExitCode;
 
 use localshield_core::SensitiveString;
@@ -27,6 +27,18 @@ struct CredentialStatusReport {
 
 /// Executes `localshield keychain` against the native [`OsKeychain`] and process stdio.
 pub fn execute(sub: KeychainSubcommand) -> ExitCode {
+    // BS-12: `keychain set` reads the secret from stdin without a prompt and
+    // without echo suppression. On an interactive terminal it must fail fast
+    // with a pipe hint instead of hanging silently and echoing the pasted
+    // secret into the terminal scrollback.
+    if matches!(sub, KeychainSubcommand::Set { .. }) && io::stdin().is_terminal() {
+        eprintln!(
+            "localshield: `keychain set` reads the secret from stdin without prompt or \
+             echo suppression; pipe the value instead (never pass it as a CLI argument): \
+             printf '%s' \"$SECRET\" | localshield keychain set <ACCOUNT>"
+        );
+        return ExitCode::from(2);
+    }
     let store = OsKeychain::new();
     let stdin = io::stdin();
     let mut stdout = io::stdout();

@@ -14,7 +14,7 @@ Gemäß **ADR-002** (Rust + Tauri v2) und **ADR-005** (klare Trennung zwischen O
 ### Bauen, Starten & Testen (Lokal / Offline)
 ```sh
 # Linux-Systembibliotheken (Ubuntu/Debian):
-# libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+# libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
 
 # Format, Clippy, headless Tauri-v2-E2E-Tests & Binary-Build (offline nach erstem Cargo-Fetch):
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
@@ -47,6 +47,9 @@ Following **ADR-002** (Rust + Tauri v2) and **ADR-005** (clean separation betwee
 
 ### Build, Run & Test (Local / Offline)
 ```sh
+# Ubuntu/Debian system libraries
+# libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
 cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --offline --locked -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --offline --locked

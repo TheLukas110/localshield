@@ -2,6 +2,7 @@
 //! Never resolve identifiers, signatures, field names or arbitrary metadata.
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use crate::http::WorkCancellation;
 use localshield_core::RehydrationTarget::{self, ChatText, ToolArguments};
 use localshield_core::placeholder::find_placeholders;
 use localshield_core::{
@@ -10,13 +11,12 @@ use localshield_core::{
 };
 use localshield_streaming::Protocol;
 use localshield_vault::PipelineRequest;
-use tokio::sync::watch;
 
 use crate::json::{Edits, Node};
 use crate::{LIMIT, Result, Session, malformed};
 
-fn check_cancelled(cancel: Option<&watch::Receiver<bool>>) -> Result<()> {
-    if cancel.is_some_and(|rx| *rx.borrow()) {
+fn check_cancelled(cancel: Option<&WorkCancellation>) -> Result<()> {
+    if cancel.is_some_and(WorkCancellation::cancelled) {
         return Err(ShieldError::Timeout {
             stage: PipelineStage::Rehydrate,
             timeout_ms: 0,
@@ -86,17 +86,23 @@ pub(crate) fn rewrite(
     protocol: Protocol,
     host: &str,
     input: &str,
-    cancel: Option<&watch::Receiver<bool>>,
+    cancel: Option<&WorkCancellation>,
 ) -> Result<SensitiveString> {
     check_cancelled(cancel)?;
     let started = Instant::now();
     let root = Node::parse(input)?;
     let mut edits = Edits::new(input);
     let mut resolved = Vec::new();
+    let mut thinking = Vec::new();
     match protocol {
         Protocol::Anthropic => {
             for part in root.require("content")?.array()? {
                 match part.kind()? {
+                    "thinking" | "redacted_thinking" => {
+                        if let Some(key) = crate::thinking::digest(part)? {
+                            thinking.push(key);
+                        }
+                    }
                     "text" => session.restore(
                         part.require("text")?,
                         ChatText,
@@ -148,6 +154,17 @@ pub(crate) fn rewrite(
                         &mut resolved,
                     )?,
                     "function_call" => session.arguments(item, &mut edits, &mut resolved)?,
+                    "custom_tool_call" => session.restore(
+                        item.require("input")?,
+                        ToolArguments,
+                        &mut edits,
+                        &mut resolved,
+                    )?,
+                    "local_shell_call" => {
+                        crate::request::visit_shell_args(item.require("action")?, |field| {
+                            session.restore(field, ToolArguments, &mut edits, &mut resolved)
+                        })?
+                    }
                     _ => (),
                 }
             }
@@ -158,6 +175,10 @@ pub(crate) fn rewrite(
     check_cancelled(cancel)?;
     let latency_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     record_rehydrated_batch(session, host, resolved, latency_us)?;
+    for key in thinking {
+        check_cancelled(cancel)?;
+        session.thinking.remember(key)?;
+    }
     Ok(output)
 }
 

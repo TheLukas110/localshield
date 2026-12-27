@@ -3,9 +3,8 @@ use crate::config::NerCliOverrides;
 use crate::start::{LiveAuditSink, LiveCounters};
 use localshield_audit::JsonlAuditSink;
 use localshield_vault::{
-    CachingCredentialStore, CredentialRef, CredentialStore, FailClosedPipeline, InMemoryVault,
-    McpHttpAuthBinding, McpHttpAuthScheme, McpStdioEnvBinding, OsKeychain, PolicyPreset,
-    keychain::cache::DEFAULT_CACHE_TTL,
+    CredentialRef, CredentialStore, FailClosedPipeline, McpHttpAuthBinding, McpHttpAuthScheme,
+    McpStdioEnvBinding, OsKeychain, PolicyPreset,
 };
 use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, sync::Arc};
 
@@ -45,6 +44,7 @@ async fn run_with_store(
     opts: Options,
     store: Arc<dyn CredentialStore>,
 ) -> Result<(), &'static str> {
+    let shutdown = crate::shutdown::signal().map_err(|_| "MCP signal registration failed")?;
     let cwd = std::env::current_dir().map_err(|_| "cannot resolve working directory")?;
     let (detectors, policy) = crate::config::load_with_ner(&cwd, opts.preset, &opts.ner)
         .map_err(|_| "invalid MCP policy configuration")?
@@ -62,32 +62,34 @@ async fn run_with_store(
         Arc::new(LiveCounters::default()),
         opts.quiet,
     ));
-    let pipeline =
-        FailClosedPipeline::new(detectors, Arc::new(policy), Arc::new(InMemoryVault::new()))
-            .map_err(|_| "MCP pipeline unavailable")?
-            .with_audit(sink);
-    match opts.mode {
+    let mut resources = crate::shutdown::Resources::new(sink);
+    let pipeline = FailClosedPipeline::new(detectors, Arc::new(policy), resources.vault.clone())
+        .map_err(|_| "MCP pipeline unavailable")?
+        .with_cancel_flag(resources.cancelled.clone())
+        .with_audit(resources.audit.clone());
+    let result = match opts.mode {
         Mode::Stdio(command) => {
-            if opts.stdio_keychain_env.is_empty() {
-                localshield_mcp::wrap(&command, pipeline)
-                    .await
-                    .map_err(|_| "MCP subprocess stopped")
-            } else {
-                let mut bindings = Vec::with_capacity(opts.stdio_keychain_env.len());
-                for spec in &opts.stdio_keychain_env {
-                    let binding = McpStdioEnvBinding::parse(spec, &opts.keychain_service)
-                        .map_err(|_| "invalid MCP keychain env binding")?;
-                    bindings.push(binding);
-                }
-                localshield_mcp::wrap_with_credentials(
-                    &command,
-                    pipeline,
-                    &bindings,
-                    store.as_ref(),
-                )
-                .await
-                .map_err(|_| "MCP subprocess stopped or keychain credentials unavailable")
+            let mut bindings = Vec::with_capacity(opts.stdio_keychain_env.len());
+            for spec in &opts.stdio_keychain_env {
+                let binding = McpStdioEnvBinding::parse(spec, &opts.keychain_service)
+                    .map_err(|_| "invalid MCP keychain env binding")?;
+                bindings.push(binding);
             }
+            localshield_mcp::wrap_with_shutdown(
+                &command,
+                pipeline,
+                &bindings,
+                store.as_ref(),
+                shutdown,
+            )
+            .await
+            .map_err(|_| {
+                if bindings.is_empty() {
+                    "MCP subprocess stopped"
+                } else {
+                    "MCP subprocess stopped or keychain credentials unavailable"
+                }
+            })
         }
         Mode::Http { upstream, port } => {
             let auth = if let Some(ref raw_ref) = opts.http_auth_keychain {
@@ -105,11 +107,7 @@ async fn run_with_store(
                 binding
                     .preflight(store.as_ref())
                     .map_err(|_| "MCP keychain credential preflight failed")?;
-                let cached: Arc<dyn CredentialStore> = Arc::new(
-                    CachingCredentialStore::new(store, DEFAULT_CACHE_TTL)
-                        .map_err(|_| "MCP keychain cache unavailable")?,
-                );
-                Some((cached, binding))
+                Some((resources.cached(store)?, binding))
             } else {
                 None
             };
@@ -124,9 +122,15 @@ async fn run_with_store(
                         .map_err(|_| "MCP listener unavailable")?
                 );
             }
-            server.serve().await.map_err(|_| "MCP listener stopped")
+            // Stop accepting requests immediately, including when a peer has
+            // left an incomplete POST or an idle SSE response open.
+            tokio::select! {
+                result = server.serve() => result.map_err(|_| "MCP listener stopped"),
+                _ = shutdown => Ok(()),
+            }
         }
-    }
+    };
+    result.and(resources.close())
 }
 
 pub(crate) fn execute(opts: Options) -> ExitCode {

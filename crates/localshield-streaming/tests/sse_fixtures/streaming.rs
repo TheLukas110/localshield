@@ -534,3 +534,81 @@ fn oversized_input_and_excess_lookahead_are_terminal() {
     );
     assert!(stream.push(tool("}").as_bytes()).is_err());
 }
+
+#[test]
+fn anthropic_empty_input_requires_an_explicit_empty_tool_start() {
+    use serde_json::json;
+    let start = data(json!({"type":"content_block_start","index":1,
+        "content_block":{"type":"tool_use","id":"synthetic","name":"noop","input":{}}}));
+    let stop = data(json!({"type":"content_block_stop","index":1}));
+    for deltas in [
+        String::new(),
+        tool(""),
+        tool("") + &tool(""),
+        tool("") + &tool("{}"),
+    ] {
+        let wire = format!("{start}{deltas}{stop}{STOP}");
+        check_splits(Protocol::Anthropic, &wire, &vault(), &wire);
+    }
+
+    for wire in [
+        format!("{}{stop}{STOP}", tool("")),
+        format!("{start}{}{stop}{STOP}", tool("{")),
+        format!("{start}{}{stop}{STOP}", tool(" ")),
+        format!("{start}{}{}{stop}{STOP}", tool(""), tool("{")),
+        format!(
+            "{}{}{stop}{STOP}",
+            start.replace("\"input\":{}", "\"input\":{\"x\":1}"),
+            tool("")
+        ),
+    ] {
+        let mut stream = SseRehydrator::with_resolver(Protocol::Anthropic, |_, _| Ok(None));
+        assert_eq!(stream.push(wire.as_bytes()).unwrap_err().http_status(), 422);
+    }
+    let mut stream = SseRehydrator::with_resolver(Protocol::ChatCompletions, |_, _| Ok(None));
+    let empty = data(json!({"choices":[{"index":0,"delta":{"tool_calls":[
+        {"index":0,"function":{"name":"noop","arguments":""}}
+    ]}}]}))
+        + "data: [DONE]\n\n";
+    assert_eq!(
+        stream.push(empty.as_bytes()).unwrap_err().http_status(),
+        422
+    );
+}
+
+#[test]
+fn responses_custom_and_shell_calls_use_one_json_escape_and_handle_incomplete() {
+    use serde_json::json;
+    let v = vault();
+    let wire = |first: &str, second: &str, text: &str, terminal: &str| {
+        let custom = json!({"type":"custom_tool_call","name":"apply_patch","input":text});
+        let shell = json!({"type":"local_shell_call","action":{"type":"exec","command":["echo",text],
+            "env":{"SYNTH":text},"working_directory":text,"user":text,"metadata":"<A_1>"}});
+        [
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","arguments":""}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":custom}),
+            json!({"type":"response.output_item.added","output_index":2,"item":shell}),
+            json!({"type":"response.custom_tool_call_input.delta","output_index":1,"delta":first}),
+            json!({"type":"response.custom_tool_call_input.delta","output_index":1,"delta":second}),
+            json!({"type":"response.custom_tool_call_input.done","output_index":1,"input":text}),
+            json!({"type":"response.output_item.done","output_index":1,"item":custom}),
+            json!({"type":"response.output_item.done","output_index":2,"item":shell}),
+            json!({"type":terminal,"response":{"output":[custom, shell, {"type":"message","content":[
+                {"type":"output_text","text":text}]}]}}),
+        ].into_iter().map(data).collect::<String>()
+    };
+    for terminal in ["response.incomplete", "response.completed"] {
+        let input = wire("patch <A_", "1> <B_1>", "patch <A_1> <B_1>", terminal);
+        let escaped = format!("{} <B_1>", v.0[0].plaintext);
+        let expected = wire("patch ", &escaped, &format!("patch {escaped}"), terminal);
+        check_splits(Protocol::Responses, &input, &v, &expected);
+    }
+    let mut stream = SseRehydrator::with_resolver(Protocol::Responses, |_, _| Ok(None));
+    let invalid =
+        data(json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{"}))
+            + &data(json!({"type":"response.incomplete","response":{"output":[]}}));
+    assert_eq!(
+        stream.push(invalid.as_bytes()).unwrap_err().http_status(),
+        422
+    );
+}

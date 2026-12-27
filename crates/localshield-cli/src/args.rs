@@ -246,7 +246,7 @@ fn start_help() -> String {
         "USAGE:\n    localshield start [OPTIONS]\n\n\
          OPTIONS:\n\
              --port <PORT>                 Loopback port (default: {DEFAULT_PORT})\n\
-             --bind <ADDR>                 Bind address, loopback-only (default: {DEFAULT_BIND})\n\
+             --bind <ADDR>                 Bind address (only {DEFAULT_BIND} is supported)\n\
              --anthropic-upstream <URL>    Anthropic API origin (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
              --openai-upstream <URL>       OpenAI API origin (default: {DEFAULT_OPENAI_UPSTREAM})\n\
              --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
@@ -255,7 +255,7 @@ fn start_help() -> String {
              --ner-model <PATH>            Custom local ONNX NER model (requires tokenizer + sha256)\n\
              --ner-tokenizer <PATH>        WordPiece tokenizer.json for --ner-model\n\
              --ner-sha256 <SHA256>         Expected 64-char hex SHA-256 of --ner-model\n\
-             Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
+             Policy config: ~/.config/localshield/policy.toml (Windows: %USERPROFILE%\\.config\\localshield\\policy.toml) and .localshield.toml\n\
              --audit-log <PATH>            Hash-chained JSONL audit log path\n\
              --session <ID>                Vault session identifier (default: {DEFAULT_SESSION_ID})\n\
              --anthropic-keychain <REF>    Inject Anthropic x-api-key from OS keychain\n\
@@ -277,7 +277,7 @@ fn scan_help() -> String {
              --ner-model <PATH>            Custom local ONNX NER model (requires tokenizer + sha256)\n\
              --ner-tokenizer <PATH>        WordPiece tokenizer.json for --ner-model\n\
              --ner-sha256 <SHA256>         Expected 64-char hex SHA-256 of --ner-model\n\
-             Policy config: ~/.config/localshield/policy.toml and .localshield.toml\n\
+             Policy config: ~/.config/localshield/policy.toml (Windows: %USERPROFILE%\\.config\\localshield\\policy.toml) and .localshield.toml\n\
              --format <FORMAT>             text | json (default: text)\n\
              --gate <GATE>                 Override data gate for all files\n\
              --hint <HINT>                 code | prose | structured | unknown (default: infer from path)\n\
@@ -317,7 +317,7 @@ fn keychain_help() -> String {
     format!(
         "USAGE:\n    localshield keychain <set|status|delete|backend> [OPTIONS]\n\n\
          SUBCOMMANDS:\n\
-             set <ACCOUNT>       Read secret from stdin and store in OS keychain (never via argv)\n\
+             set <ACCOUNT>       Read secret from piped or redirected stdin (TTY rejected, never via argv)\n\
              status <ACCOUNT>    Check whether credential exists (value redacted)\n\
              delete <ACCOUNT>    Remove credential from OS keychain\n\
              backend             Show active OS keychain backend and availability\n\n\
@@ -362,12 +362,14 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
 
 fn try_parse_ner_flag(
     flag: &str,
+    inline: Option<&str>,
     args: &[OsString],
     idx: &mut usize,
     ner: &mut NerCliOverrides,
 ) -> Result<bool, String> {
     match flag {
         "--no-ner" => {
+            reject_inline_value(inline, flag)?;
             if ner.enabled == Some(true) {
                 return Err("cannot combine --ner and --no-ner".into());
             }
@@ -376,6 +378,7 @@ fn try_parse_ner_flag(
             Ok(true)
         }
         "--ner" => {
+            reject_inline_value(inline, flag)?;
             if ner.enabled == Some(false) {
                 return Err("cannot combine --ner and --no-ner".into());
             }
@@ -384,15 +387,15 @@ fn try_parse_ner_flag(
             Ok(true)
         }
         "--ner-model" => {
-            ner.model_path = Some(PathBuf::from(next_os(args, idx, "--ner-model")?));
+            ner.model_path = Some(take_path(args, idx, inline, flag)?);
             Ok(true)
         }
         "--ner-tokenizer" => {
-            ner.tokenizer_path = Some(PathBuf::from(next_os(args, idx, "--ner-tokenizer")?));
+            ner.tokenizer_path = Some(take_path(args, idx, inline, flag)?);
             Ok(true)
         }
         "--ner-sha256" => {
-            ner.expected_sha256 = Some(next_str(args, idx, "--ner-sha256")?.to_owned());
+            ner.expected_sha256 = Some(take_str(args, idx, inline, flag)?.to_owned());
             Ok(true)
         }
         _ => Ok(false),
@@ -404,45 +407,59 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
     let mut ner = NerCliOverrides::default();
     let mut i = 0;
     while i < args.len() {
-        let flag = os_str(&args[i])?;
-        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
+        if try_parse_ner_flag(flag, tok.inline, args, &mut i, &mut ner)? {
             continue;
         }
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(start_help())),
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(start_help()));
+            }
             "--quiet" => {
+                reject_inline_value(tok.inline, flag)?;
                 opts.quiet = true;
                 i += 1;
             }
             "--port" => {
-                let val = next_str(args, &mut i, "--port")?;
+                let val = take_str(args, &mut i, tok.inline, flag)?;
                 opts.port = val
                     .parse::<u16>()
                     .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
             }
-            "--bind" => opts.bind = next_str(args, &mut i, "--bind")?.to_owned(),
+            "--bind" => opts.bind = take_str(args, &mut i, tok.inline, flag)?.to_owned(),
             "--anthropic-upstream" => {
-                opts.anthropic_upstream = next_str(args, &mut i, "--anthropic-upstream")?.to_owned()
+                opts.anthropic_upstream = take_str(args, &mut i, tok.inline, flag)?.to_owned()
             }
             "--openai-upstream" => {
-                opts.openai_upstream = next_str(args, &mut i, "--openai-upstream")?.to_owned()
+                opts.openai_upstream = take_str(args, &mut i, tok.inline, flag)?.to_owned()
             }
-            "--preset" => opts.preset = Some(parse_preset(next_str(args, &mut i, "--preset")?)?),
-            "--audit-log" => {
-                opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?))
+            "--preset" => {
+                opts.preset = Some(parse_preset(take_str(args, &mut i, tok.inline, flag)?)?)
             }
-            "--session" => opts.session_id = next_str(args, &mut i, "--session")?.to_owned(),
+            "--audit-log" => opts.audit_log = Some(take_path(args, &mut i, tok.inline, flag)?),
+            "--session" => opts.session_id = take_str(args, &mut i, tok.inline, flag)?.to_owned(),
             "--anthropic-keychain" => {
-                opts.anthropic_keychain =
-                    Some(next_str(args, &mut i, "--anthropic-keychain")?.to_owned())
+                opts.anthropic_keychain = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--openai-keychain" => {
-                opts.openai_keychain = Some(next_str(args, &mut i, "--openai-keychain")?.to_owned())
+                opts.openai_keychain = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--keychain-service" => {
-                opts.keychain_service = next_str(args, &mut i, "--keychain-service")?.to_owned()
+                opts.keychain_service = take_str(args, &mut i, tok.inline, flag)?.to_owned()
             }
-            _ => return Err("unknown option for `start` (try `localshield start --help`)".into()),
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `start` (try `localshield start --help`)",
+                    flag_label(other)
+                ));
+            }
+            _ => {
+                return Err(
+                    "unexpected argument for `start` (try `localshield start --help`)".into(),
+                );
+            }
         }
     }
     crate::config::validate_ner_cli(&ner)?;
@@ -466,17 +483,21 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
     let mut ner = NerCliOverrides::default();
     let mut i = 0;
     while i < args.len() {
-        let flag = os_str(&args[i])?;
-        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
+        if try_parse_ner_flag(flag, tok.inline, args, &mut i, &mut ner)? {
             continue;
         }
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(scan_help())),
-            "--preset" => preset = Some(parse_preset(next_str(args, &mut i, "--preset")?)?),
-            "--format" => format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
-            "--gate" => gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(scan_help()));
+            }
+            "--preset" => preset = Some(parse_preset(take_str(args, &mut i, tok.inline, flag)?)?),
+            "--format" => format = OutputFormat::parse(take_str(args, &mut i, tok.inline, flag)?)?,
+            "--gate" => gate = Some(parse_gate(take_str(args, &mut i, tok.inline, flag)?)?),
             "--hint" => {
-                hint = Some(match next_str(args, &mut i, "--hint")? {
+                hint = Some(match take_str(args, &mut i, tok.inline, flag)? {
                     "code" => ContentHint::Code,
                     "prose" => ContentHint::Prose,
                     "structured" => ContentHint::Structured,
@@ -488,9 +509,9 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
                     }
                 });
             }
-            "--audit-log" => audit_log = Some(PathBuf::from(next_os(args, &mut i, "--audit-log")?)),
+            "--audit-log" => audit_log = Some(take_path(args, &mut i, tok.inline, flag)?),
             "--max-file-bytes" => {
-                let val = next_str(args, &mut i, "--max-file-bytes")?;
+                let val = take_str(args, &mut i, tok.inline, flag)?;
                 max_file_bytes = val.parse::<usize>().map_err(|_| {
                     "invalid value for --max-file-bytes (expected positive integer)".to_owned()
                 })?;
@@ -499,7 +520,10 @@ fn parse_scan(args: &[OsString]) -> Result<Command, String> {
                 }
             }
             other if other != "-" && other.starts_with('-') => {
-                return Err("unknown option for `scan` (try `localshield scan --help`)".into());
+                return Err(format!(
+                    "unknown option `{}` for `scan` (try `localshield scan --help`)",
+                    flag_label(other)
+                ));
             }
             _ => {
                 if path.is_some() {
@@ -554,32 +578,74 @@ fn parse_audit(args: &[OsString]) -> Result<Command, String> {
     let mut output = None;
 
     while i < args.len() {
-        let flag = os_str(&args[i])?;
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
+        if !flag.starts_with('-') {
+            return Err(format!("unexpected argument for `audit {action_name}`"));
+        }
+        // BS-28: options the selected `audit` subcommand would silently discard
+        // are rejected loudly instead (exit 2, flag named, value never echoed).
+        let supported = match action_name {
+            "verify" => matches!(flag, "--log" | "--audit-log" | "-h" | "--help"),
+            "export" => true,
+            _ => matches!(
+                flag,
+                "--log"
+                    | "--audit-log"
+                    | "--gate"
+                    | "--action"
+                    | "--session"
+                    | "--limit"
+                    | "-h"
+                    | "--help"
+            ),
+        };
+        if !supported {
+            return Err(format!(
+                "option `{}` is not supported by `audit {action_name}` (try `localshield audit --help`)",
+                flag_label(flag)
+            ));
+        }
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(audit_help())),
-            "--log" | "--audit-log" => log = Some(PathBuf::from(next_os(args, &mut i, flag)?)),
-            "--gate" => filter.gate = Some(parse_gate(next_str(args, &mut i, "--gate")?)?),
-            "--action" => filter.action = Some(parse_action(next_str(args, &mut i, "--action")?)?),
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(audit_help()));
+            }
+            "--log" | "--audit-log" => log = Some(take_path(args, &mut i, tok.inline, flag)?),
+            "--gate" => filter.gate = Some(parse_gate(take_str(args, &mut i, tok.inline, flag)?)?),
+            "--action" => {
+                filter.action = Some(parse_action(take_str(args, &mut i, tok.inline, flag)?)?)
+            }
             "--session" => {
-                filter.session_id = Some(next_str(args, &mut i, "--session")?.to_owned())
+                filter.session_id = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--limit" => {
-                let val = next_str(args, &mut i, "--limit")?;
+                let val = take_str(args, &mut i, tok.inline, flag)?;
                 filter.limit = Some(
                     val.parse::<usize>()
                         .map_err(|_| "invalid value for --limit (expected integer)".to_owned())?,
                 );
             }
             "--format" => {
-                format = next_str(args, &mut i, "--format")?
+                format = take_str(args, &mut i, tok.inline, flag)?
                     .parse::<ExportFormat>()
                     .map_err(|_| {
                         "invalid value for --format (expected json, csv, markdown or html)"
                             .to_owned()
                     })?;
             }
-            "--output" => output = Some(PathBuf::from(next_os(args, &mut i, "--output")?)),
-            _ => return Err("unknown option for `audit` (try `localshield audit --help`)".into()),
+            "--output" => output = Some(take_path(args, &mut i, tok.inline, flag)?),
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `audit` (try `localshield audit --help`)",
+                    flag_label(other)
+                ));
+            }
+            _ => {
+                return Err(
+                    "unexpected argument for `audit` (try `localshield audit --help`)".into(),
+                );
+            }
         }
     }
 
@@ -600,25 +666,40 @@ fn parse_doctor(args: &[OsString]) -> Result<Command, String> {
     let mut opts = DoctorOptions::default();
     let mut i = 0;
     while i < args.len() {
-        let flag = os_str(&args[i])?;
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(doctor_help())),
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(doctor_help()));
+            }
             "--no-probe" => {
+                reject_inline_value(tok.inline, flag)?;
                 opts.no_probe = true;
                 i += 1;
             }
             "--port" => {
-                let val = next_str(args, &mut i, "--port")?;
+                let val = take_str(args, &mut i, tok.inline, flag)?;
                 opts.port = val
                     .parse::<u16>()
                     .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
             }
             "--audit-log" | "--log" => {
-                opts.audit_log = Some(PathBuf::from(next_os(args, &mut i, flag)?))
+                opts.audit_log = Some(take_path(args, &mut i, tok.inline, flag)?)
             }
-            "--format" => opts.format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?,
+            "--format" => {
+                opts.format = OutputFormat::parse(take_str(args, &mut i, tok.inline, flag)?)?
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `doctor` (try `localshield doctor --help`)",
+                    flag_label(other)
+                ));
+            }
             _ => {
-                return Err("unknown option for `doctor` (try `localshield doctor --help`)".into());
+                return Err(
+                    "unexpected argument for `doctor` (try `localshield doctor --help`)".into(),
+                );
             }
         }
     }
@@ -642,6 +723,91 @@ fn next_str<'a>(args: &'a [OsString], idx: &mut usize, flag: &str) -> Result<&'a
     os_str(next_os(args, idx, flag)?)
 }
 
+/// One CLI token at a flag position (BS-28).
+///
+/// `--flag=value` splits at the first `=` so the standard long-option syntax
+/// works for every subcommand. The `--` child-command separator and values at
+/// value positions are never split. Inline values are consumed by the matching
+/// flag handler and are never included in error messages (Zero Plaintext).
+#[derive(Clone, Copy)]
+struct Token<'a> {
+    /// Flag name or positional text (the part before `=` for long flags).
+    name: &'a str,
+    /// Inline `=value` for long flags (`None` for separate-value tokens).
+    inline: Option<&'a str>,
+}
+
+/// Splits a `--flag=value` argument at the first `=` (BS-28).
+fn token(arg: &str) -> Token<'_> {
+    if let Some((name, value)) = arg.split_once('=') {
+        if name.starts_with("--") && name != "--" {
+            return Token {
+                name,
+                inline: Some(value),
+            };
+        }
+    }
+    Token {
+        name: arg,
+        inline: None,
+    }
+}
+
+/// Sanitized flag name for diagnostics: only ASCII letters, digits and `-`.
+///
+/// Unknown or malformed arguments can carry arbitrary (possibly secret) bytes,
+/// so error messages report only the leading option-name characters and never
+/// the `=value` part (BS-28, Zero Plaintext Invariant 4).
+fn flag_label(name: &str) -> &str {
+    let end = name
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+        .unwrap_or(name.len());
+    &name[..end]
+}
+
+/// Resolves the value of a value-taking flag: the inline `=value` or the next
+/// argv entry (BS-28). Empty inline values are rejected fail-closed.
+fn take_str<'a>(
+    args: &'a [OsString],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> Result<&'a str, String> {
+    if let Some(value) = inline {
+        *idx += 1;
+        if value.is_empty() {
+            return Err(format!("missing value for {flag}"));
+        }
+        return Ok(value);
+    }
+    next_str(args, idx, flag)
+}
+
+/// Path-valued variant of [`take_str`]; separate values stay `OsString`.
+fn take_path(
+    args: &[OsString],
+    idx: &mut usize,
+    inline: Option<&str>,
+    flag: &str,
+) -> Result<PathBuf, String> {
+    if let Some(value) = inline {
+        *idx += 1;
+        if value.is_empty() {
+            return Err(format!("missing value for {flag}"));
+        }
+        return Ok(PathBuf::from(value));
+    }
+    Ok(PathBuf::from(next_os(args, idx, flag)?))
+}
+
+/// Rejects boolean flags that were given an inline `=value` (BS-28).
+fn reject_inline_value(inline: Option<&str>, flag: &str) -> Result<(), String> {
+    match inline {
+        Some(_) => Err(format!("option `{flag}` does not take a value")),
+        None => Ok(()),
+    }
+}
+
 fn parse_keychain(args: &[OsString]) -> Result<Command, String> {
     let Some(first) = args.first() else {
         return Ok(Command::Help(keychain_help()));
@@ -661,17 +827,31 @@ fn parse_keychain(args: &[OsString]) -> Result<Command, String> {
     let mut format = OutputFormat::Text;
     let mut i = 1;
     while i < args.len() {
-        let flag = os_str(&args[i])?;
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(keychain_help())),
-            "--service" => service = next_str(args, &mut i, "--service")?.to_owned(),
-            "--format" if matches!(action, "status" | "backend") => {
-                format = OutputFormat::parse(next_str(args, &mut i, "--format")?)?;
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(keychain_help()));
             }
-            other if other.starts_with('-') => {
-                return Err(
-                    "unknown option for `keychain` (try `localshield keychain --help`)".into(),
-                );
+            "--service" if action != "backend" => {
+                service = take_str(args, &mut i, tok.inline, flag)?.to_owned();
+            }
+            "--format" if matches!(action, "status" | "backend") => {
+                format = OutputFormat::parse(take_str(args, &mut i, tok.inline, flag)?)?;
+            }
+            // BS-28: flags the selected `keychain` subcommand would silently
+            // discard are rejected loudly instead (value never echoed).
+            "--service" | "--format" => {
+                return Err(format!(
+                    "option `{flag}` is not supported by `keychain {action}` (try `localshield keychain --help`)"
+                ));
+            }
+            other if other != "-" && other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `keychain` (try `localshield keychain --help`)",
+                    flag_label(other)
+                ));
             }
             val if action != "backend" => {
                 if account.is_some() {
@@ -755,43 +935,50 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
     let mut http_auth_raw = false;
     let mut i = 0;
     while i < args.len() {
-        let flag = os_str(&args[i])?;
-        if try_parse_ner_flag(flag, args, &mut i, &mut ner)? {
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
+        if try_parse_ner_flag(flag, tok.inline, args, &mut i, &mut ner)? {
             continue;
         }
         match flag {
-            "-h" | "--help" => return Ok(Command::Help(MCP_HELP.into())),
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(MCP_HELP.into()));
+            }
             "--quiet" => {
+                reject_inline_value(tok.inline, flag)?;
                 quiet = true;
                 i += 1;
             }
-            "--preset" => preset = Some(parse_preset(next_str(args, &mut i, flag)?)?),
-            "--audit-log" => audit_log = Some(next_os(args, &mut i, flag)?.into()),
+            "--preset" => preset = Some(parse_preset(take_str(args, &mut i, tok.inline, flag)?)?),
+            "--audit-log" => audit_log = Some(take_path(args, &mut i, tok.inline, flag)?),
             "--keychain-service" => {
-                keychain_service = next_str(args, &mut i, flag)?.to_owned();
+                keychain_service = take_str(args, &mut i, tok.inline, flag)?.to_owned();
             }
             "--keychain-env" if !http => {
-                stdio_keychain_env.push(next_str(args, &mut i, flag)?.to_owned());
+                stdio_keychain_env.push(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--upstream-auth-keychain" if http => {
-                http_auth_keychain = Some(next_str(args, &mut i, flag)?.to_owned());
+                http_auth_keychain = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--upstream-auth-header" if http => {
-                http_auth_header = Some(next_str(args, &mut i, flag)?.to_owned());
+                http_auth_header = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--upstream-auth-raw" if http => {
+                reject_inline_value(tok.inline, flag)?;
                 http_auth_raw = true;
                 i += 1;
             }
             "--port" if http => {
-                port = next_str(args, &mut i, flag)?
+                port = take_str(args, &mut i, tok.inline, flag)?
                     .parse()
                     .map_err(|_| "invalid MCP port")?
             }
             "--upstream" if http && upstream.is_none() => {
-                upstream = Some(next_str(args, &mut i, flag)?.to_owned())
+                upstream = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
             }
             "--" if !http && args.get(i + 1).is_some_and(|p| !p.is_empty()) => {
+                // Child argv after `--` stays verbatim: no `--flag=value` splitting.
                 crate::config::validate_ner_cli(&ner)?;
                 let mut seen_vars =
                     std::collections::HashSet::with_capacity(stdio_keychain_env.len());
@@ -815,7 +1002,43 @@ fn parse_mcp(args: &[OsString], http: bool) -> Result<Command, String> {
                     mode: Mode::Stdio(args[i + 1..].to_vec()),
                 }));
             }
-            _ => return Err("invalid MCP options (try --help)".into()),
+            "--" if !http => {
+                return Err("`mcp-wrap` requires a non-empty child command after `--`".into());
+            }
+            "--" => {
+                return Err("`--` child command separator requires `mcp-wrap`".into());
+            }
+            _ => {
+                // BS-28: name the offending flag; never echo its value.
+                let mode_name = if http { "mcp-proxy" } else { "mcp-wrap" };
+                if !flag.starts_with('-') {
+                    return Err(format!(
+                        "unexpected argument for `{mode_name}` (try --help)"
+                    ));
+                }
+                if http && flag == "--keychain-env" {
+                    return Err("option `--keychain-env` requires `mcp-wrap`".into());
+                }
+                if !http
+                    && matches!(
+                        flag,
+                        "--upstream"
+                            | "--port"
+                            | "--upstream-auth-keychain"
+                            | "--upstream-auth-header"
+                            | "--upstream-auth-raw"
+                    )
+                {
+                    return Err(format!("option `{flag}` requires `mcp-proxy`"));
+                }
+                if http && flag == "--upstream" {
+                    return Err("duplicate `--upstream`".into());
+                }
+                return Err(format!(
+                    "unknown option `{}` for `{mode_name}` (try --help)",
+                    flag_label(flag)
+                ));
+            }
         }
     }
     crate::config::validate_ner_cli(&ner)?;

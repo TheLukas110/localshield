@@ -7,6 +7,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
+repository = "https://github.com/TheLukas110/localshield"
+homepage = "https://github.com/TheLukas110/localshield#readme"
+readme = "README.md"
 publish = false
 
 [workspace.dependencies]

@@ -155,17 +155,8 @@ pub fn discover_project_policy_path(project_dir: &Path) -> Result<Option<PathBuf
 }
 
 fn global_path() -> Option<PathBuf> {
-    let non_empty = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    non_empty("XDG_CONFIG_HOME")
-        .or_else(|| {
-            non_empty("HOME")
-                .or_else(|| non_empty("USERPROFILE"))
-                .map(|p| p.join(".config"))
-        })
+    crate::env_path("XDG_CONFIG_HOME")
+        .or_else(|| crate::home_path().map(|p| p.join(".config")))
         .map(|p| p.join("localshield").join("policy.toml"))
 }
 

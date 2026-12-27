@@ -11,8 +11,8 @@ use localshield_audit::{JsonlAuditSink, format_utc_ms};
 use localshield_core::{AuditAction, AuditError, AuditEvent, AuditSink, SessionId};
 use localshield_proxy::{Proxy, Server};
 use localshield_vault::{
-    CachingCredentialStore, CredentialRef, CredentialStore, FailClosedPipeline, InMemoryVault,
-    OsKeychain, PolicyPreset, UpstreamAuthConfig, keychain::cache::DEFAULT_CACHE_TTL,
+    CredentialRef, CredentialStore, FailClosedPipeline, OsKeychain, PolicyPreset,
+    UpstreamAuthConfig,
 };
 
 use crate::args::StartOptions;
@@ -84,8 +84,16 @@ impl LiveAuditSink {
 
 impl AuditSink for LiveAuditSink {
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        self.record_guarded(event, &|| Ok(()))
+    }
+
+    fn record_guarded(
+        &self,
+        event: &AuditEvent,
+        check: &dyn Fn() -> Result<(), AuditError>,
+    ) -> Result<(), AuditError> {
         // Persist first: any audit error must propagate and block the request (Invariant 2).
-        self.inner.record(event)?;
+        self.inner.record_guarded(event, check)?;
         self.counters.observe(event);
         if !self.quiet {
             let findings = if event.findings.is_empty() {
@@ -140,6 +148,8 @@ pub struct BoundProxy {
     pub audit_path: PathBuf,
     audit_label: String,
     keychain_summary: Option<String>,
+    resources: crate::shutdown::Resources,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl fmt::Debug for BoundProxy {
@@ -154,12 +164,17 @@ impl fmt::Debug for BoundProxy {
 
 /// Validates `--bind`, enforcing Invariant 1 (`127.0.0.1` loopback-only).
 pub fn validate_bind_addr(raw: &str) -> Result<Ipv4Addr, String> {
+    let raw = raw.trim();
     let parsed: IpAddr = raw
-        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .filter(|s| s.contains(':'))
+        .unwrap_or(raw)
         .parse()
         .map_err(|_| "invalid --bind address (expected 127.0.0.1)".to_owned())?;
     match parsed {
         IpAddr::V4(v4) if v4 == Ipv4Addr::LOCALHOST => Ok(v4),
+        addr if addr.is_loopback() => Err("unsupported loopback address (only 127.0.0.1 is supported)".into()),
         _ => Err(
             "refusing non-loopback bind address (Invariant 1: localshield binds strictly to 127.0.0.1)"
                 .into(),
@@ -218,25 +233,23 @@ pub async fn start_bound_with_keychain(
     let live_sink: Arc<dyn AuditSink> =
         Arc::new(LiveAuditSink::new(jsonl, Arc::clone(&counters), opts.quiet));
 
-    let pipeline =
-        FailClosedPipeline::new(detectors, Arc::new(policy), Arc::new(InMemoryVault::new()))
-            .map_err(|e| format!("failed to initialize pipeline: {e}"))?
-            .with_audit(live_sink);
+    let mut resources = crate::shutdown::Resources::new(live_sink);
+    let pipeline = FailClosedPipeline::new(detectors, Arc::new(policy), resources.vault.clone())
+        .map_err(|e| format!("failed to initialize pipeline: {e}"))?
+        .with_audit(resources.audit.clone());
 
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
     let mut proxy = Proxy::with_pipeline(
         &opts.anthropic_upstream,
         &opts.openai_upstream,
         session_id,
         pipeline,
     )
-    .map_err(|e| format!("invalid proxy configuration: {e}"))?;
+    .map_err(|e| format!("invalid proxy configuration: {e}"))?
+    .with_cancel(cancel_rx);
 
     if !upstream_auth.is_empty() {
-        let cached: Arc<dyn CredentialStore> = Arc::new(
-            CachingCredentialStore::new(keychain, DEFAULT_CACHE_TTL)
-                .map_err(|e| format!("failed to initialize keychain cache: {e}"))?,
-        );
-        proxy = proxy.with_upstream_auth(cached, upstream_auth);
+        proxy = proxy.with_upstream_auth(resources.cached(keychain)?, upstream_auth);
     }
 
     let server = proxy
@@ -256,6 +269,8 @@ pub async fn start_bound_with_keychain(
         audit_path,
         audit_label,
         keychain_summary,
+        resources,
+        cancel_tx,
     })
 }
 
@@ -307,6 +322,10 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
     };
 
     runtime.block_on(async move {
+        let Ok(shutdown) = crate::shutdown::signal() else {
+            eprintln!("localshield: shutdown signal registration failed");
+            return ExitCode::from(2);
+        };
         let bound = match start_bound_with_ner(&opts, &ner_cli).await {
             Ok(b) => b,
             Err(msg) => {
@@ -337,7 +356,19 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
             eprintln!("  Claude    : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
             eprintln!("  OpenAI    : export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
         }
-        match bound.server.serve().await {
+        let cancel = bound.server.cancel_handle();
+        let tracker = bound.server.in_flight_tracker();
+        let result = bound
+            .server
+            .serve_with_graceful_shutdown(async move {
+                shutdown.await;
+                cancel.cancel();
+                bound.cancel_tx.send_replace(true);
+            })
+            .await;
+        tracker.wait_idle().await;
+        let cleanup = bound.resources.close().map_err(std::io::Error::other);
+        match result.and(cleanup) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("localshield: proxy server stopped with error: {e}");

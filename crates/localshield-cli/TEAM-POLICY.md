@@ -17,6 +17,8 @@ bereits laufende Instanzen bei der nächsten Detektorprüfung.
    Quelle wie unten in `team/trust.toml` hinterlegen. Das Verzeichnis liegt
    neben der globalen `policy.toml`, gewöhnlich unter
    `~/.config/localshield/team/` oder `$XDG_CONFIG_HOME/localshield/team/`.
+   Unter Windows ohne `XDG_CONFIG_HOME` und `HOME` gilt
+   `%USERPROFILE%\.config\localshield\team\`.
    Einen absoluten, administrativ geschützten Pfad verwenden. Nur bei der
    Ersteinrichtung die Datei `team/current` mit der Zeile `0` anlegen.
 3. Das Verzeichnis `team/` aktiviert den verwalteten Modus. Globale
@@ -47,6 +49,8 @@ check fails even in an already running process.
    with that key, the team ID, a current minimum version and exactly one
    source. Use an absolute, administrator-controlled configuration root,
    normally `~/.config/localshield/team/` or `$XDG_CONFIG_HOME/localshield/team/`.
+   On Windows without `XDG_CONFIG_HOME` or `HOME`, use
+   `%USERPROFILE%\.config\localshield\team\`.
    On first enrollment only, initialize `team/current` with the single line `0`.
 3. The presence of `team/` enables managed mode. Incorporate local rules into
    the signed policy first. Global `policy.toml`, project `.localshield.toml`,

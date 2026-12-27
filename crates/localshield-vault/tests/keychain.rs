@@ -194,7 +194,11 @@ fn debug_and_errors_never_leak_secret_plaintext() {
 fn macos_backend_uses_stdin_hex_never_argv_and_classifies_errors() {
     let runner = FakeRunner::with_program("/usr/bin/security");
     runner.push_output(Some(0), b"", b"");
-    runner.push_output(Some(0), format!("{SYNTH_MCP_TOKEN}\n").as_bytes(), b"");
+    runner.push_output(
+        Some(0),
+        b"",
+        format!("password: \"{SYNTH_MCP_TOKEN}\"\n").as_bytes(),
+    );
     runner.push_output(Some(44), b"", b"The specified item could not be found");
     runner.push_output(Some(36), b"", b"User interaction is not allowed");
     runner.push_output(Some(0), b"", b"");
@@ -527,4 +531,118 @@ fn mcp_and_upstream_bindings_enforce_allowlists_and_reject_dangerous_targets() {
     }));
     let health: BackendHealth = store.health_check();
     assert!(!health.available);
+}
+
+#[test]
+fn macos_interactive_failure_and_overlong_write_fail_closed() {
+    let runner = Arc::new(FakeRunner::with_program("/usr/bin/security"));
+    let mac = MacOsKeychainBackend::new(SharedFakeRunner(runner.clone()), Duration::from_secs(5));
+    let cred = CredentialRef::new("localshield", "fixture").unwrap();
+    for diagnostic in [
+        "User canceled the operation.",
+        "The keychain is locked.",
+        "A default keychain could not be found.",
+        "The user name or passphrase you entered is not correct.",
+        "Unexpected helper diagnostic",
+    ] {
+        runner.push_output(Some(0), b"", diagnostic.as_bytes());
+        let err = mac
+            .set(&cred, &SensitiveString::new(SYNTH_MCP_TOKEN))
+            .unwrap_err();
+        assert!(!err.to_string().contains(diagnostic));
+    }
+    let count = runner.calls().len();
+    assert!(matches!(
+        mac.set(&cred, &SensitiveString::new("x".repeat(2048))),
+        Err(KeychainError::InvalidSecret { .. })
+    ));
+    assert_eq!(runner.calls().len(), count);
+}
+
+#[test]
+fn macos_get_distinguishes_printable_hex_from_hex_encoded_utf8() {
+    let runner = Arc::new(FakeRunner::with_program("/usr/bin/security"));
+    let mac = MacOsKeychainBackend::new(SharedFakeRunner(runner.clone()), Duration::from_secs(5));
+    let cred = CredentialRef::new("localshield", "fixture").unwrap();
+    for (wire, value) in [
+        ("password: \"70617373c3bc\"\n", "70617373c3bc"),
+        ("password: 0x70617373C3BC\n", "passü"),
+        ("password: 0x70617373C3BC  \"pass\\303\\274\"\n", "passü"),
+        ("password: 0xC3BCC39FE282AC \n", "üß€"),
+        ("password: \"abc\"def\"\n", "abc\"def"),
+        ("password: 0x615C62  \"a\\134b\"\n", "a\\b"),
+    ] {
+        runner.push_output(Some(0), b"attributes:\n", wire.as_bytes());
+        assert_eq!(mac.get(&cred).unwrap().expose(), value);
+    }
+    assert!(
+        runner
+            .calls()
+            .iter()
+            .all(|call| call.args.last().map(String::as_str) == Some("-g"))
+    );
+    for wire in [
+        "password: 0x123\n",
+        "password: 0x010A\n",
+        "password: 0xQQ\n",
+        "password: \"abc\"\nwarning\n",
+        "User canceled the operation.",
+        "password: 0xFF\n",
+    ] {
+        runner.push_output(Some(0), b"", wire.as_bytes());
+        assert!(mac.get(&cred).is_err());
+    }
+}
+
+#[test]
+fn linux_delete_clears_corrupted_entries_without_parsing_the_secret() {
+    let runner = Arc::new(FakeRunner::with_program("secret-tool"));
+    let linux =
+        LinuxSecretServiceBackend::new(SharedFakeRunner(runner.clone()), Duration::from_secs(5));
+    let cred = CredentialRef::new("localshield", "fixture").unwrap();
+    for invalid in [
+        b"bad\nline".to_vec(),
+        vec![0xff, 0x80],
+        vec![b'x'; 16385],
+        vec![0],
+    ] {
+        runner.push_output(Some(0), &invalid, b"");
+        runner.push_output(Some(0), b"", b"");
+        assert!(linux.delete(&cred).unwrap());
+    }
+    runner.push_output(Some(0), b"", b"");
+    assert!(!linux.delete(&cred).unwrap());
+    runner.push_output(Some(1), b"", b"Collection is locked");
+    assert_eq!(linux.delete(&cred), Err(KeychainError::AccessDenied));
+    assert_eq!(
+        runner
+            .calls()
+            .iter()
+            .filter(|c| c.args[0] == "clear")
+            .count(),
+        4
+    );
+}
+
+#[test]
+fn windows_blob_limit_is_in_bytes_and_invalid_size_is_actionable() {
+    let runner = Arc::new(FakeRunner::with_program("powershell.exe"));
+    let windows = WindowsCredentialManagerBackend::new(
+        SharedFakeRunner(runner.clone()),
+        Duration::from_secs(5),
+    );
+    let cred = CredentialRef::new("localshield", "fixture").unwrap();
+    runner.push_output(Some(0), b"OK\n", b"");
+    windows
+        .set(&cred, &SensitiveString::new("ü".repeat(1280)))
+        .unwrap();
+    runner.push_output(Some(0), b"ERROR:1783\n", b"");
+    for value in ["ü".repeat(1281), "fixture".to_owned()] {
+        let err = windows
+            .set(&cred, &SensitiveString::new(value))
+            .unwrap_err();
+        assert!(matches!(err, KeychainError::InvalidSecret { .. }));
+        assert!(err.to_string().contains("2560"));
+    }
+    assert_eq!(runner.calls().len(), 2);
 }

@@ -153,9 +153,34 @@ pub trait SessionVault: Send + Sync {
         registration: &Registration<'_>,
     ) -> Result<Placeholder, VaultError>;
 
+    /// Like [`Self::placeholder_for`], but also checks cancellation before writing.
+    /// Implementations that wait for a lock should check again under that lock.
+    /// The callback must be nonblocking and must not re-enter the vault.
+    fn placeholder_for_guarded(
+        &self,
+        session: &SessionId,
+        registration: &Registration<'_>,
+        check: &dyn Fn() -> Result<(), VaultError>,
+    ) -> Result<Placeholder, VaultError> {
+        check()?;
+        self.placeholder_for(session, registration)
+    }
+
     /// Marks a placeholder-shaped string found in the *original* input as taken, so
     /// the vault never issues it (ADR-003 collision protection).
     fn reserve(&self, session: &SessionId, placeholder: &Placeholder) -> Result<(), VaultError>;
+
+    /// Like [`Self::reserve`], with the same cancellation contract as
+    /// [`Self::placeholder_for_guarded`].
+    fn reserve_guarded(
+        &self,
+        session: &SessionId,
+        placeholder: &Placeholder,
+        check: &dyn Fn() -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        check()?;
+        self.reserve(session, placeholder)
+    }
 
     /// Looks up a placeholder issued by this vault.
     fn resolve(

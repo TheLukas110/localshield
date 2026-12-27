@@ -889,9 +889,79 @@ fn scan_cannot_hide_a_ner_block_behind_a_dictionary_entry() {
 }
 
 #[tokio::test]
+async fn dictionary_short_names_are_fully_covered_in_scan_and_http() {
+    let fixture = WorkspaceFixture::new("ner-contained");
+    fs::write(
+        fixture.project_toml(),
+        "dictionary = [\"Hannah\", \"Musterwerk\"]\n",
+    )
+    .unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let log = captured.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().fallback(move |body: Bytes| async move {
+        log.lock()
+            .unwrap()
+            .push(serde_json::from_slice::<Value>(&body).unwrap());
+        ([("content-type", "application/json")], r#"{"content":[]}"#)
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_daemon, addr, _) = spawn_cli_daemon(
+        &fixture,
+        &["start", "--anthropic-upstream", &origin],
+        &fixture.root.join("nested.jsonl"),
+        "nested.stderr",
+    )
+    .await;
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .unwrap();
+    for (text, expected) in [
+        ("Dr. Hannah Bergmann", "<PERSON_1>"),
+        (
+            "Aussteller: Musterwerk Software GmbH",
+            "Aussteller: <KUNDE_1>",
+        ),
+    ] {
+        let body = json!({"messages":[{"role":"user","content":text}]}).to_string();
+        let reply = client
+            .post(format!("http://{addr}/v1/messages"))
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200);
+        assert_eq!(
+            captured.lock().unwrap().pop().unwrap()["messages"][0]["content"],
+            expected
+        );
+        fs::write(fixture.project_dir().join("client.txt"), text).unwrap();
+        let scan = fixture
+            .cmd()
+            .args(["scan", "client.txt", "--format", "json"])
+            .output()
+            .unwrap();
+        assert_eq!(scan.status.code(), Some(1));
+        let report: Value = serde_json::from_slice(&scan.stdout).unwrap();
+        assert_eq!(report["total_findings"], 1, "{report}");
+        assert_eq!(report["findings"][0]["end_byte"], text.len());
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn incomplete_ner_redaction_blocks_before_upstream_connect() {
     let fixture = WorkspaceFixture::new("ner-overlap");
-    fs::write(fixture.project_toml(), "dictionary = [\"Hannah\"]\n").unwrap();
+    // Extends beyond the NER name. Neither finding fully covers the other.
+    fs::write(
+        fixture.project_toml(),
+        "dictionary = [\"Bergmann (synthetic)\"]\n",
+    )
+    .unwrap();
     let mock = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", mock.local_addr().unwrap());
     let (_daemon, addr, _) = spawn_cli_daemon(
@@ -908,7 +978,7 @@ async fn incomplete_ner_redaction_blocks_before_upstream_connect() {
         .unwrap();
     let small = json!({
         "model":"fixture", "max_tokens":20,
-        "messages":[{"role":"user","content":"Dr. Hannah Bergmann"}]
+        "messages":[{"role":"user","content":"Dr. Hannah Bergmann (synthetic)"}]
     });
     // At the HTTP body limit, force a long single-line scan *before* the
     // dictionary conflict. Array order is stable across JSON serializers.
@@ -916,11 +986,23 @@ async fn incomplete_ner_redaction_blocks_before_upstream_connect() {
     let mut large = small.clone();
     large["messages"][0]["content"] = json!([
         {"type":"text", "text":""},
-        {"type":"text", "text":"Dr. Hannah Bergmann"}
+        {"type":"text", "text":"Dr. Hannah Bergmann (synthetic)"}
     ]);
     let length = limit - large.to_string().len();
-    let filler = "please review the following source code for the test. ";
-    let mut line = filler.repeat(length.div_ceil(filler.len()));
+    // Vary the model windows so a release build actually exercises the
+    // detector timeout instead of reusing the same cached inference.
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(length + 80);
+    for i in 0.. {
+        write!(
+            line,
+            "please review the following source code for the test number {i}. "
+        )
+        .unwrap();
+        if line.len() >= length {
+            break;
+        }
+    }
     line.truncate(length);
     large["messages"][0]["content"][0]["text"] = Value::String(line);
     let large = large.to_string();

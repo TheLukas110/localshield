@@ -278,6 +278,14 @@ impl FeedAuditSink {
 
 impl AuditSink for FeedAuditSink {
     fn record(&self, event: &AuditEvent) -> Result<(), AuditError> {
+        self.record_guarded(event, &|| Ok(()))
+    }
+
+    fn record_guarded(
+        &self,
+        event: &AuditEvent,
+        check: &dyn Fn() -> Result<(), AuditError>,
+    ) -> Result<(), AuditError> {
         let closed = self.gate.closed.lock().map_err(|_| AuditError::Io {
             reason: Cow::Borrowed("proxy generation audit gate lock poisoned"),
         })?;
@@ -288,7 +296,7 @@ impl AuditSink for FeedAuditSink {
         }
         // Persist first while holding the generation gate: any disk/hash-chain error
         // propagates (Invariant 2), and `AuditGate::close()` waits for this write to finish.
-        self.inner.record(event)?;
+        self.inner.record_guarded(event, check)?;
         let _ = self.feed.observe(event);
         Ok(())
     }

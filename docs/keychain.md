@@ -12,7 +12,9 @@ Klartext-Secrets in `.env`-Dateien, Shell-Profilen oder MCP-JSON-Konfigurationen
 - **Windows:** Windows Credential Manager (`Advapi32.dll` `CRED_TYPE_GENERIC` via PowerShell-`stdin`, niemals in `argv` oder Umgebungsvariablen)
 
 ### Credentials im OS-Keychain verwalten
-Secrets werden **niemals** als CLI-Argument akzeptiert, sondern ausschließlich über `stdin` eingelesen und niemals im Klartext ausgegeben:
+`keychain set` liest ein einzeiliges UTF-8-Secret über eine Pipe oder eine umgeleitete Datei. Am interaktiven Terminal bricht der Befehl vor dem Lesen mit Exit-Code 2 ab, damit die Eingabe unsichtbar bleibt. Übergib das Secret nie als CLI-Argument.
+
+Die allgemeine Grenze beträgt 16 KiB. Unter [Windows](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) sind höchstens 2.560 UTF-8-Bytes möglich. Unter [macOS](https://github.com/apple-oss-distributions/SecurityTool/blob/main/security.c#L66) muss die gesamte `security -i`-Zeile mit Service, Account, hexadezimalem Secret und Zeilenende unter 4.096 Bytes bleiben. Jedes Secret-Byte belegt dabei zwei Hex-Zeichen.
 
 ```sh
 # Backend-Status prüfen (nicht-interaktiv)
@@ -82,7 +84,9 @@ plaintext secrets in `.env` files, shell profiles, or MCP JSON configs**.
 - **Windows:** Windows Credential Manager (`Advapi32.dll` `CRED_TYPE_GENERIC` via PowerShell `stdin`, never in `argv` or environment variables)
 
 ### Managing Credentials
-Secrets are **never** accepted on CLI `argv`; they are read exclusively from `stdin` and never printed in plaintext:
+`keychain set` reads a single-line UTF-8 secret from a pipe or a redirected file. On an interactive terminal it exits with code 2 before reading to prevent echoing the secret. Never pass the secret as a command-line argument.
+
+The general limit is 16 KiB. [Windows](https://learn.microsoft.com/en-us/windows/win32/api/wincred/ns-wincred-credentialw) allows at most 2,560 UTF-8 bytes. On [macOS](https://github.com/apple-oss-distributions/SecurityTool/blob/main/security.c#L66) the complete `security -i` line including service, account, hex-encoded secret and newline must fit in fewer than 4,096 bytes. Each secret byte takes two hex characters.
 
 ```sh
 localshield keychain backend

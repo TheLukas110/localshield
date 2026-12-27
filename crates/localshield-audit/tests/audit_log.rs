@@ -375,3 +375,151 @@ fn export_formats_filtering_and_formula_safety() {
 
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
+
+// Synthetic fixtures. Each process owns an independent sink, as do the CLI and tray.
+#[test]
+fn independent_processes_share_the_verified_tail() {
+    const CHILD_LOG: &str = "LOCALSHIELD_SYNTHETIC_CHILD_LOG";
+    if let Some(path) = std::env::var_os(CHILD_LOG) {
+        let sink = JsonlAuditSink::open(path).unwrap();
+        for n in 0..8 {
+            sink.record(&sample_event(
+                &format!("child-{n}"),
+                Gate::ToolResult,
+                AuditAction::Allowed,
+                n,
+            ))
+            .unwrap();
+        }
+        return;
+    }
+    let path = temp_log_path("shared-tail");
+    let a = JsonlAuditSink::open(&path).unwrap();
+    let b = JsonlAuditSink::open(&path).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "independent_processes_share_the_verified_tail"])
+        .env(CHILD_LOG, &path)
+        .spawn()
+        .unwrap();
+    for n in 0..8 {
+        for (writer, label) in [(&a, "a"), (&b, "b")] {
+            writer
+                .record(&sample_event(
+                    &format!("{label}-{n}"),
+                    Gate::SystemPrompt,
+                    AuditAction::Redacted,
+                    n,
+                ))
+                .unwrap();
+        }
+    }
+    assert!(child.wait().unwrap().success());
+    let (report, records) = read_verified_records(&path).unwrap();
+    assert_eq!(report.record_count, 24);
+    assert_eq!(report.allowed, 8);
+    assert_eq!(report.redacted, 16);
+    assert_eq!(records.len(), 24);
+    assert_eq!(verify_file(&path).unwrap(), report);
+    drop((a, b));
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn cancellation_during_sync_rolls_back_before_unlock() {
+    let path = temp_log_path("rollback");
+    let sink = JsonlAuditSink::open(&path).unwrap();
+    let event = sample_event("rollback", Gate::ToolResult, AuditAction::Allowed, 1);
+    sink.record(&event).unwrap();
+    let original = fs::read(&path).unwrap();
+    let check = || {
+        if fs::metadata(&path).unwrap().len() > original.len() as u64 {
+            return Err(AuditError::Io {
+                reason: "synthetic cancellation".into(),
+            });
+        }
+        Ok(())
+    };
+    assert!(sink.record_guarded(&event, &check).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    sink.record(&event).unwrap();
+    assert_eq!(verify_file(&path).unwrap().record_count, 2);
+    drop(sink);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn held_os_lock_fails_closed_in_bounded_time() {
+    use std::time::Duration;
+    let path = temp_log_path("busy");
+    let sink = JsonlAuditSink::open(&path).unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&file).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = thread::spawn(move || {
+        let event = sample_event("busy", Gate::ToolResult, AuditAction::Allowed, 1);
+        let _ = tx.send(sink.record(&event));
+    });
+    let result = rx.recv_timeout(Duration::from_millis(1750));
+    fs2::FileExt::unlock(&file).unwrap();
+    handle.join().unwrap();
+    assert!(matches!(result, Ok(Err(AuditError::Io { .. }))));
+    assert_eq!(verify_file(&path).unwrap().record_count, 0);
+    drop(file);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn same_size_replacement_of_the_last_verified_record_prevents_append() {
+    let path = temp_log_path("replaced-tail");
+    let writer = JsonlAuditSink::open(&path).unwrap();
+    let event = sample_event("fixture-a", Gate::ToolResult, AuditAction::Allowed, 12);
+    writer.record(&event).unwrap();
+    let reopened = JsonlAuditSink::open(&path).unwrap();
+    let original = fs::read_to_string(&path).unwrap();
+    let replacement = original.replace("fixture-a", "fixture-b");
+    assert_ne!(replacement, original);
+    assert_eq!(replacement.len(), original.len());
+    fs::write(&path, &replacement).unwrap();
+    for sink in [&writer, &reopened] {
+        assert!(matches!(
+            sink.record(&event),
+            Err(AuditError::ChainBroken { .. })
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), replacement);
+    }
+    drop((writer, reopened));
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn independent_writer_fails_closed_on_bad_or_truncated_tail() {
+    use std::io::Write;
+    let path = temp_log_path("bad-tail");
+    let sink = JsonlAuditSink::open(&path).unwrap();
+    let event = sample_event("fixture", Gate::ToolResult, AuditAction::Allowed, 12);
+    sink.record(&event).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"invalid\n")
+        .unwrap();
+    let bytes = fs::read(&path).unwrap();
+    assert!(matches!(
+        sink.record(&event),
+        Err(AuditError::ChainBroken { .. })
+    ));
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    fs::write(&path, b"").unwrap();
+    assert!(matches!(
+        sink.record(&event),
+        Err(AuditError::ChainBroken { .. })
+    ));
+    assert_eq!(fs::metadata(&path).unwrap().len(), 0);
+    drop(sink);
+    fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

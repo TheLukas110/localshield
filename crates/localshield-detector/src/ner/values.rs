@@ -4,7 +4,7 @@
 //! value. Both paths use the original source offsets and Stage 2 controls.
 
 use localshield_core::{Confidence, DetectorError, EntityType, Finding, Span};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use super::code_awareness::{
     CodeContext, has_legal_company_suffix, name_words, salutation, street,
@@ -493,21 +493,62 @@ fn fields(mut line: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+// Keep word offsets relative to the borrowed value. Context, gate, confidence
+// and code-region filtering still run separately at every original position.
+fn predict_name(
+    detector: &Stage2NerDetector,
+    model: &LoadedModel,
+    value: &str,
+) -> Result<Option<Vec<super::WordPred>>, DetectorError> {
+    let canonical =
+        localshield_core::SensitiveString::new(super::code_awareness::collapse_whitespace(value));
+    let lower = localshield_core::SensitiveString::new(canonical.expose().to_lowercase());
+    if detector.tech_allowlist_lower.contains(lower.expose())
+        || super::phrases::technical_label(
+            &canonical.expose().split_whitespace().collect::<Vec<_>>(),
+            lower.expose(),
+        )
+    {
+        return Ok(None);
+    }
+    let max = detector.config.max_seq_len - 2;
+    let pieces: Vec<_> = model.tokenizer.pieces(value, max).take(max + 1).collect();
+    if pieces.len() > max || pieces.is_empty() {
+        return Ok(None);
+    }
+    let words = model.predict_words(&pieces, None)?;
+    let Some((first, rest)) = words.split_first() else {
+        return Err(failed("empty structured name prediction"));
+    };
+    if first.label != BioLabel::Begin(EntityType::Person)
+        || rest
+            .iter()
+            .any(|w| w.label != BioLabel::Inside(EntityType::Person))
+    {
+        return Ok(None);
+    }
+    Ok(Some(words))
+}
+
 pub(super) fn recover(
     detector: &Stage2NerDetector,
     model: &LoadedModel,
     text: &str,
     ctx: &CodeContext,
     findings: &mut Vec<Finding>,
+    check: &dyn Fn() -> Result<(), DetectorError>,
 ) -> Result<(), DetectorError> {
-    let max = detector.config.max_seq_len - 2;
+    check()?;
+    let mut names = HashMap::new();
     let score = Confidence::from_basis_points(FIELD_SCORE_BP)
         .map_err(|_| failed("invalid structured field score"))?;
     let mut seen: HashSet<_> = findings.iter().map(|f| f.span).collect();
     recover_structured_contacts(detector, text, ctx, score, &mut seen, findings)?;
+    check()?;
     recover_prose_cues(detector, text, ctx, score, &mut seen, findings)?;
     ctx.visit_values(text, |mut at, region| {
         for line in region.split_inclusive('\n').flat_map(fields) {
+            check()?;
             let base = at;
             at += line.len();
             if let Some(spans) = contacts(text, base, line) {
@@ -554,21 +595,16 @@ pub(super) fn recover(
                 }
                 continue;
             }
-            let mut pieces: Vec<_> = model.tokenizer.pieces(value, max).take(max + 1).collect();
-            if pieces.len() > max || pieces.is_empty() {
+            let prediction = match names.entry(value) {
+                Entry::Vacant(slot) => slot.insert(predict_name(detector, model, value)?),
+                Entry::Occupied(slot) => slot.into_mut(),
+            };
+            let Some(mut words) = prediction.clone() else {
                 continue;
-            }
-            for sw in &mut pieces {
-                sw.byte_start += start;
-                sw.byte_end += start;
-            }
-            let words = model.predict_words(&pieces)?;
-            if words[0].label != BioLabel::Begin(EntityType::Person)
-                || words[1..]
-                    .iter()
-                    .any(|w| w.label != BioLabel::Inside(EntityType::Person))
-            {
-                continue;
+            };
+            for word in &mut words {
+                word.byte_start += start;
+                word.byte_end += start;
             }
             if let Some(finding) = finalize_candidate(
                 text,
@@ -1518,4 +1554,42 @@ fn recover_prose_cues(
         push_person_span(detector, text, ctx, score, range, seen, findings)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use localshield_core::ContentHint;
+
+    #[test]
+    fn shipping_isolated_prediction_is_once_per_distinct_value_and_scan() {
+        let mut detector = Stage2NerDetector::bundled().unwrap();
+        detector
+            .tech_allowlist_lower
+            .insert("general inquiry".to_owned());
+        let model = detector.model.as_ref().unwrap();
+        let text = "const LABEL = \"General Inquiry\";\nconst TEST = \"Hannah Bergmann\";\nconst MSG = \"Order Pending\";\n".repeat(32);
+        let ctx = CodeContext::analyze(&text, ContentHint::Code);
+        for _ in 0..2 {
+            super::super::MODEL_CALLS.set(0);
+            let mut found = Vec::new();
+            recover(&detector, model, &text, &ctx, &mut found, &|| Ok(())).unwrap();
+            let calls = super::super::MODEL_CALLS.get();
+            assert!(
+                (1..=2).contains(&calls),
+                "unexpected isolated predictions {calls}"
+            );
+            let offsets: Vec<_> = found
+                .iter()
+                .filter(|f| f.span.slice(&text) == Some("Hannah Bergmann"))
+                .map(|f| f.span.start())
+                .collect();
+            assert_eq!(
+                offsets,
+                text.match_indices("Hannah Bergmann")
+                    .map(|(i, _)| i)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
 }

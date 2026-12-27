@@ -18,19 +18,39 @@ const MAX_CALLS: usize = 256;
 pub(super) enum Channel {
     Text(u64, u64),
     Tool(u64, u64),
+    RawTool(u64),
 }
 
 impl Channel {
-    fn target(self) -> RehydrationTarget {
+    fn field(self) -> Field {
         match self {
-            Self::Text(..) => RehydrationTarget::ChatText,
-            Self::Tool(..) => RehydrationTarget::ToolArguments,
+            Self::Text(..) => Field::Text,
+            Self::Tool(..) => Field::JsonArguments,
+            Self::RawTool(_) => Field::RawArguments,
         }
     }
 
     fn output(self) -> u64 {
         match self {
-            Self::Text(i, _) | Self::Tool(i, _) => i,
+            Self::Text(i, _) | Self::Tool(i, _) | Self::RawTool(i) => i,
+        }
+    }
+}
+
+/// A custom tool takes plain text. Only function arguments embed a second
+/// JSON document inside the enclosing event's JSON string.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Field {
+    Text,
+    JsonArguments,
+    RawArguments,
+}
+
+impl Field {
+    fn target(self) -> RehydrationTarget {
+        match self {
+            Self::Text => RehydrationTarget::ChatText,
+            Self::JsonArguments | Self::RawArguments => RehydrationTarget::ToolArguments,
         }
     }
 }
@@ -38,7 +58,7 @@ impl Channel {
 struct Edit {
     range: Range<usize>,
     value: SensitiveString,
-    target: RehydrationTarget,
+    kind: Field,
     moved: bool,
 }
 
@@ -106,6 +126,7 @@ struct Arguments {
     quoted: bool,
     escaped: bool,
     complete: bool,
+    empty_input: bool,
 }
 
 impl Arguments {
@@ -117,6 +138,7 @@ impl Arguments {
             quoted: false,
             escaped: false,
             complete: false,
+            empty_input: false,
         }
     }
 
@@ -167,6 +189,7 @@ fn validate_arguments(raw: &str) -> Result<()> {
 
 pub(super) struct Deltas<'a> {
     resolve: Box<Resolver<'a>>,
+    pub thinking: super::thinking::ThinkingStream<'a>,
     // Absolute frame and edit indices. Consuming a suffix clears it in
     // place. Closing a channel leaves it intact for verbatim flushing.
     pending: BTreeMap<Channel, (usize, usize, usize)>,
@@ -181,6 +204,7 @@ impl<'a> Deltas<'a> {
     pub fn new(resolve: Box<Resolver<'a>>) -> Self {
         Self {
             resolve,
+            thinking: Default::default(),
             pending: BTreeMap::new(),
             tools: BTreeMap::new(),
             queue: VecDeque::new(),
@@ -188,6 +212,29 @@ impl<'a> Deltas<'a> {
             first: 0,
             buffered: 0,
         }
+    }
+
+    pub fn start_empty_tool(&mut self, index: u64) -> Result<()> {
+        let channel = Channel::Tool(index, 0);
+        if self.tools.contains_key(&channel) || self.tools.len() >= MAX_CALLS {
+            return Err(malformed("duplicate or excessive tool start"));
+        }
+        let mut args = Arguments::new(self.first + self.queue.len());
+        args.empty_input = true;
+        self.tools.insert(channel, args);
+        Ok(())
+    }
+
+    pub fn stop_anthropic(&mut self, index: u64) -> Result<()> {
+        if let Some(args) = self.tools.get_mut(&Channel::Tool(index, 0)) {
+            // The empty object in the start event is the complete input only
+            // if no bytes were supplied by subsequent input_json_delta events.
+            if args.empty_input && args.raw.is_empty() {
+                args.complete = true;
+            }
+        }
+        self.close_output(index)?;
+        self.thinking.stop(index)
     }
 
     pub fn arguments(&mut self, channel: Channel, value: &str) -> Result<()> {
@@ -225,34 +272,22 @@ impl<'a> Deltas<'a> {
         if hold != 0 {
             self.pending.insert(channel, (pos, self.edits.len(), hold));
         }
-        self.edit(data, field, value, channel.target(), pending.is_some());
+        self.edit(data, field, value, channel.field(), pending.is_some());
         Ok(())
     }
 
     /// Responses repeats complete values in done/completed events. These
     /// snapshots are independent of any prefix in the incremental channel.
-    pub fn snapshot(
-        &mut self,
-        data: &str,
-        field: &RawValue,
-        target: RehydrationTarget,
-    ) -> Result<()> {
+    pub fn snapshot(&mut self, data: &str, field: &RawValue, kind: Field) -> Result<()> {
         let value = string(field)?;
-        if target == RehydrationTarget::ToolArguments {
+        if kind == Field::JsonArguments {
             validate_arguments(&value)?;
         }
-        self.edit(data, field, value, target, false);
+        self.edit(data, field, value, kind, false);
         Ok(())
     }
 
-    fn edit(
-        &mut self,
-        data: &str,
-        field: &RawValue,
-        value: String,
-        target: RehydrationTarget,
-        moved: bool,
-    ) {
+    fn edit(&mut self, data: &str, field: &RawValue, value: String, kind: Field, moved: bool) {
         if !value.contains('<') {
             return;
         }
@@ -262,7 +297,7 @@ impl<'a> Deltas<'a> {
         self.edits.push(Edit {
             range: start..start + field.get().len(),
             value: value.into(),
-            target,
+            kind,
             moved,
         });
     }
@@ -275,13 +310,13 @@ impl<'a> Deltas<'a> {
         for edit in frame.edits {
             let mut replacements = Patches::default();
             for (span, placeholder) in find_placeholders(edit.value.expose()) {
-                let Some(original) = (self.resolve)(&placeholder, edit.target)? else {
+                let Some(original) = (self.resolve)(&placeholder, edit.kind.target())? else {
                     continue;
                 };
                 // A literal '<' in valid JSON can only occur inside a string.
                 // Escape once for tool JSON and once for the SSE JSON envelope.
-                let value = match edit.target {
-                    RehydrationTarget::ToolArguments => inner(&quote(original.expose())?).into(),
+                let value = match edit.kind {
+                    Field::JsonArguments => inner(&quote(original.expose())?).into(),
                     _ => original,
                 };
                 replacements.push(span.start()..span.end(), value)?;

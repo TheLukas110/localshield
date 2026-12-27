@@ -17,7 +17,7 @@ mod stdio;
 #[cfg(test)]
 mod tests;
 pub use http::Server;
-pub use stdio::{wrap, wrap_with_credentials};
+pub use stdio::{wrap, wrap_with_credentials, wrap_with_shutdown};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const WORK: Duration = Duration::from_secs(2);
@@ -127,6 +127,10 @@ fn object(node: &Node<'_>) -> Result<()> {
     } else {
         Err(invalid())
     }
+}
+
+fn optional<'a, 'text>(node: Option<&'a Node<'text>>) -> Option<&'a Node<'text>> {
+    node.filter(|value| !matches!(value, Node::Literal("null")))
 }
 
 fn is_data_uri(value: &str) -> bool {
@@ -311,6 +315,23 @@ impl Rpc {
                 gate,
             )?;
         }
+        // Only reflect IDs after type, length, and sensitive-data checks.
+        self.process_checked(input, &root, flow, gate, &id)
+            .map_err(|mut failure| {
+                failure.id = id;
+                failure
+            })
+    }
+
+    fn process_checked(
+        &self,
+        input: &str,
+        root: &Node<'_>,
+        flow: Flow,
+        gate: Gate,
+        id: &Option<Id>,
+    ) -> Result<Packet> {
+        let client = matches!(flow, Flow::Client);
         let method = root.get("method").map(Node::text).transpose()?;
         let mut state = self.pending.lock().map_err(|_| internal())?;
         state.client.retain(|_, entry| {
@@ -324,7 +345,7 @@ impl Rpc {
             if method.is_empty() || root.get("result").is_some() || root.get("error").is_some() {
                 return Err(invalid());
             }
-            if let Some(params) = root.get("params") {
+            if let Some(params) = optional(root.get("params")) {
                 object(params)?;
             }
             self.structural(method, gate)?;
@@ -346,7 +367,7 @@ impl Rpc {
                         return Err(invalid());
                     }
                     self.structural(name, gate)?;
-                    if let Some(args) = params.get("arguments") {
+                    if let Some(args) = optional(params.get("arguments")) {
                         object(args)?;
                     }
                     (Kind::Call, gate)
@@ -379,11 +400,7 @@ impl Rpc {
             )
         };
 
-        let result = self.rewrite(input, &root, kind, gate, method.is_none());
-        let body = result.map_err(|mut failure| {
-            failure.id = id.clone();
-            failure
-        })?;
+        let body = self.rewrite(input, root, kind, gate, method.is_none())?;
         let lease =
             (client && !self.local && method.is_some() && id.is_some()).then(|| Arc::new(()));
         if let Some(method) = method {
@@ -399,7 +416,7 @@ impl Rpc {
                 let cancel = read_id(root.require("params")?.require("requestId")?)?;
                 pending.remove(&cancel);
             }
-            if let Some(key) = &id {
+            if let Some(key) = id {
                 pending.insert(
                     key.clone(),
                     Entry {
@@ -413,7 +430,7 @@ impl Rpc {
         Ok(Packet {
             body,
             lease,
-            request: if method.is_some() { id } else { None },
+            request: if method.is_some() { id.clone() } else { None },
             response: method.is_none(),
             initialize: kind == Kind::Initialize,
         })
@@ -436,7 +453,7 @@ impl Rpc {
                 (Some(result), None) => {
                     object(result)?;
                     if kind == Kind::Call {
-                        if let Some(value) = result.get("structuredContent") {
+                        if let Some(value) = optional(result.get("structuredContent")) {
                             object(value)?;
                         }
                         for block in result.require("content")?.array()? {
@@ -480,7 +497,7 @@ impl Rpc {
         }
         if !response && self.local && kind == Kind::Call {
             let parsed = Node::parse(safe.expose())?;
-            if let Some(arguments) = parsed.require("params")?.get("arguments") {
+            if let Some(arguments) = optional(parsed.require("params")?.get("arguments")) {
                 return Ok(self
                     .session
                     .restore_arguments(safe.expose(), arguments, host)?);
