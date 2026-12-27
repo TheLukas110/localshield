@@ -113,6 +113,38 @@ fn cell(
     record_at(scan, key, at, false, value, true, known)
 }
 
+// A strict, bounded grammar for the unquoted trailer line a database CLI
+// may print after the data: "End of export", "Total: <n>" or "<n> row[s]
+// exported". A present count must equal the data rows consumed above, so
+// a leaked value or a ragged row never passes as a trailer.
+fn summary(field: &str, data_rows: usize) -> bool {
+    let field = field.trim();
+    if field.is_empty() || field.starts_with('"') {
+        return false;
+    }
+    if field == "End of export" {
+        return true;
+    }
+    let counted = |text: &str| {
+        !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_digit())
+            && text.parse::<usize>().is_ok_and(|count| count == data_rows)
+    };
+    if let Some(number) = field.strip_prefix("Total: ") {
+        return counted(number);
+    }
+    let Some((number, tail)) = field.split_once(' ') else {
+        return false;
+    };
+    counted(number)
+        && tail
+            == if data_rows == 1 {
+                "row exported"
+            } else {
+                "rows exported"
+            }
+}
+
 fn rows<'a>(
     scan: &mut Scan<'_>,
     mut input: &'a str,
@@ -120,7 +152,7 @@ fn rows<'a>(
     format: Format,
     known: &HashSet<(usize, usize)>,
 ) -> Result<&'a str, DetectorError> {
-    let mut have_row = false;
+    let mut data_rows = 0usize;
     while !input.is_empty() {
         if format == Format::Sql {
             let Some(rest) = input.trim_start().strip_prefix('(') else {
@@ -132,18 +164,21 @@ fn rows<'a>(
         }
         let (fields, after) = row(input, format)?;
         if fields.len() != columns.len() {
-            // A final, non-delimited summary is outside the export. Never
-            // discard ragged rows or silently skip later credential rows.
-            if have_row
-                && matches!(format, Format::Csv(_))
-                && fields.len() == 1
-                && after.trim().is_empty()
-            {
-                break;
+            if let (Format::Csv(delim), [one]) = (format, fields.as_slice()) {
+                let field = &input[one.clone()];
+                // Confirm a possible header against the first *logical* row.
+                // No separator at all is typical of source code. A separator
+                // only inside quotes leaves a ragged row and must fail closed.
+                if data_rows == 0 && !field.contains(char::from(delim)) {
+                    break;
+                }
+                if data_rows > 0 && after.trim().is_empty() && summary(field, data_rows) {
+                    break;
+                }
             }
             return Err(invalid());
         }
-        have_row = true;
+        data_rows += 1;
         for (&key, range) in columns.iter().zip(fields) {
             if let Some(key) = key {
                 cell(scan, key, input, range, format, known)?;
@@ -195,15 +230,14 @@ fn csv_header_cell(raw: &str) -> Option<&str> {
     Some(inner)
 }
 
-fn csv_header(line: &str, next: &str) -> Option<(u8, Vec<Option<Key>>)> {
+fn csv_header(line: &str) -> Option<(u8, Vec<Option<Key>>)> {
     let line = line.trim_end_matches('\r');
     if line.starts_with([' ', '\t']) {
         return None;
     }
-    let next_line = next.lines().next()?;
     for delim in *b",;\t" {
         let ch = char::from(delim);
-        if !line.contains(ch) || !next_line.contains(ch) {
+        if !line.contains(ch) {
             continue;
         }
         let mut columns = Vec::new();
@@ -227,7 +261,7 @@ fn csv(scan: &mut Scan<'_>, known: &HashSet<(usize, usize)>) -> Result<(), Detec
     let mut rest = scan.text;
     while let Some((line, after)) = rest.split_once('\n') {
         rest = after;
-        if let Some((delim, columns)) = csv_header(line, rest) {
+        if let Some((delim, columns)) = csv_header(line) {
             rest = rows(scan, rest, &columns, Format::Csv(delim), known)?;
         }
     }

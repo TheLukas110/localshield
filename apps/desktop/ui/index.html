@@ -35,13 +35,17 @@
       <span id="block-banner-text"></span>
       <button type="button" class="btn btn-small" id="btn-ack-blocks" data-i18n="btn_ack">Quittieren</button>
     </div>
-    <div class="banner banner-error hidden" id="error-banner" role="alert"></div>
+    <div class="banner banner-error hidden" id="error-banner" role="alert">
+      <span id="error-banner-text"></span>
+      <button type="button" class="btn btn-small hidden" id="btn-error-settings" data-i18n="btn_open_settings">Einstellungen öffnen</button>
+    </div>
 
     <nav class="tabs" role="tablist" aria-label="Navigation">
       <button type="button" class="tab active" role="tab" aria-selected="true" data-tab="feed" data-i18n="tab_feed">Live-Feed</button>
       <button type="button" class="tab" role="tab" aria-selected="false" data-tab="setup" data-i18n="tab_setup">Integrations-Assistent</button>
       <button type="button" class="tab" role="tab" aria-selected="false" data-tab="policy" data-i18n="tab_policy">Policy &amp; Wörterbuch</button>
       <button type="button" class="tab" role="tab" aria-selected="false" data-tab="audit" data-i18n="tab_audit">Compliance &amp; Audit</button>
+      <button type="button" class="tab" role="tab" aria-selected="false" data-tab="settings" data-i18n="tab_settings">Einstellungen</button>
     </nav>
 
     <main class="content">
@@ -100,8 +104,15 @@
               <h2 data-i18n="setup_title">One-Click-Integrations-Assistent</h2>
               <p class="muted" data-i18n="setup_desc">Prüft lokale Client-Umgebungsvariablen und generiert Loopback-Konfigurationen (127.0.0.1). API-Keys werden niemals angezeigt.</p>
             </div>
-            <button type="button" class="btn btn-ghost btn-small" id="btn-run-doctor" data-i18n="btn_recheck">Erneut prüfen</button>
+            <div class="setup-header-actions">
+              <div class="shell-switch" role="group" aria-label="Shell syntax">
+                <button type="button" class="btn btn-ghost btn-small active" id="btn-shell-posix">POSIX</button>
+                <button type="button" class="btn btn-ghost btn-small" id="btn-shell-ps">PowerShell</button>
+              </div>
+              <button type="button" class="btn btn-ghost btn-small" id="btn-run-doctor" data-i18n="btn_recheck">Erneut prüfen</button>
+            </div>
           </div>
+          <div class="banner banner-info banner-inline" id="setup-env-note" role="status" data-i18n="setup_env_scope_note">Hinweis: Die Umgebungsprüfung prüft ausschließlich die Prozessumgebung der Desktop-App. Exporte in einem separaten Terminal bleiben hier ggf. WARN — prüfe sie im jeweiligen Terminal mit localshield doctor.</div>
           <div class="client-grid" id="client-grid"></div>
         </div>
 
@@ -138,11 +149,13 @@
             <div class="scope-switch">
               <label for="policy-scope" data-i18n="label_scope">Ebene:</label>
               <select id="policy-scope">
-                <option value="global">Global (~/.config/localshield/policy.toml)</option>
-                <option value="project">Projekt (.localshield.toml)</option>
+                <option value="global" data-i18n="scope_global">Global (~/.config/localshield/policy.toml)</option>
+                <option value="project" data-i18n="scope_project">Projekt (.localshield.toml)</option>
               </select>
             </div>
           </div>
+
+          <div class="banner banner-info banner-inline hidden" id="team-policy-banner" role="status"></div>
 
           <div class="form-grid">
             <label class="field">
@@ -157,23 +170,26 @@
             <label class="field">
               <span data-i18n="label_secret_action">Standard-Aktion Secrets</span>
               <select id="policy-secret-action">
-                <option value="BLOCK">BLOCK (empfohlen)</option>
+                <option value="BLOCK" data-i18n="opt_block_rec">BLOCK (empfohlen)</option>
                 <option value="REDACT_ONEWAY">REDACT_ONEWAY</option>
+                <option value="REDACT_REVERSIBLE">REDACT_REVERSIBLE</option>
+                <option value="ALLOW" data-i18n="opt_allow_unsafe">ALLOW (nicht empfohlen)</option>
               </select>
             </label>
 
             <label class="field">
               <span data-i18n="label_pii_action">Standard-Aktion PII</span>
               <select id="policy-pii-action">
-                <option value="REDACT_REVERSIBLE">REDACT_REVERSIBLE (empfohlen)</option>
+                <option value="REDACT_REVERSIBLE" data-i18n="opt_redact_rev_rec">REDACT_REVERSIBLE (empfohlen)</option>
                 <option value="REDACT_ONEWAY">REDACT_ONEWAY</option>
                 <option value="BLOCK">BLOCK</option>
+                <option value="ALLOW">ALLOW</option>
               </select>
             </label>
 
             <label class="field">
               <span data-i18n="label_ner_seq">NER Max-Token-Fenster (16–1024)</span>
-              <input type="number" id="policy-ner-seq" min="16" max="1024" value="192">
+              <input type="number" id="policy-ner-seq" min="16" max="1024" step="1" value="192">
             </label>
           </div>
 
@@ -200,7 +216,7 @@
             <h3 data-i18n="dict_title">Mandanten- &amp; Projekt-Wörterbuch (&lt;KUNDE_N&gt;)</h3>
             <p class="muted" data-i18n="dict_desc">Exakte, groß-/kleinschreibungssensitive Begriffe (z. B. Firmennamen, Projektnamen, Codenamen), die auf allen 5 Toren deterministisch geschützt werden.</p>
             <div class="dict-input-row">
-              <input type="text" id="dict-new-term" placeholder="z. B. SynthMandant Alpha GmbH" autocomplete="off">
+              <input type="text" id="dict-new-term" placeholder="z. B. SynthMandant Alpha GmbH" data-i18n-placeholder="placeholder_dict_term" autocomplete="off">
               <button type="button" class="btn btn-secondary" id="btn-dict-add" data-i18n="btn_add">Hinzufügen</button>
             </div>
             <ul class="chip-list" id="dict-list"></ul>
@@ -229,7 +245,7 @@
 
           <div class="export-controls">
             <select id="export-gate">
-              <option value="">Alle Daten-Tore</option>
+              <option value="" data-i18n="opt_all_gates">Alle Daten-Tore</option>
               <option value="user_prompt">user_prompt</option>
               <option value="system_prompt">system_prompt</option>
               <option value="rag_chunk">rag_chunk</option>
@@ -237,7 +253,7 @@
               <option value="tool_result">tool_result</option>
             </select>
             <select id="export-action">
-              <option value="">Alle Aktionen</option>
+              <option value="" data-i18n="opt_all_actions">Alle Aktionen</option>
               <option value="redacted">redacted</option>
               <option value="blocked">blocked</option>
               <option value="rehydrated">rehydrated</option>
@@ -251,12 +267,50 @@
             </div>
           </div>
 
+          <div class="export-result-bar hidden" id="export-result-bar">
+            <span class="inline-feedback" id="export-status"></span>
+            <div class="export-buttons">
+              <button type="button" class="btn btn-primary btn-small" id="btn-export-download" data-i18n="btn_download">Herunterladen</button>
+              <button type="button" class="btn btn-secondary btn-small" id="btn-export-copy" data-i18n="btn_copy">Kopieren</button>
+            </div>
+          </div>
+
           <pre class="code-box preview-box hidden" id="export-preview"></pre>
         </div>
 
         <aside class="legal-notice" data-i18n="legal_notice">
           Hinweis (DSGVO Art. 25 &amp; 32): localshield ist eine technische Datenminimierungs- und Pseudonymisierungsmaßnahme sowie ein lokaler Secret-Blocker vor Egress. Ein lokaler Proxy ersetzt keinen Auftragsverarbeitungsvertrag (AVV) mit dem Cloud-Anbieter.
         </aside>
+      </section>
+
+      <!-- Panel 5: Desktop Settings (Loopback Port & Project Workspace Directory) -->
+      <section class="panel" id="panel-settings" role="tabpanel">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 data-i18n="settings_title">Desktop-Einstellungen</h2>
+              <p class="muted" data-i18n="settings_desc">Konfiguriere den lokalen Loopback-Port (127.0.0.1) bei Portkonflikten und optional ein explizites Projektverzeichnis für .localshield.toml.</p>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <label class="field">
+              <span data-i18n="label_settings_port">Loopback-Port (127.0.0.1, 1–65535)</span>
+              <input type="number" id="settings-port" min="1" max="65535" step="1" value="8080">
+            </label>
+
+            <label class="field">
+              <span data-i18n="label_settings_project">Projektverzeichnis (optional, absoluter Pfad)</span>
+              <input type="text" id="settings-project-dir" placeholder="/pfad/zu/deinem/projekt" data-i18n-placeholder="placeholder_project_dir" autocomplete="off">
+            </label>
+          </div>
+
+          <div class="policy-actions">
+            <button type="button" class="btn btn-primary" id="btn-settings-save" data-i18n="btn_settings_save">Speichern &amp; anwenden</button>
+            <button type="button" class="btn btn-ghost" id="btn-settings-clear-project" data-i18n="btn_clear_project">Projektordner leeren</button>
+            <span class="inline-feedback" id="settings-feedback"></span>
+          </div>
+        </div>
       </section>
     </main>
   </div>

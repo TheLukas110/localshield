@@ -303,8 +303,8 @@ fn export_markdown(records: &[AuditRecord], chain_head_hash: Option<&str>) -> St
             ev.findings
                 .iter()
                 .map(|f| match &f.placeholder_id {
-                    Some(ph) => format!("{}({}) `{}`", f.entity_type.tag(), f.count, ph),
-                    None => format!("{}({})", f.entity_type.tag(), f.count),
+                    Some(ph) => format!("{}({}) `{}`", md_escape(f.entity_type.tag()), f.count, ph),
+                    None => format!("{}({})", md_escape(f.entity_type.tag()), f.count),
                 })
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -317,7 +317,7 @@ fn export_markdown(records: &[AuditRecord], chain_head_hash: Option<&str>) -> St
             md_escape(&format_utc_ms(ev.timestamp_utc_ms)),
             md_escape(ev.gate.as_str()),
             action_str(ev.action),
-            md_escape(&findings_summary),
+            findings_summary,
             ev.latency_us,
             md_escape(hash_prefix),
         );
@@ -427,9 +427,13 @@ const fn action_str(action: AuditAction) -> &'static str {
 
 /// Escapes a CSV field per RFC 4180 and neutralizes spreadsheet formula injection.
 fn csv_escape(raw: &str) -> String {
+    let trimmed_start = raw.trim_start_matches(char::is_whitespace);
     let needs_formula_guard = matches!(
         raw.as_bytes().first(),
-        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r')
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t' | b'\r' | b'\n')
+    ) || matches!(
+        trimmed_start.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@')
     );
     let guarded = if needs_formula_guard {
         let mut s = String::with_capacity(raw.len() + 1);
@@ -457,5 +461,19 @@ fn csv_escape(raw: &str) -> String {
 }
 
 fn md_escape(raw: &str) -> String {
-    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => escaped.push(' '),
+            '\\' => escaped.push_str("\\\\"),
+            '|' => escaped.push_str("\\|"),
+            '`' => escaped.push_str("\\`"),
+            '[' => escaped.push_str("\\["),
+            ']' => escaped.push_str("\\]"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }

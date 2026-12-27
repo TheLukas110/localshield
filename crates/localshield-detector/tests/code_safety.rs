@@ -358,6 +358,68 @@ fn shipping_source_and_prose_do_not_open_credential_exports() {
 }
 
 #[test]
+fn shipping_csv_first_record_can_span_quoted_lines() {
+    let detector = Stage1Detector::default();
+    for (i, text) in [
+        "user,password\n\"alpha\nbeta\",Fixture!17\n",
+        "user;password\r\n\"alpha \"\"unit\"\"\r\nbeta\";Fixture!17\r\n",
+        "user\tpassword\n \"alpha\nbeta\"\tFixture!17",
+        "password,user\n\"Fixture!\n17\",beta\n",
+        "user,password\n\"alpha\nbeta\",Fixture!17\nother,Fixture!18\n2 rows exported\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for gate in Gate::ALL {
+            let findings = detector
+                .detect(&ScanInput::new(text, gate))
+                .unwrap_or_else(|_| panic!("fixture {i} at {gate}"));
+            for value in ["Fixture!17", "Fixture!\n17", "Fixture!18"] {
+                if text.contains(value) {
+                    assert!(
+                        findings
+                            .iter()
+                            .any(|f| f.entity_type.category() == EntityCategory::Secret
+                                && f.span.slice(text) == Some(value)),
+                        "fixture {i} at {gate}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shipping_csv_ambiguous_or_malformed_rows_fail_closed() {
+    let detector = Stage1Detector::default();
+    for (i, text) in [
+        "password,user\n,fixture\nFixture!17\n",
+        "password;user\r\n;fixture\r\n\"Fixture!17\"\r\n",
+        "password\tuser\nplaceholder\tfixture\nFixture!17",
+        "password,user\n,fixture\nTotal: Fixture!17\n",
+        "password,user\n,fixture\nTotal: 7123\n",
+        "password,user\n,fixture\n1 row exported Fixture!17\n",
+        "password,user\n,fixture\n\"End of export\"\n",
+        "password,user\n,fixture\n1 row exported\nFixture!17,fixture\n",
+        "password,user\n\"Fixture!,17\"\n",
+        "password;user\r\n\"Fixture!\r\n;17\"\r\n",
+        "password\tuser\n\"Fixture!\t17\"\n",
+        "user,password\n\"alpha\nbeta,Fixture!17\n",
+        "user,password\n\"alpha\nbeta\",Fixture!17,extra\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        for gate in Gate::ALL {
+            assert!(
+                detector.detect(&ScanInput::new(text, gate)).is_err(),
+                "fixture {i} at {gate}"
+            );
+        }
+    }
+}
+
+#[test]
 fn shipping_exports_protect_values_before_trailing_summary() {
     let detector = Stage1Detector::default();
     for (i, text) in [

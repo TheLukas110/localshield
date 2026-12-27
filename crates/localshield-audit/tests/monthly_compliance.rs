@@ -486,7 +486,8 @@ fn empty_period_exports_bilingual_dpo_certificates_with_escaping_and_disclaimers
 
     // Adversarial HTML/Markdown characters in organization metadata must be escaped.
     let mut org = OrganizationMetadata::new("Kanzlei <script>alert(1)</script> | DACH").unwrap();
-    org.controller_contact = Some("DPO & Team".into());
+    org.controller_contact = Some("DPO & Team [link](https://evil.test) \\ `tick`".into());
+    org.environment = Some("env`break`<img src=x>|prod".into());
 
     // Generate report for November 2026 (0 records in period, 1 record in source log).
     let signed = generate_signed_monthly_report_from_file(
@@ -519,6 +520,12 @@ fn empty_period_exports_bilingual_dpo_certificates_with_escaping_and_disclaimers
     assert!(md.contains(&signed.signature.signature_hex));
     assert!(md.contains(&signed.signature.payload_sha256));
     assert!(md.contains("\\| DACH"));
+    // BS-29: Markdown must neutralize raw HTML, brackets, backslashes, and inline-code backticks.
+    assert!(!md.contains("<script>alert(1)</script>"));
+    assert!(!md.contains("<img src=x>"));
+    assert!(md.contains("\\[link\\]"));
+    assert!(md.contains("\\`tick\\`"));
+    assert!(md.contains("``env`break`&lt;img src=x&gt;\\|prod``"));
 
     // HTML export: strict CSP, escaped XSS payload, zero external resources
     let html_fmt: MonthlyExportFormat = "html".parse().unwrap();
@@ -531,6 +538,143 @@ fn empty_period_exports_bilingual_dpo_certificates_with_escaping_and_disclaimers
     assert!(html.contains("Art. 50 EU AI Act"));
     assert!(html.contains(&signed.signature.signature_hex));
     assert!(html.contains("@media print"));
+
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}
+
+#[test]
+fn bs29_html_includes_all_gdpr_kpis_log_cross_check_validates_summary_and_rejects_unknown_fields() {
+    let path = temp_log_path("bs29");
+    let sink = JsonlAuditSink::open(&path).unwrap();
+    let dec_2026 = CompliancePeriod::new(2026, 12).unwrap();
+    let dec_start = dec_2026.start_utc_ms().unwrap();
+
+    sink.record(&make_event(
+        "evt-1",
+        dec_start + 1_000,
+        "sess-a",
+        Some("claude-code"),
+        Some("api.anthropic.com"),
+        Gate::SystemPrompt,
+        AuditAction::Blocked,
+        vec![finding(
+            EntityType::ApiKey,
+            DetectorStage::Deterministic,
+            1,
+            None,
+        )],
+        420,
+    ))
+    .unwrap();
+    sink.record(&make_event(
+        "evt-2",
+        dec_start + 2_000,
+        "sess-b",
+        Some("openai-codex"),
+        Some("api.openai.com"),
+        Gate::UserPrompt,
+        AuditAction::Redacted,
+        vec![finding(
+            EntityType::Iban,
+            DetectorStage::Deterministic,
+            2,
+            Some("IBAN"),
+        )],
+        1_350,
+    ))
+    .unwrap();
+    sink.flush().unwrap();
+    drop(sink);
+
+    let key = SigningKey::generate().unwrap();
+    let verifier = key.verifying_key();
+    let org = OrganizationMetadata::new("Prüfstelle DACH GmbH").unwrap();
+
+    let signed = generate_signed_monthly_report_from_file(
+        &path,
+        dec_2026,
+        org,
+        dec_start + 9_000,
+        None,
+        &key,
+    )
+    .unwrap();
+
+    // 1. HTML export must include all 7 GDPR Art. 25/32 header KPIs.
+    let html = export_signed_monthly_report(&signed, &verifier, MonthlyExportFormat::Html).unwrap();
+    assert!(html.contains("Ereignisse gesamt / Total Events"));
+    assert!(html.contains("Blockierte Egress-Requests / Blocked Events"));
+    assert!(html.contains("Pseudonymisierte Requests / Redacted Events"));
+    assert!(html.contains("Eindeutige Sitzungen / Unique Sessions"));
+    assert!(html.contains("420"));
+    assert!(html.contains("1350"));
+
+    // 2. JSON verification must reject unsigned unknown extra fields (`deny_unknown_fields`).
+    let json_text =
+        export_signed_monthly_report(&signed, &verifier, MonthlyExportFormat::Json).unwrap();
+    let mut top_extra: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    top_extra["unsigned_extra"] = serde_json::json!("injected");
+    assert!(matches!(
+        verify_signed_monthly_report_json(
+            serde_json::to_vec(&top_extra).unwrap().as_slice(),
+            &verifier
+        ),
+        Err(AuditError::Serialization { .. })
+    ));
+
+    let mut nested_extra: serde_json::Value = serde_json::from_str(&json_text).unwrap();
+    nested_extra["report"]["extra_claim"] = serde_json::json!(true);
+    assert!(matches!(
+        verify_signed_monthly_report_json(
+            serde_json::to_vec(&nested_extra).unwrap().as_slice(),
+            &verifier
+        ),
+        Err(AuditError::Serialization { .. })
+    ));
+
+    // 3. Log cross-check must detect a validly signed report whose summary disagrees with the log.
+    let resign = |mut forged: localshield_audit::SignedMonthlyReport| {
+        let payload_bytes = serde_json::to_vec(&forged.report).unwrap();
+        let mut digest_input = Vec::from(localshield_audit::MONTHLY_REPORT_SIGNING_DOMAIN);
+        digest_input.extend_from_slice(&payload_bytes);
+        let digest = ring::digest::digest(&ring::digest::SHA256, &digest_input);
+        let mut hex = String::with_capacity(64);
+        for b in digest.as_ref() {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        forged.signature.payload_sha256 = hex;
+        forged.signature.signature_hex = key
+            .sign(
+                localshield_audit::MONTHLY_REPORT_SIGNING_DOMAIN,
+                &payload_bytes,
+            )
+            .unwrap();
+        forged
+    };
+
+    let mut forged_gdpr = signed.clone();
+    forged_gdpr.report.gdpr_art_25_32.secrets_blocked_events = 99;
+    let forged_gdpr = resign(forged_gdpr);
+    // Standalone signature check passes (validly signed), but log cross-check MUST fail closed.
+    verify_signed_monthly_report(&forged_gdpr, &verifier).unwrap();
+    assert!(matches!(
+        verify_monthly_report_against_log(&forged_gdpr, &path, &verifier),
+        Err(AuditError::ChainBroken { .. })
+    ));
+
+    let mut forged_ai = signed.clone();
+    forged_ai
+        .report
+        .eu_ai_act_art_50
+        .observed_clients
+        .insert("rogue-client".into(), 5);
+    let forged_ai = resign(forged_ai);
+    verify_signed_monthly_report(&forged_ai, &verifier).unwrap();
+    assert!(matches!(
+        verify_monthly_report_against_log(&forged_ai, &path, &verifier),
+        Err(AuditError::ChainBroken { .. })
+    ));
 
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }

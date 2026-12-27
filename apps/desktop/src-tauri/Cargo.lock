@@ -1852,10 +1852,13 @@ dependencies = [
 name = "localshield-desktop-app"
 version = "0.1.0"
 dependencies = [
+ "fs2",
  "ico",
  "localshield-cli",
  "localshield-desktop",
  "localshield-vault",
+ "ring",
+ "rustix",
  "serde",
  "serde_json",
  "tauri",

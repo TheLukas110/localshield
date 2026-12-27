@@ -244,6 +244,10 @@ fn directory(global: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
+pub(crate) fn is_present(global: &Path) -> Result<bool> {
+    Ok(directory(global)?.is_some())
+}
+
 pub(crate) fn load(global: &Path) -> Result<Option<LoadedPolicy>> {
     let Some(dir) = directory(global)? else {
         return Ok(None);

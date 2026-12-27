@@ -7,6 +7,7 @@
 pub mod commands;
 pub mod config;
 pub mod icons;
+pub mod single_instance;
 pub mod tray;
 
 use localshield_desktop::DesktopController;
@@ -89,13 +90,33 @@ pub fn configure_builder<R: Runtime>(
 
 /// Launches the native Tauri v2 desktop tray application.
 ///
-/// Fails closed with exit code `2` if environment configuration is invalid or the Tauri runtime
-/// fails to initialize.
+/// Enforces single-instance execution (a secondary launch signals the active instance to focus
+/// its dashboard window and exits with code `0`), and fails closed with exit code `2` if
+/// configuration, single-instance locking, or the Tauri runtime fails.
 pub fn run() {
     let launch = match load_from_env() {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("localshield-desktop configuration error: {err}");
+            std::process::exit(2);
+        }
+    };
+
+    let mut instance_guard = match launch.instance_lock_dir.as_deref() {
+        Some(dir) => match single_instance::acquire_single_instance(dir) {
+            Ok(single_instance::InstanceLockOutcome::Primary(guard)) => Some(guard),
+            Ok(single_instance::InstanceLockOutcome::SecondarySignaled) => {
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("localshield-desktop single-instance error: {err}");
+                std::process::exit(2);
+            }
+        },
+        None => {
+            eprintln!(
+                "localshield-desktop error: cannot resolve configuration directory for single-instance lock"
+            );
             std::process::exit(2);
         }
     };
@@ -118,6 +139,16 @@ pub fn run() {
             let handle = app.handle().clone();
             let tray_handles = build_tray(&handle, setup_controller.clone())?;
             app.manage(tray_handles);
+
+            if let Some(mut guard) = instance_guard.take() {
+                let wakeup_handle = handle.clone();
+                if let Err(err) = guard.start_wakeup_listener(move || {
+                    crate::tray::show_main_window(&wakeup_handle);
+                }) {
+                    return Err(std::io::Error::other(err).into());
+                }
+                app.manage(guard);
+            }
 
             spawn_activity_bridge(handle.clone(), setup_controller.clone());
 
@@ -144,13 +175,22 @@ pub fn run() {
         }
     };
 
-    app.run(move |_app_handle, event| {
-        if let RunEvent::Exit = event {
-            // Ensure loopback listener is unbound and RAM vault is zeroized on exit.
-            let exit_ctrl = controller.clone();
-            tauri::async_runtime::block_on(async move {
-                let _ = exit_ctrl.pause().await;
-            });
+    app.run(move |app_handle, event| {
+        #[cfg(not(target_os = "macos"))]
+        let _ = app_handle;
+        match event {
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => {
+                crate::tray::show_main_window(app_handle);
+            }
+            RunEvent::Exit => {
+                // Ensure loopback listener is unbound and RAM vault is zeroized on exit.
+                let exit_ctrl = controller.clone();
+                tauri::async_runtime::block_on(async move {
+                    let _ = exit_ctrl.pause().await;
+                });
+            }
+            _ => {}
         }
     });
 }

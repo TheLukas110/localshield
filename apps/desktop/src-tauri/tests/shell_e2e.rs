@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use localshield_cli::config::NerCliOverrides;
 use localshield_desktop::{
-    CounterSnapshot, DesktopConfig, DesktopController, DesktopResponse, TrayStateSnapshot,
-    TrayStatus,
+    CounterSnapshot, DesktopConfig, DesktopController, DesktopResponse, PersistedDesktopSettings,
+    TrayStateSnapshot, TrayStatus, save_desktop_settings,
 };
-use localshield_desktop_app_lib::config::parse_shell_config;
+use localshield_desktop_app_lib::config::{parse_shell_config, parse_shell_config_with_settings};
 use localshield_desktop_app_lib::icons::{TRAY_ICON_SIZE, tray_icon_image, tray_icon_rgba};
+use localshield_desktop_app_lib::single_instance::{InstanceLockOutcome, acquire_single_instance};
 use localshield_desktop_app_lib::tray::TrayViewModel;
 use localshield_desktop_app_lib::{ACTIVITY_EVENT_NAME, configure_builder, spawn_activity_bridge};
 use localshield_vault::PolicyPreset;
@@ -44,8 +45,10 @@ fn isolated_desktop_config(dir: &Path, bind: &str) -> DesktopConfig {
         anthropic_upstream: "http://127.0.0.1:9".to_owned(),
         openai_upstream: "http://127.0.0.1:9".to_owned(),
         session_id: "tauri-shell-test".to_owned(),
-        project_dir: dir.to_path_buf(),
+        project_dir: Some(dir.to_path_buf()),
         global_policy_path: Some(dir.join("global-policy.toml")),
+        settings_path: Some(dir.join("desktop.toml")),
+        startup_error: None,
         audit_log: dir.join("audit.jsonl"),
         preset_override: None,
         ner_overrides: NerCliOverrides {
@@ -92,6 +95,10 @@ fn config_parser_enforces_loopback_and_rejects_invalid_env_fail_closed() {
     let default_cfg = parse_shell_config(|_| None).unwrap();
     assert_eq!(default_cfg.desktop.bind, "127.0.0.1");
     assert_eq!(default_cfg.desktop.port, 8080);
+    assert!(
+        default_cfg.desktop.project_dir.is_none(),
+        "default GUI launch must not inherit launcher CWD as project_dir"
+    );
     assert!(default_cfg.autostart);
     assert!(default_cfg.desktop.preset_override.is_none());
 
@@ -108,7 +115,7 @@ fn config_parser_enforces_loopback_and_rejects_invalid_env_fail_closed() {
     assert_eq!(parsed.desktop.port, 18080);
     assert_eq!(
         parsed.desktop.project_dir,
-        PathBuf::from("/tmp/synth-project")
+        Some(PathBuf::from("/tmp/synth-project"))
     );
     assert_eq!(
         parsed.desktop.audit_log,
@@ -175,6 +182,9 @@ fn tray_view_model_projects_all_four_statuses_without_plaintext() {
         unacknowledged_blocks: 0,
         last_error: None,
         audit_log_label: "audit.jsonl".to_owned(),
+        project_dir_configured: false,
+        project_dir_label: None,
+        team_policy_managed: false,
     };
 
     let paused = TrayViewModel::from_snapshot(&base);
@@ -405,6 +415,166 @@ fn mock_tauri_app_ipc_lifecycle_and_fail_closed_loopback() {
         TcpStream::connect(host_port).is_err(),
         "paused proxy must unbind loopback socket"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_instance_lock_signals_primary_focus_wakeup_and_releases_on_drop() {
+    let dir = temp_dir("single-instance");
+    let focused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let primary = acquire_single_instance(&dir).expect("first instance must become primary");
+    let mut guard = match primary {
+        InstanceLockOutcome::Primary(g) => g,
+        InstanceLockOutcome::SecondarySignaled => panic!("expected Primary outcome"),
+    };
+    assert!(guard.wakeup_port() > 0);
+
+    // Redacted Debug must not leak the wakeup token or full filesystem paths.
+    let dbg = format!("{guard:?}");
+    assert!(!dbg.contains(&dir.display().to_string()));
+
+    let focused_cb = Arc::clone(&focused);
+    guard
+        .start_wakeup_listener(move || {
+            focused_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("wakeup listener should start");
+
+    // Wrong token sent directly over loopback must NOT trigger focus callback.
+    {
+        let mut bad = TcpStream::connect(("127.0.0.1", guard.wakeup_port())).unwrap();
+        bad.write_all(b"SHOW 0000000000000000000000000000000000000000000000000000000000000000\n")
+            .unwrap();
+        let _ = bad.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        let _ = bad.read_to_string(&mut resp);
+        assert!(resp.is_empty());
+    }
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(focused.load(Ordering::SeqCst), 0);
+
+    // Secondary launch attempt must detect contention, signal focus wakeup, and return SecondarySignaled.
+    let second = acquire_single_instance(&dir).expect("secondary should signal primary cleanly");
+    assert!(matches!(second, InstanceLockOutcome::SecondarySignaled));
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while focused.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        focused.load(Ordering::SeqCst),
+        1,
+        "secondary launch must invoke primary focus callback"
+    );
+
+    // Dropping primary releases the exclusive lock and cleans up the wakeup descriptor.
+    drop(guard);
+    assert!(!dir.join("desktop.instance.wakeup").exists());
+
+    let reacquired = acquire_single_instance(&dir).expect("lock must be acquirable after drop");
+    assert!(matches!(reacquired, InstanceLockOutcome::Primary(_)));
+    drop(reacquired);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persisted_desktop_settings_load_and_env_overrides_take_precedence() {
+    let dir = temp_dir("persisted-settings");
+    let project = dir.join("my-project");
+    fs::create_dir_all(&project).unwrap();
+    let settings_path = dir.join("desktop.toml");
+
+    save_desktop_settings(
+        &settings_path,
+        &PersistedDesktopSettings {
+            port: 19090,
+            project_dir: Some(project.clone()),
+        },
+    )
+    .expect("desktop.toml should save cleanly");
+
+    let loaded = parse_shell_config_with_settings(|_| None, Some(settings_path.clone()))
+        .expect("persisted desktop.toml should load");
+    assert_eq!(loaded.desktop.port, 19090);
+    assert_eq!(
+        loaded.desktop.project_dir,
+        Some(fs::canonicalize(&project).unwrap())
+    );
+    assert_eq!(loaded.desktop.settings_path, Some(settings_path.clone()));
+
+    // Explicit env var overrides persisted port.
+    let overridden = parse_shell_config_with_settings(
+        |k| (k == "LOCALSHIELD_DESKTOP_PORT").then(|| "19191".to_owned()),
+        Some(settings_path.clone()),
+    )
+    .expect("env override should succeed");
+    assert_eq!(overridden.desktop.port, 19191);
+
+    // Deleting a persisted project_dir must NOT crash GUI startup; instead it disables
+    // autostart and populates startup_error so Settings recovery opens fail-closed.
+    fs::remove_dir_all(&project).unwrap();
+    let recovery = parse_shell_config_with_settings(|_| None, Some(settings_path.clone()))
+        .expect("deleted persisted project_dir must still allow GUI launch");
+    assert!(!recovery.autostart);
+    assert!(recovery.desktop.startup_error.is_some());
+    assert!(recovery.desktop.project_dir.is_some());
+
+    // Explicit LOCALSHIELD_PROJECT_DIR overrides a stale persisted directory.
+    let env_fixed = parse_shell_config_with_settings(
+        |k| (k == "LOCALSHIELD_PROJECT_DIR").then(|| dir.display().to_string()),
+        Some(settings_path),
+    )
+    .expect("env project override should clear stale startup_error");
+    assert!(env_fixed.autostart);
+    assert!(env_fixed.desktop.startup_error.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mock_tauri_ipc_rejects_arbitrary_file_write_paths_fail_closed() {
+    let dir = temp_dir("ipc-path-gating");
+    let controller = DesktopController::new(isolated_desktop_config(&dir, "127.0.0.1"));
+
+    let app = configure_builder(tauri::test::mock_builder(), controller)
+        .build(tauri::generate_context!())
+        .expect("mock Tauri app should build cleanly");
+
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .data_directory(dir.join("webview-data"))
+        .build()
+        .expect("mock main webview");
+
+    let env_target = dir.join("untrusted-env.sh");
+    let env_res = invoke_ipc(
+        &webview,
+        &serde_json::json!({
+            "cmd": "write_env_script",
+            "path": env_target,
+            "shell": "posix_sh"
+        })
+        .to_string(),
+    );
+    assert!(!env_res.ok);
+    assert!(!env_target.exists());
+
+    let export_target = dir.join("untrusted-export.json");
+    let export_res = invoke_ipc(
+        &webview,
+        &serde_json::json!({
+            "cmd": "export_audit",
+            "request": {
+                "format": "json",
+                "output_path": export_target
+            }
+        })
+        .to_string(),
+    );
+    assert!(!export_res.ok);
+    assert!(!export_target.exists());
 
     let _ = fs::remove_dir_all(&dir);
 }

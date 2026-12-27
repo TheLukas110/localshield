@@ -24,6 +24,7 @@ pub mod controller;
 pub mod feed;
 pub mod ipc;
 pub mod policy_editor;
+pub mod settings;
 pub mod setup;
 
 pub use audit_bridge::{
@@ -34,6 +35,11 @@ pub use feed::{ActivityEvent, ActivityFinding, CounterSnapshot, FeedAuditSink, T
 pub use ipc::{DesktopCommand, DesktopResponse, dispatch, dispatch_json};
 pub use policy_editor::{
     NerEditorSettings, PolicyDraft, PolicySaveResult, PolicyScope, PolicyValidationResult,
+};
+pub use settings::{
+    DesktopSettingsSnapshot, DesktopSettingsUpdateResult, LoadedDesktopSettings,
+    PersistedDesktopSettings, load_desktop_settings, load_desktop_settings_for_startup,
+    save_desktop_settings, validate_project_dir,
 };
 pub use setup::{
     ClientIntegration, ClientKind, IntegrationReport, ShellKind, build_integration_report,

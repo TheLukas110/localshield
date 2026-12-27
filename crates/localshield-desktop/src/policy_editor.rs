@@ -14,10 +14,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use localshield_cli::audit_cmd::write_restricted_file;
+use localshield_cli::config::LoadedPolicy;
 use localshield_core::{
     Action, Confidence, EntityCategory, EntityType, Gate, RuleId, SensitiveString,
 };
@@ -32,7 +33,6 @@ use crate::controller::TrayStateSnapshot;
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_DICTIONARY_ENTRIES: usize = 10_000;
 const MAX_DICTIONARY_BYTES: usize = 1024 * 1024;
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Which configuration layer is being edited.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -45,7 +45,9 @@ pub enum PolicyScope {
 }
 
 /// Editable Stage 2 CPU ONNX NER settings (`[ner]` table).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`fmt::Debug`] is redacted to avoid leaking local model/tokenizer paths into logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NerEditorSettings {
     /// Enable Stage 2 CPU ONNX NER (disable for ultra-low-latency Stage-1-only mode).
@@ -63,6 +65,19 @@ pub struct NerEditorSettings {
     /// Optional mandatory 64-character SHA-256 hex digest for custom models.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_sha256: Option<String>,
+}
+
+impl fmt::Debug for NerEditorSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NerEditorSettings")
+            .field("enabled", &self.enabled)
+            .field("code_awareness", &self.code_awareness)
+            .field("max_seq_len", &self.max_seq_len)
+            .field("has_model_path", &self.model_path.is_some())
+            .field("has_tokenizer_path", &self.tokenizer_path.is_some())
+            .field("has_expected_sha256", &self.expected_sha256.is_some())
+            .finish()
+    }
 }
 
 impl Default for NerEditorSettings {
@@ -416,6 +431,9 @@ pub struct PolicyDraft {
     pub allow_secret_allowlisting: bool,
     /// Optional minimum Stage 2 NER confidence in basis points (`0..=10_000`).
     pub min_ner_confidence_bp: Option<u16>,
+    /// `true` when this draft is a read-only view of an active P4.1 signed team policy.
+    #[serde(default)]
+    pub managed_by_team_policy: bool,
     /// Sparse layer metadata preserved across UI round-trips.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     layer: Option<DraftLayerMeta>,
@@ -452,7 +470,39 @@ impl PolicyDraft {
             allowlist_values: cfg.allowlist_values,
             allow_secret_allowlisting: cfg.allow_secret_allowlisting,
             min_ner_confidence_bp: cfg.min_ner_confidence_bp,
+            managed_by_team_policy: false,
             layer: Some(layer),
+        }
+    }
+
+    /// Builds a read-only draft view reflecting an active P4.1 signed team policy.
+    pub fn from_loaded_team_policy(loaded: &LoadedPolicy) -> Self {
+        let cfg = loaded.policy.config().clone();
+        let ner = NerEditorSettings {
+            enabled: loaded.ner_enabled(),
+            code_awareness: loaded.ner_code_awareness,
+            max_seq_len: loaded.ner_max_seq_len,
+            model_path: None,
+            tokenizer_path: None,
+            expected_sha256: None,
+        };
+        Self {
+            preset: loaded.preset,
+            dictionary: Vec::new(),
+            ner,
+            default_secret_action: cfg.default_secret_action,
+            default_pii_action: cfg.default_pii_action,
+            entity_actions: cfg.entity_actions,
+            gate_entity_actions: cfg.gate_entity_actions,
+            rule_actions: cfg.rule_actions,
+            allowlist_private_ips: cfg.allowlist_private_ips,
+            allowlist_tech_terms: cfg.allowlist_tech_terms,
+            tech_terms: cfg.tech_terms,
+            allowlist_values: BTreeMap::new(),
+            allow_secret_allowlisting: cfg.allow_secret_allowlisting,
+            min_ner_confidence_bp: cfg.min_ner_confidence_bp,
+            managed_by_team_policy: true,
+            layer: None,
         }
     }
 
@@ -583,6 +633,7 @@ impl fmt::Debug for PolicyDraft {
             .field("allowlist_values_groups", &self.allowlist_values.len())
             .field("allow_secret_allowlisting", &self.allow_secret_allowlisting)
             .field("min_ner_confidence_bp", &self.min_ner_confidence_bp)
+            .field("managed_by_team_policy", &self.managed_by_team_policy)
             .finish()
     }
 }
@@ -741,7 +792,7 @@ struct SerializedTomlLayer<'a> {
 pub fn resolve_scope_path(
     scope: PolicyScope,
     global_path: Option<&Path>,
-    project_dir: &Path,
+    project_dir: Option<&Path>,
 ) -> Result<PathBuf, String> {
     match scope {
         PolicyScope::Global => global_path
@@ -749,15 +800,17 @@ pub fn resolve_scope_path(
             .or_else(localshield_cli::config::default_global_policy_path)
             .ok_or_else(|| "cannot resolve global policy path".to_owned()),
         PolicyScope::Project => {
-            if project_dir.as_os_str().is_empty() {
+            let dir = project_dir.ok_or_else(|| {
+                "no project directory configured; select a project directory in Settings first"
+                    .to_owned()
+            })?;
+            if dir.as_os_str().is_empty() {
                 return Err("project directory must not be empty".into());
             }
-            if let Some(discovered) =
-                localshield_cli::config::discover_project_policy_path(project_dir)?
-            {
+            if let Some(discovered) = localshield_cli::config::discover_project_policy_path(dir)? {
                 return Ok(discovered);
             }
-            Ok(project_dir.join(".localshield.toml"))
+            Ok(dir.join(".localshield.toml"))
         }
     }
 }
@@ -1037,6 +1090,7 @@ pub fn load_draft_with_inherited(
         allowlist_values: effective_cfg.allowlist_values,
         allow_secret_allowlisting: effective_cfg.allow_secret_allowlisting,
         min_ner_confidence_bp: effective_cfg.min_ner_confidence_bp,
+        managed_by_team_policy: false,
         layer: Some(layer_meta),
     })
 }
@@ -1299,7 +1353,7 @@ pub fn validate_draft(draft: &PolicyDraft) -> Result<PolicyValidationResult, Str
 pub(crate) fn validate_combined_layers_pre_write(
     scope: PolicyScope,
     global_path: Option<&Path>,
-    project_dir: &Path,
+    project_dir: Option<&Path>,
     draft: &PolicyDraft,
 ) -> Result<(), String> {
     let (_result, serialized) = validate_and_serialize(draft)?;
@@ -1308,11 +1362,13 @@ pub(crate) fn validate_combined_layers_pre_write(
 
     let (global_layer, project_layer) = match scope {
         PolicyScope::Global => {
-            let project = match localshield_cli::config::discover_project_policy_path(project_dir)?
-            {
-                Some(project_path) => read_raw_layer(&project_path)?
-                    .map(|(layer, _)| layer)
-                    .unwrap_or_default(),
+            let project = match project_dir {
+                Some(dir) => match localshield_cli::config::discover_project_policy_path(dir)? {
+                    Some(project_path) => read_raw_layer(&project_path)?
+                        .map(|(layer, _)| layer)
+                        .unwrap_or_default(),
+                    None => RawTomlLayer::default(),
+                },
                 None => RawTomlLayer::default(),
             };
             (candidate, project)
@@ -1341,50 +1397,14 @@ pub(crate) fn validate_combined_layers_pre_write(
     Ok(())
 }
 
-/// Validates and atomically persists a [`PolicyDraft`] to `target_path` with Unix `0600` permissions.
+/// Validates and atomically persists a [`PolicyDraft`] to `target_path` with Unix `0600`
+/// permissions and `O_NOFOLLOW` symlink protection.
 pub fn save_draft_to_path(
     target_path: &Path,
     draft: &PolicyDraft,
 ) -> Result<PolicyValidationResult, String> {
     let (result, serialized) = validate_and_serialize(draft)?;
-
-    let parent = target_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|_| "cannot create policy configuration directory")?;
-    }
-
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".localshield-policy.{}.{seq}.tmp", std::process::id());
-    let tmp_path = parent.join(tmp_name);
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(serialized.expose().as_bytes())?;
-        file.sync_data()?;
-        drop(file);
-        fs::rename(&tmp_path, target_path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("failed to atomically write policy configuration".into());
-    }
-
+    write_restricted_file(target_path, serialized.expose().as_bytes())
+        .map_err(|_| "failed to atomically write policy configuration".to_owned())?;
     Ok(result)
 }

@@ -29,6 +29,7 @@ pub fn format_utc_ms(timestamp_utc_ms: u64) -> String {
 /// Calendar month in UTC (`YYYY-MM`) used as the reporting window for monthly
 /// compliance evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompliancePeriod {
     /// Four-digit UTC year (`1970..=9999`).
     pub year: u16,

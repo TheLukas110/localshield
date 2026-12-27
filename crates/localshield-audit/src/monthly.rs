@@ -90,6 +90,7 @@ impl FromStr for MonthlyExportFormat {
 /// Must contain only organizational/governance identifiers — never scanned PII
 /// or credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OrganizationMetadata {
     /// Legal entity or team name (non-empty).
     pub organization_name: String,
@@ -151,6 +152,7 @@ impl OrganizationMetadata {
 
 /// Embedded bilingual legal notices per HANDOFF.md §1.3 (legal realism).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LegalDisclaimers {
     /// German GDPR Art. 25/32 notice including explicit AVV disclaimer.
     pub gdpr_art_25_32_de: String,
@@ -176,6 +178,7 @@ impl LegalDisclaimers {
 /// Cryptographic linkage between the monthly compliance report, the underlying
 /// append-only hash-chained audit log, and (optionally) the preceding month's report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ChainIntegrityEvidence {
     /// Total verified records in the source audit log at report generation time.
     pub source_total_records: u64,
@@ -202,6 +205,7 @@ pub struct ChainIntegrityEvidence {
 /// Aggregated GDPR Art. 25 (data protection by design) & Art. 32 (security of
 /// processing) technical metrics for the reporting month.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GdprTechnicalMeasuresSummary {
     /// Total audit events processed in the reporting month.
     pub total_events: u64,
@@ -230,6 +234,7 @@ pub struct GdprTechnicalMeasuresSummary {
 /// Aggregated EU AI Act Art. 50 transparency & governance summary for the
 /// reporting month.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EuAiActArt50Summary {
     /// Event counts per observed coding-agent/client identifier (e.g. `claude-code`).
     pub observed_clients: BTreeMap<String, u64>,
@@ -246,6 +251,7 @@ pub struct EuAiActArt50Summary {
 
 /// Unsigned canonical monthly compliance report body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonthlyComplianceReport {
     /// Schema version (`"localshield.monthly_compliance.v1"`).
     pub schema_version: String,
@@ -277,6 +283,7 @@ pub struct MonthlyComplianceReport {
 
 /// Cryptographic Ed25519 signature envelope binding a [`MonthlyComplianceReport`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ReportSignature {
     /// Signature algorithm identifier (`"ed25519"`).
     pub algorithm: String,
@@ -292,6 +299,7 @@ pub struct ReportSignature {
 
 /// Complete, cryptographically signed monthly compliance evidence bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignedMonthlyReport {
     /// Canonical compliance report body.
     pub report: MonthlyComplianceReport,
@@ -668,6 +676,25 @@ pub fn verify_monthly_report_against_log(
         });
     }
 
+    let (expected_gdpr, expected_ai_act) = summarize_period(
+        &period_records,
+        &signed.report.organization.ai_systems_in_scope,
+    );
+    if signed.report.gdpr_art_25_32 != expected_gdpr {
+        return Err(AuditError::ChainBroken {
+            reason: Cow::Borrowed(
+                "monthly report gdpr_art_25_32 summary does not match audit log records",
+            ),
+        });
+    }
+    if signed.report.eu_ai_act_art_50 != expected_ai_act {
+        return Err(AuditError::ChainBroken {
+            reason: Cow::Borrowed(
+                "monthly report eu_ai_act_art_50 summary does not match audit log records",
+            ),
+        });
+    }
+
     Ok(summary)
 }
 
@@ -939,10 +966,10 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
         );
     }
     if let Some(env) = r.organization.environment.as_deref() {
-        let _ = writeln!(out, "- **Umgebung / Environment:** `{}`", md_escape(env));
+        let _ = writeln!(out, "- **Umgebung / Environment:** {}", md_code_span(env));
     }
     if let Some(preset) = r.organization.policy_preset.as_deref() {
-        let _ = writeln!(out, "- **Policy-Preset:** `{}`", md_escape(preset));
+        let _ = writeln!(out, "- **Policy-Preset:** {}", md_code_span(preset));
     }
     let _ = writeln!(
         out,
@@ -1040,14 +1067,14 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
     let _ = writeln!(out, "| Aktion / Action | Anzahl / Count |");
     let _ = writeln!(out, "|---|---:|");
     for (k, v) in &g.by_action {
-        let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+        let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
     }
     let _ = writeln!(out);
 
     let _ = writeln!(out, "| Daten-Tor / Gate | Anzahl / Count |");
     let _ = writeln!(out, "|---|---:|");
     for (k, v) in &g.by_gate {
-        let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+        let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
     }
     let _ = writeln!(out);
 
@@ -1055,7 +1082,7 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
         let _ = writeln!(out, "| Entitätstyp / Entity Type | Funde / Findings |");
         let _ = writeln!(out, "|---|---:|");
         for (k, v) in &g.by_entity_type {
-            let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+            let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
         }
         let _ = writeln!(out);
     }
@@ -1067,7 +1094,7 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
         );
         let _ = writeln!(out, "|---|---:|");
         for (k, v) in &g.by_detector_stage {
-            let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+            let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
         }
         let _ = writeln!(out);
     }
@@ -1107,7 +1134,7 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
         );
         let _ = writeln!(out, "|---|---:|");
         for (k, v) in &ai.observed_clients {
-            let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+            let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
         }
         let _ = writeln!(out);
     }
@@ -1115,7 +1142,7 @@ fn render_monthly_markdown(signed: &SignedMonthlyReport) -> String {
         let _ = writeln!(out, "| Upstream-Host | Ereignisse / Events |");
         let _ = writeln!(out, "|---|---:|");
         for (k, v) in &ai.observed_upstream_hosts {
-            let _ = writeln!(out, "| `{}` | {v} |", md_escape(k));
+            let _ = writeln!(out, "| {} | {v} |", md_code_span(k));
         }
         let _ = writeln!(out);
     }
@@ -1272,6 +1299,44 @@ fn render_monthly_html(signed: &SignedMonthlyReport) -> String {
     out.push_str("</tbody></table>\n");
 
     out.push_str("<h2>DSGVO Art. 25 &amp; 32 — Technische Maßnahmen / Technical Measures</h2>\n");
+    out.push_str("<table><tbody>\n");
+    let _ = writeln!(
+        out,
+        "<tr><th>Ereignisse gesamt / Total Events</th><td>{}</td></tr>",
+        g.total_events
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Blockierte Egress-Requests / Blocked Events</th><td>{}</td></tr>",
+        g.secrets_blocked_events
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Pseudonymisierte Requests / Redacted Events</th><td>{}</td></tr>",
+        g.pii_redacted_events
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Eindeutige Sitzungen / Unique Sessions</th><td>{}</td></tr>",
+        g.unique_session_count
+    );
+    let fmt_opt = |v: Option<u64>| v.map_or_else(|| "&mdash;".to_owned(), |n| n.to_string());
+    let _ = writeln!(
+        out,
+        "<tr><th>Latenz P50 / Latency P50 (&micro;s)</th><td>{}</td></tr>",
+        fmt_opt(g.latency_us_p50)
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Latenz P95 / Latency P95 (&micro;s)</th><td>{}</td></tr>",
+        fmt_opt(g.latency_us_p95)
+    );
+    let _ = writeln!(
+        out,
+        "<tr><th>Latenz Max / Latency Max (&micro;s)</th><td>{}</td></tr>",
+        fmt_opt(g.latency_us_max)
+    );
+    out.push_str("</tbody></table>\n");
     for (label, counts) in [
         ("Aktion / Action", &g.by_action),
         ("Daten-Tor / Gate", &g.by_gate),
@@ -1352,5 +1417,55 @@ fn html_escape(raw: &str) -> String {
 }
 
 fn md_escape(raw: &str) -> String {
-    raw.replace('|', "\\|").replace(['\r', '\n'], " ")
+    let mut escaped = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => escaped.push(' '),
+            '\\' => escaped.push_str("\\\\"),
+            '|' => escaped.push_str("\\|"),
+            '`' => escaped.push_str("\\`"),
+            '[' => escaped.push_str("\\["),
+            ']' => escaped.push_str("\\]"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn md_code_span(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => cleaned.push(' '),
+            '|' => cleaned.push_str("\\|"),
+            '<' => cleaned.push_str("&lt;"),
+            '>' => cleaned.push_str("&gt;"),
+            _ => cleaned.push(ch),
+        }
+    }
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in cleaned.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = !cleaned.is_empty()
+        && (cleaned.starts_with('`')
+            || cleaned.ends_with('`')
+            || cleaned.starts_with(' ')
+            || cleaned.ends_with(' '));
+    if needs_pad {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
 }

@@ -151,6 +151,22 @@ body {
   border-color: var(--accent);
 }
 
+.btn:disabled,
+select:disabled,
+input:disabled,
+.chip button:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn:disabled:hover {
+  border-color: var(--border);
+}
+
+.chip button:disabled:hover {
+  color: var(--muted);
+}
+
 .btn-primary {
   background: var(--accent-strong);
   border-color: var(--accent);
@@ -518,6 +534,55 @@ input[type="number"] {
   border-radius: 7px;
   font-family: var(--font-mono);
   font-size: 12px;
+}
+
+.banner-inline {
+  margin-top: 0;
+  margin-bottom: 14px;
+}
+
+.setup-header-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.shell-switch {
+  display: inline-flex;
+  gap: 4px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface-alt);
+}
+
+.shell-switch .btn.active {
+  background: var(--accent-strong);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.client-snippet-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin: 8px 0 4px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.export-result-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: 7px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
 }
 
 .legal-notice {

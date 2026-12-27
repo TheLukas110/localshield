@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 
 use localshield_cli::args::DEFAULT_BIND;
-use localshield_cli::config::NerCliOverrides;
-use localshield_desktop::DesktopConfig;
+use localshield_cli::config::{NerCliOverrides, default_config_dir};
+use localshield_desktop::{DesktopConfig, load_desktop_settings_for_startup};
 use localshield_vault::PolicyPreset;
 
 /// Parsed launch configuration for the Tauri v2 desktop tray shell.
@@ -14,21 +14,46 @@ pub struct ShellLaunchConfig {
     pub desktop: DesktopConfig,
     /// Whether to start the loopback proxy immediately upon tray launch.
     pub autostart: bool,
+    /// Directory used for the single-instance lock & focus-wakeup descriptor.
+    pub instance_lock_dir: Option<PathBuf>,
 }
 
-/// Loads [`ShellLaunchConfig`] from the current process environment (fail-closed on invalid values).
+/// Loads [`ShellLaunchConfig`] from persisted `desktop.toml` (if present) and the current process
+/// environment (fail-closed on invalid values).
 pub fn load_from_env() -> Result<ShellLaunchConfig, String> {
-    parse_shell_config(|key| std::env::var(key).ok())
+    let settings_path = default_config_dir().map(|dir| dir.join("desktop.toml"));
+    parse_shell_config_with_settings(|key| std::env::var(key).ok(), settings_path)
 }
 
-/// Parses [`ShellLaunchConfig`] from an arbitrary key-value lookup (unit-testable without mutating env).
+/// Parses [`ShellLaunchConfig`] from an arbitrary key-value lookup without reading user-level
+/// `desktop.toml` (unit-testable and isolated from host config).
 pub fn parse_shell_config(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<ShellLaunchConfig, String> {
+    parse_shell_config_with_settings(lookup, None)
+}
+
+/// Parses [`ShellLaunchConfig`] by first loading optional persisted `desktop.toml` settings
+/// (`settings_path`) and then applying explicit environment overrides.
+pub fn parse_shell_config_with_settings(
+    lookup: impl Fn(&str) -> Option<String>,
+    settings_path: Option<PathBuf>,
+) -> Result<ShellLaunchConfig, String> {
     let mut desktop = DesktopConfig {
         bind: DEFAULT_BIND.to_owned(),
+        project_dir: None,
+        settings_path: settings_path.clone(),
         ..DesktopConfig::default()
     };
+
+    let mut persisted_project_error = None;
+    if let Some(ref path) = settings_path {
+        if let Some(loaded) = load_desktop_settings_for_startup(path)? {
+            desktop.port = loaded.settings.port;
+            desktop.project_dir = loaded.settings.project_dir;
+            persisted_project_error = loaded.project_dir_error;
+        }
+    }
 
     if let Some(raw_port) = lookup("LOCALSHIELD_DESKTOP_PORT") {
         let trimmed = raw_port.trim();
@@ -43,7 +68,8 @@ pub fn parse_shell_config(
     if let Some(raw_dir) = lookup("LOCALSHIELD_PROJECT_DIR") {
         let trimmed = raw_dir.trim();
         if !trimmed.is_empty() {
-            desktop.project_dir = PathBuf::from(trimmed);
+            desktop.project_dir = Some(PathBuf::from(trimmed));
+            persisted_project_error = None;
         }
     }
 
@@ -70,12 +96,34 @@ pub fn parse_shell_config(
         }
     }
 
-    let autostart = match lookup("LOCALSHIELD_START_PAUSED") {
+    let mut autostart = match lookup("LOCALSHIELD_START_PAUSED") {
         Some(raw) => !parse_bool_flag(&raw, "LOCALSHIELD_START_PAUSED")?,
         None => true,
     };
 
-    Ok(ShellLaunchConfig { desktop, autostart })
+    if let Some(err) = persisted_project_error {
+        // Keep the desktop GUI launchable for Settings recovery, but never auto-start the
+        // proxy while the persisted project directory (and its potential policy) is missing.
+        desktop.startup_error = Some(err);
+        autostart = false;
+    }
+
+    let instance_lock_dir = lookup("LOCALSHIELD_INSTANCE_LOCK_DIR")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            settings_path
+                .as_deref()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+        })
+        .or_else(default_config_dir);
+
+    Ok(ShellLaunchConfig {
+        desktop,
+        autostart,
+        instance_lock_dir,
+    })
 }
 
 fn parse_preset(raw: &str) -> Result<PolicyPreset, String> {

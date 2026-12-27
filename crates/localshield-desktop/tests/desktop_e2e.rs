@@ -113,7 +113,9 @@ fn test_config(dir: &Path, upstream_origin: &str) -> DesktopConfig {
         anthropic_upstream: upstream_origin.to_owned(),
         openai_upstream: upstream_origin.to_owned(),
         session_id: "desktop-test".to_owned(),
-        project_dir: dir.to_path_buf(),
+        project_dir: Some(dir.to_path_buf()),
+        settings_path: None,
+        startup_error: None,
         global_policy_path: Some(dir.join("global-policy.toml")),
         audit_log: dir.join("audit.jsonl"),
         preset_override: None,
@@ -1284,7 +1286,7 @@ async fn project_policy_editor_discovers_ancestor_localshield_toml() {
     fs::write(&ancestor_policy, "dictionary = [\"AncestorTenant\"]\n").unwrap();
 
     let mut cfg = test_config(&dir, "http://127.0.0.1:9");
-    cfg.project_dir = nested_dir.clone();
+    cfg.project_dir = Some(nested_dir.clone());
     let ctrl = DesktopController::new(cfg);
 
     let mut draft = ctrl
@@ -1792,5 +1794,608 @@ async fn validate_policy_draft_handles_extreme_inherited_dictionary_counts_witho
         "extreme inherited dictionary counts must fail closed without overflow or wraparound"
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn desktop_settings_project_dir_validation_port_conflict_recovery_and_persistence() {
+    use localshield_desktop::{
+        DesktopSettingsUpdateResult, load_desktop_settings, validate_project_dir,
+    };
+
+    // BS-15: DesktopConfig::default() must never inherit launcher CWD as project_dir.
+    let default_cfg = DesktopConfig::default();
+    assert!(default_cfg.project_dir.is_none());
+
+    let dir = temp_dir("bs15-settings");
+    let project_sub = dir.join("workspace-alpha");
+    fs::create_dir_all(&project_sub).unwrap();
+    let settings_path = dir.join("desktop.toml");
+
+    // Occupy an ephemeral loopback port to simulate a port-8080 conflict on startup.
+    let occupied = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let busy_port = occupied.local_addr().unwrap().port();
+
+    // Pick a currently free port (drop listener immediately after finding one).
+    let free_port = {
+        let probe = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    let cfg = DesktopConfig {
+        port: busy_port,
+        project_dir: None,
+        global_policy_path: Some(dir.join("global-policy.toml")),
+        settings_path: Some(settings_path.clone()),
+        audit_log: dir.join("audit.jsonl"),
+        ..test_config(&dir, "http://127.0.0.1:9")
+    };
+    let ctrl = DesktopController::new(cfg);
+
+    // Without an explicit project_dir, project scope editing must fail closed.
+    assert!(!ctrl.snapshot().project_dir_configured);
+    assert!(ctrl.load_policy_draft(PolicyScope::Project).is_err());
+
+    // Starting on the occupied port transitions to TrayStatus::Error (fail-closed).
+    assert!(ctrl.start().await.is_err());
+    assert_eq!(ctrl.snapshot().status, TrayStatus::Error);
+
+    // Unsafe project directories (filesystem root, $HOME, relative, missing) must be rejected.
+    #[cfg(unix)]
+    assert!(validate_project_dir(Path::new("/")).is_err());
+    if let Some(home) = localshield_cli::config::user_home_dir() {
+        assert!(validate_project_dir(&home).is_err());
+    }
+    assert!(validate_project_dir(Path::new("relative/dir")).is_err());
+    assert!(validate_project_dir(&dir.join("does-not-exist")).is_err());
+
+    // Port 0 via update_settings IPC must fail closed.
+    let bad_port_resp: DesktopResponse = serde_json::from_str(
+        &dispatch_json(
+            &ctrl,
+            &serde_json::json!({
+                "cmd": "update_desktop_settings",
+                "port": 0,
+                "project_dir": project_sub
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!bad_port_resp.ok);
+
+    // Recover from TrayStatus::Error via IPC update_desktop_settings with free_port + valid project_dir.
+    let ok_resp: DesktopResponse = serde_json::from_str(
+        &dispatch_json(
+            &ctrl,
+            &serde_json::json!({
+                "cmd": "update_desktop_settings",
+                "port": free_port,
+                "project_dir": project_sub,
+                "restart_if_active": true
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(ok_resp.ok, "update_desktop_settings failed: {ok_resp:?}");
+    let updated: DesktopSettingsUpdateResult =
+        serde_json::from_value(ok_resp.data.unwrap()).unwrap();
+    assert!(updated.restarted);
+    assert_eq!(updated.snapshot.status, TrayStatus::Active);
+    assert_eq!(updated.snapshot.port, free_port);
+    assert!(updated.snapshot.project_dir_configured);
+    assert_eq!(
+        updated.snapshot.project_dir_label.as_deref(),
+        Some("workspace-alpha")
+    );
+
+    // Persisted desktop.toml must exist with restricted 0600 permissions and match updated values.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let persisted = load_desktop_settings(&settings_path)
+        .unwrap()
+        .expect("desktop.toml must be written");
+    assert_eq!(persisted.port, free_port);
+    assert_eq!(
+        persisted.project_dir,
+        Some(fs::canonicalize(&project_sub).unwrap())
+    );
+
+    // Project scope editing now works cleanly against the chosen project_dir.
+    assert!(ctrl.load_policy_draft(PolicyScope::Project).is_ok());
+
+    // Attempting to switch back to the occupied port while active must fail closed,
+    // revert desktop.toml, and restore the previous running proxy on free_port.
+    assert!(
+        ctrl.update_settings(busy_port, Some(project_sub.clone()), true)
+            .await
+            .is_err()
+    );
+    let after_rollback = ctrl.snapshot();
+    assert_eq!(after_rollback.status, TrayStatus::Active);
+    assert_eq!(after_rollback.port, free_port);
+    let persisted_after = load_desktop_settings(&settings_path).unwrap().unwrap();
+    assert_eq!(persisted_after.port, free_port);
+
+    let _ = ctrl.pause().await;
+    drop(occupied);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn managed_team_policy_enforced_readonly_without_temp_conflict_files() {
+    use localshield_detector::ner::sha256::sha256_hex;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    let dir = temp_dir("bs16-team-policy");
+    let config_dir = dir.join("config");
+    let team_dir = config_dir.join("team");
+    let project_dir = dir.join("project");
+    fs::create_dir_all(&team_dir).unwrap();
+    fs::create_dir_all(&project_dir).unwrap();
+
+    // Provision a genuine Ed25519-signed P4.1 team policy (kanzlei-203-stgb, ner disabled).
+    let key = Ed25519KeyPair::from_seed_unchecked(&[41; 32]).unwrap();
+    let public: String = key
+        .public_key()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(
+        team_dir.join("trust.toml"),
+        format!(
+            "team = 'desktop-fixture'\npublic_key = '{public}'\nminimum_version = 1\n[source]\ngit_dir = '/tmp/unused-git-dir'\n"
+        ),
+    )
+    .unwrap();
+    let team_policy_toml = concat!(
+        "preset = 'kanzlei-203-stgb'\n",
+        "dictionary = ['SynthTeamSecretClient']\n",
+        "[ner]\n",
+        "enabled = false\n",
+        "max_seq_len = 256\n",
+        "[policy]\n",
+        "default_pii_action = 'BLOCK'\n"
+    );
+    let msg = format!("localshield-team-v1\ndesktop-fixture\n1\n4102444800\n{team_policy_toml}");
+    let bundle = [key.sign(msg.as_bytes()).as_ref(), msg.as_bytes()].concat();
+    let digest = sha256_hex(&bundle);
+    fs::write(team_dir.join("a"), &bundle).unwrap();
+    fs::write(team_dir.join("current"), format!("1 a {digest}\n")).unwrap();
+
+    let global_path = config_dir.join("policy.toml");
+    let project_policy_path = project_dir.join(".localshield.toml");
+    let cfg = DesktopConfig {
+        project_dir: Some(project_dir.clone()),
+        global_policy_path: Some(global_path.clone()),
+        audit_log: dir.join("audit.jsonl"),
+        ..test_config(&dir, "http://127.0.0.1:9")
+    };
+    let ctrl = DesktopController::new(cfg);
+
+    // Snapshot flags managed team policy mode.
+    assert!(ctrl.snapshot().team_policy_managed);
+
+    // load_policy_draft returns the REAL active signed team policy in read-only mode
+    // (never fake dev-strict defaults, never exposing dictionary plaintext).
+    for scope in [PolicyScope::Global, PolicyScope::Project] {
+        let draft = ctrl
+            .load_policy_draft(scope)
+            .expect("managed load_policy_draft should return read-only team policy");
+        assert!(draft.managed_by_team_policy);
+        assert_eq!(draft.preset, PolicyPreset::Kanzlei203Stgb);
+        assert!(!draft.ner.enabled);
+        assert_eq!(draft.ner.max_seq_len, 256);
+        assert_eq!(draft.default_pii_action, Action::Block);
+        assert!(
+            draft.dictionary.is_empty(),
+            "read-only team view must not expose dictionary plaintext"
+        );
+    }
+
+    // validate_policy_draft and save_policy_draft MUST fail closed BEFORE touching disk.
+    let candidate = PolicyDraft::default();
+    assert!(ctrl.validate_policy_draft(&candidate).is_err());
+    assert!(
+        ctrl.save_policy_draft(PolicyScope::Global, &candidate, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        ctrl.save_policy_draft(PolicyScope::Project, &candidate, false)
+            .await
+            .is_err()
+    );
+    assert!(
+        !global_path.exists(),
+        "must not write temporary unsigned policy.toml in managed team mode"
+    );
+    assert!(
+        !project_policy_path.exists(),
+        "must not write temporary unsigned .localshield.toml in managed team mode"
+    );
+
+    // Tampered team policy fails closed on load_policy_draft (no fallback to fake defaults).
+    fs::write(team_dir.join("a"), b"tampered-bundle").unwrap();
+    assert!(ctrl.load_policy_draft(PolicyScope::Global).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn audit_first_start_not_found_vs_symlink_and_managed_file_export() {
+    use localshield_desktop::AuditExportResult;
+
+    let dir = temp_dir("bs17-audit");
+    let audit_path = dir.join("audit.jsonl");
+    let cfg = DesktopConfig {
+        audit_log: audit_path.clone(),
+        ..test_config(&dir, "http://127.0.0.1:9")
+    };
+    let ctrl = DesktopController::new(cfg);
+
+    // First-start before proxy has ever started: audit.jsonl does not exist yet.
+    // verify_audit returns exists=false, ok=true instead of a scary FAIL-CLOSED I/O error.
+    let initial = ctrl
+        .verify_audit()
+        .expect("absent audit log is clean first-start state");
+    assert!(!initial.exists);
+    assert!(initial.ok);
+    assert_eq!(initial.record_count, 0);
+
+    // Start & pause to create a real audit log, then export via IPC with save_to_exports_dir=true.
+    let _ = ctrl.start().await.unwrap();
+    let _ = ctrl.pause().await;
+    let after_start = ctrl.verify_audit().unwrap();
+    assert!(after_start.exists);
+    assert!(after_start.ok);
+
+    for (fmt, ext) in [
+        ("html", ".html"),
+        ("markdown", ".md"),
+        ("json", ".json"),
+        ("csv", ".csv"),
+    ] {
+        let resp: DesktopResponse = serde_json::from_str(
+            &dispatch_json(
+                &ctrl,
+                &serde_json::json!({
+                    "cmd": "export_audit",
+                    "request": {
+                        "format": fmt,
+                        "save_to_exports_dir": true
+                    }
+                })
+                .to_string(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert!(resp.ok, "managed export failed for {fmt}: {resp:?}");
+        let result: AuditExportResult = serde_json::from_value(resp.data.unwrap()).unwrap();
+        assert!(result.written_to_file);
+        assert!(
+            result
+                .suggested_filename
+                .as_deref()
+                .expect("suggested_filename expected")
+                .ends_with(ext)
+        );
+        let rel = result
+            .saved_path_label
+            .as_deref()
+            .expect("saved_path_label expected");
+        assert!(rel.starts_with("exports/"));
+        let saved_file = dir.join(rel);
+        assert!(saved_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&saved_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert!(result.content.is_some());
+    }
+
+    // Broken symlink at audit.jsonl must STILL fail closed (never treated as benign NotFound).
+    #[cfg(unix)]
+    {
+        let broken_dir = temp_dir("bs17-broken-symlink");
+        let broken_audit = broken_dir.join("audit.jsonl");
+        std::os::unix::fs::symlink(broken_dir.join("nonexistent-target.jsonl"), &broken_audit)
+            .unwrap();
+        let broken_ctrl = DesktopController::new(DesktopConfig {
+            audit_log: broken_audit,
+            ..test_config(&broken_dir, "http://127.0.0.1:9")
+        });
+        assert!(
+            broken_ctrl.verify_audit().is_err(),
+            "broken symlink at audit.jsonl must fail closed"
+        );
+        let _ = fs::remove_dir_all(&broken_dir);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn policy_editor_roundtrips_all_four_actions_and_integration_reports_process_scope() {
+    let dir = temp_dir("bs30-bs31");
+    let global_path = dir.join("global-policy.toml");
+    fs::write(
+        &global_path,
+        concat!(
+            "preset = \"dev-strict\"\n",
+            "[policy]\n",
+            "default_secret_action = \"ALLOW\"\n",
+            "default_pii_action = \"ALLOW\"\n"
+        ),
+    )
+    .unwrap();
+
+    let ctrl = DesktopController::new(test_config(&dir, "http://127.0.0.1:9"));
+
+    // BS-31: valid CLI policy with ALLOW / REDACT_REVERSIBLE must load, validate, and save cleanly.
+    let mut draft = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    assert_eq!(draft.default_secret_action, Action::Allow);
+    assert_eq!(draft.default_pii_action, Action::Allow);
+    assert!(ctrl.validate_policy_draft(&draft).is_ok());
+
+    draft.default_secret_action = Action::RedactReversible;
+    draft.dictionary.push(SYNTH_TENANT.to_owned());
+    ctrl.save_policy_draft(PolicyScope::Global, &draft, false)
+        .await
+        .expect("saving REDACT_REVERSIBLE secret action + dictionary should succeed");
+    let reloaded = ctrl.load_policy_draft(PolicyScope::Global).unwrap();
+    assert_eq!(reloaded.default_secret_action, Action::RedactReversible);
+    assert_eq!(reloaded.default_pii_action, Action::Allow);
+
+    // Out-of-range max_seq_len fails closed via IPC.
+    draft.ner.max_seq_len = 15;
+    let bad_seq: DesktopResponse = serde_json::from_str(
+        &dispatch_json(
+            &ctrl,
+            &serde_json::json!({
+                "cmd": "validate_policy_draft",
+                "draft": draft
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!bad_seq.ok);
+
+    // BS-30: IntegrationReport explicitly exposes process-env scope & PowerShell snippets.
+    let report = ctrl.integration_report();
+    assert!(
+        report.env_check_scope.contains("process environment"),
+        "unexpected env_check_scope: {}",
+        report.env_check_scope
+    );
+    assert_eq!(report.clients.len(), 3);
+    for client in &report.clients {
+        assert!(client.posix_snippet.contains("127.0.0.1:"));
+        assert!(client.powershell_snippet.contains("127.0.0.1:"));
+        assert!(client.powershell_snippet.contains("$env:"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn ipc_path_gating_symlink_rejection_and_redacted_debug_outputs() {
+    use localshield_desktop::{DesktopCommand, NerEditorSettings, PersistedDesktopSettings};
+
+    let dir = temp_dir("bs32-hardening");
+    let sentinel = "SecretMandantFolderXYZ987";
+    let secret_sub = dir.join(sentinel);
+    fs::create_dir_all(&secret_sub).unwrap();
+
+    // 1. Redacted Debug implementations must NEVER leak local filesystem paths.
+    let cfg = DesktopConfig {
+        project_dir: Some(secret_sub.clone()),
+        global_policy_path: Some(secret_sub.join("policy.toml")),
+        settings_path: Some(secret_sub.join("desktop.toml")),
+        audit_log: secret_sub.join("audit.jsonl"),
+        ..test_config(&dir, "http://127.0.0.1:9")
+    };
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(
+        !cfg_dbg.contains(sentinel),
+        "DesktopConfig Debug leaked path: {cfg_dbg}"
+    );
+
+    let ner = NerEditorSettings {
+        enabled: true,
+        code_awareness: true,
+        max_seq_len: 192,
+        model_path: Some(secret_sub.join("model.onnx")),
+        tokenizer_path: Some(secret_sub.join("tokenizer.json")),
+        expected_sha256: Some("a".repeat(64)),
+    };
+    let ner_dbg = format!("{ner:?}");
+    assert!(
+        !ner_dbg.contains(sentinel),
+        "NerEditorSettings Debug leaked path: {ner_dbg}"
+    );
+
+    let export_req = AuditExportRequest {
+        format: "json".to_owned(),
+        output_path: Some(secret_sub.join("export.json")),
+        ..AuditExportRequest::default()
+    };
+    let export_dbg = format!("{export_req:?}");
+    assert!(
+        !export_dbg.contains(sentinel),
+        "AuditExportRequest Debug leaked path: {export_dbg}"
+    );
+
+    let persisted = PersistedDesktopSettings {
+        port: 18080,
+        project_dir: Some(secret_sub.clone()),
+    };
+    let persisted_dbg = format!("{persisted:?}");
+    assert!(
+        !persisted_dbg.contains(sentinel),
+        "PersistedDesktopSettings Debug leaked path: {persisted_dbg}"
+    );
+
+    let update_cmd = DesktopCommand::UpdateDesktopSettings {
+        port: 18080,
+        project_dir: Some(secret_sub.clone()),
+        restart_if_active: true,
+    };
+    let cmd_dbg = format!("{update_cmd:?}");
+    assert!(
+        !cmd_dbg.contains(sentinel),
+        "DesktopCommand Debug leaked path: {cmd_dbg}"
+    );
+
+    // 2. WebView IPC rejects arbitrary file write paths fail-closed.
+    let ctrl = DesktopController::new(test_config(&dir, "http://127.0.0.1:9"));
+    let target_env = dir.join("arbitrary.sh");
+    let env_resp: DesktopResponse = serde_json::from_str(
+        &dispatch_json(
+            &ctrl,
+            &serde_json::json!({
+                "cmd": "write_env_script",
+                "path": target_env,
+                "shell": "posix_sh"
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!env_resp.ok);
+    assert!(!target_env.exists());
+
+    let target_export = dir.join("arbitrary-export.json");
+    let exp_resp: DesktopResponse = serde_json::from_str(
+        &dispatch_json(
+            &ctrl,
+            &serde_json::json!({
+                "cmd": "export_audit",
+                "request": {
+                    "format": "json",
+                    "output_path": target_export
+                }
+            })
+            .to_string(),
+        )
+        .await,
+    )
+    .unwrap();
+    assert!(!exp_resp.ok);
+    assert!(!target_export.exists());
+
+    // 3. write_restricted_file rejects symlink targets without modifying the target file.
+    #[cfg(unix)]
+    {
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"do-not-overwrite").unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(
+            localshield_cli::audit_cmd::write_restricted_file(&link, b"overwritten").is_err(),
+            "write_restricted_file must reject symlink target"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn deleted_persisted_project_dir_opens_in_recovery_mode_and_stays_fail_closed() {
+    use localshield_desktop::{
+        PersistedDesktopSettings, load_desktop_settings, load_desktop_settings_for_startup,
+        save_desktop_settings,
+    };
+
+    let dir = temp_dir("deleted-project-recovery");
+    let project = dir.join("deleted-workspace");
+    fs::create_dir_all(&project).unwrap();
+    let settings_path = dir.join("desktop.toml");
+
+    // Pick a free loopback port so recovery can bind cleanly.
+    let free_port = {
+        let probe = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .await
+            .unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    save_desktop_settings(
+        &settings_path,
+        &PersistedDesktopSettings {
+            port: free_port,
+            project_dir: Some(project.clone()),
+        },
+    )
+    .unwrap();
+
+    // User deletes the previously configured project directory before restarting the app.
+    fs::remove_dir_all(&project).unwrap();
+
+    // Strict loader still rejects the missing directory, while startup recovery loader
+    // keeps the GUI launchable with a clear diagnostic and the stale path preserved.
+    assert!(load_desktop_settings(&settings_path).is_err());
+    let loaded = load_desktop_settings_for_startup(&settings_path)
+        .expect("startup loader must allow GUI recovery for deleted project_dir")
+        .expect("settings file exists");
+    assert_eq!(loaded.settings.port, free_port);
+    assert!(loaded.settings.project_dir.is_some());
+    let startup_err = loaded
+        .project_dir_error
+        .expect("missing project_dir must produce startup_error");
+
+    let ctrl = DesktopController::new(DesktopConfig {
+        port: loaded.settings.port,
+        project_dir: loaded.settings.project_dir,
+        settings_path: Some(settings_path.clone()),
+        startup_error: Some(startup_err),
+        global_policy_path: Some(dir.join("global-policy.toml")),
+        audit_log: dir.join("audit.jsonl"),
+        ..test_config(&dir, "http://127.0.0.1:9")
+    });
+
+    // Controller starts fail-closed in Error with no listener bound and refuses start()/reload()
+    // so it NEVER silently runs without the deleted project's potential .localshield.toml.
+    let initial = ctrl.snapshot();
+    assert_eq!(initial.status, TrayStatus::Error);
+    assert!(initial.bind_addr.is_none());
+    assert!(initial.last_error.is_some());
+    assert!(ctrl.start().await.is_err());
+    assert!(ctrl.reload().await.is_err());
+    assert!(ctrl.load_policy_draft(PolicyScope::Project).is_err());
+
+    // Clearing the deleted project directory in Settings recovers cleanly and starts the proxy.
+    let recovered = ctrl
+        .update_settings(free_port, None, true)
+        .await
+        .expect("clearing missing project_dir via Settings must recover");
+    assert!(recovered.restarted);
+    assert_eq!(recovered.snapshot.status, TrayStatus::Active);
+    assert!(recovered.snapshot.bind_addr.is_some());
+    assert!(!recovered.snapshot.project_dir_configured);
+
+    let persisted = load_desktop_settings(&settings_path).unwrap().unwrap();
+    assert!(persisted.project_dir.is_none());
+
+    let _ = ctrl.pause().await;
     let _ = fs::remove_dir_all(&dir);
 }

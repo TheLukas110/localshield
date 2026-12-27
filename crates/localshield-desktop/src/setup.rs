@@ -74,6 +74,8 @@ pub struct IntegrationReport {
     pub combined_posix_script: String,
     /// Combined PowerShell snippet for all clients + `NO_PROXY`.
     pub combined_powershell_script: String,
+    /// Plaintext-free explanation of the environment check scope (desktop app process env only).
+    pub env_check_scope: String,
 }
 
 fn find_check<'a>(checks: &'a [CheckItem], name: &str) -> Option<&'a CheckItem> {
@@ -205,5 +207,6 @@ pub fn build_integration_report(
         doctor,
         combined_posix_script: render_env_script(port, ShellKind::PosixSh),
         combined_powershell_script: render_env_script(port, ShellKind::PowerShell),
+        env_check_scope: "Environment checks inspect only the desktop app's own process environment (interactive terminal exports do not propagate into GUI apps; run `localshield doctor` in your terminal to verify shell variables).".to_owned(),
     }
 }

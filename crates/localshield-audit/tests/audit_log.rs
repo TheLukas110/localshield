@@ -334,12 +334,31 @@ fn export_formats_filtering_and_formula_safety() {
             .contains("GDPR Art. 25")
     );
 
-    // CSV formula-injection neutralization
-    let csv = export_records(&records, ExportFormat::Csv, Some(&report.head_hash)).unwrap();
+    // CSV formula-injection neutralization (including leading newline/whitespace before formula chars)
+    let mut ev_ws_formula =
+        sample_event("ws-formula", Gate::UserPrompt, AuditAction::Allowed, 35_000);
+    ev_ws_formula.client_id = Some("\n=1+1".into());
+    ev_ws_formula.upstream_host = Some("  +2+2".into());
+    let mut extra_records = records.clone();
+    extra_records.push(AuditRecord {
+        seq: 4,
+        prev_hash: records[2].entry_hash.clone(),
+        entry_hash: compute_entry_hash(4, &records[2].entry_hash, &ev_ws_formula).unwrap(),
+        event: ev_ws_formula,
+    });
+    let csv = export_records(&extra_records, ExportFormat::Csv, Some(&report.head_hash)).unwrap();
     assert!(csv.starts_with("seq,timestamp_utc,"));
     assert!(
         csv.contains("'=CMD|' /C calc'!A0"),
         "formula cell must be neutralized: {csv}"
+    );
+    assert!(
+        csv.contains("\"'\n=1+1\""),
+        "leading newline formula cell must be neutralized: {csv}"
+    );
+    assert!(
+        csv.contains("'  +2+2"),
+        "leading whitespace formula cell must be neutralized: {csv}"
     );
 
     // Markdown receipt (DSGVO Art. 25/32 + pipe escaped)

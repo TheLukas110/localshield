@@ -79,6 +79,10 @@ pub struct LoadedPolicy {
     pub dictionary: DictionaryDetector,
     /// Validated Stage 2 CPU ONNX NER detector (or disabled noop in `--no-ner` mode).
     pub ner: Stage2NerDetector,
+    /// Effective Stage 2 NER code-awareness setting.
+    pub ner_code_awareness: bool,
+    /// Effective Stage 2 NER maximum token sequence window (`16..=1024`).
+    pub ner_max_seq_len: usize,
 }
 
 impl LoadedPolicy {
@@ -133,6 +137,61 @@ impl LoadedPolicy {
 /// or `$XDG_CONFIG_HOME/localshield/policy.toml`, with `USERPROFILE` fallback on Windows).
 pub fn default_global_policy_path() -> Option<PathBuf> {
     global_path()
+}
+
+/// Resolves the default localshield configuration directory (`~/.config/localshield` or
+/// `$XDG_CONFIG_HOME/localshield`, with `USERPROFILE` fallback on Windows).
+pub fn default_config_dir() -> Option<PathBuf> {
+    global_path().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Resolves the current user's home directory (`HOME` / `USERPROFILE`), if set.
+pub fn user_home_dir() -> Option<PathBuf> {
+    crate::home_path()
+}
+
+/// P4.1 signed team-policy management mode for a given global policy path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeamPolicyMode {
+    /// Local global/project policies are allowed (`team/` absent and `LOCALSHIELD_REQUIRE_TEAM` unset).
+    Unmanaged,
+    /// A signed team policy directory exists next to the global policy path.
+    ManagedDirectory,
+    /// `LOCALSHIELD_REQUIRE_TEAM` is set in the process environment.
+    RequiredByEnv,
+}
+
+/// Checks whether P4.1 signed team policy management is active for `global` without writing
+/// to the filesystem. Fails closed if the `team` path exists as a symlink or non-directory.
+pub fn team_policy_mode(global: Option<&Path>) -> Result<TeamPolicyMode, String> {
+    if let Some(path) = global {
+        if crate::team::is_present(path).map_err(str::to_owned)? {
+            return Ok(TeamPolicyMode::ManagedDirectory);
+        }
+    }
+    if std::env::var_os("LOCALSHIELD_REQUIRE_TEAM").is_some() {
+        return Ok(TeamPolicyMode::RequiredByEnv);
+    }
+    Ok(TeamPolicyMode::Unmanaged)
+}
+
+/// Returns `true` if P4.1 signed team policy management is active (`team/` present or
+/// `LOCALSHIELD_REQUIRE_TEAM` set). Fails closed on invalid `team` storage state.
+pub fn is_team_policy_managed(global: Option<&Path>) -> Result<bool, String> {
+    Ok(team_policy_mode(global)? != TeamPolicyMode::Unmanaged)
+}
+
+/// Loads the verified signed team policy when team management is active, or returns `Ok(None)`
+/// when unmanaged. Fails closed if team policy is required/present but missing, invalid, or expired.
+pub fn load_team_policy(global: Option<&Path>) -> Result<Option<LoadedPolicy>, String> {
+    match team_policy_mode(global)? {
+        TeamPolicyMode::Unmanaged => Ok(None),
+        TeamPolicyMode::ManagedDirectory => {
+            let path = global.ok_or_else(|| "cannot resolve global policy path".to_owned())?;
+            crate::team::load(path).map_err(str::to_owned)
+        }
+        TeamPolicyMode::RequiredByEnv => Err("required team policy is missing".into()),
+    }
 }
 
 /// Discovers the nearest ancestor `.localshield.toml` starting from `project_dir`.
@@ -318,12 +377,30 @@ pub fn load_from_with_ner(
     preset_override: Option<PolicyPreset>,
     ner_cli: &NerCliOverrides,
 ) -> Result<LoadedPolicy, String> {
+    load_from_optional_project(global, Some(project_dir), preset_override, ner_cli)
+}
+
+/// Explicit global path variant with optional project directory discovery.
+///
+/// When `project_dir` is `None` (e.g. desktop app launched without an explicitly chosen project
+/// workspace), ancestor `.localshield.toml` discovery is skipped so GUI launch CWDs like `/` or
+/// `$HOME` cannot accidentally load or conflict with unrelated project files.
+pub fn load_from_optional_project(
+    global: Option<&Path>,
+    project_dir: Option<&Path>,
+    preset_override: Option<PolicyPreset>,
+    ner_cli: &NerCliOverrides,
+) -> Result<LoadedPolicy, String> {
     if let Some(path) = global {
         if let Some(team) = crate::team::load(path)? {
+            let has_project_policy = match project_dir {
+                Some(dir) => discover_project_policy_path(dir)?.is_some(),
+                None => false,
+            };
             if preset_override.is_some()
                 || ner_cli != &NerCliOverrides::default()
                 || !matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-                || discover_project_policy_path(project_dir)?.is_some()
+                || has_project_policy
             {
                 return Err(
                     "unsigned policy layers and overrides conflict with team policy".into(),
@@ -351,11 +428,13 @@ pub fn load_from_with_ner(
     .map_err(|e| format!("global policy: {e}"))?;
 
     let mut project = Layer::default();
-    if let Some(project_path) = discover_project_policy_path(project_dir)? {
-        if let Some(layer) =
-            read_layer(&project_path).map_err(|e| format!("project policy: {e}"))?
-        {
-            project = layer;
+    if let Some(dir) = project_dir {
+        if let Some(project_path) = discover_project_policy_path(dir)? {
+            if let Some(layer) =
+                read_layer(&project_path).map_err(|e| format!("project policy: {e}"))?
+            {
+                project = layer;
+            }
         }
     }
     compile(global, project, preset_override, ner_cli, cli_custom_model)
@@ -460,5 +539,7 @@ fn compile(
         policy,
         dictionary,
         ner,
+        ner_code_awareness: code_awareness,
+        ner_max_seq_len: max_seq_len,
     })
 }

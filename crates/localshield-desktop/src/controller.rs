@@ -13,7 +13,10 @@ use localshield_cli::args::{
     DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND, DEFAULT_OPENAI_UPSTREAM, DEFAULT_PORT,
     DEFAULT_SESSION_ID,
 };
-use localshield_cli::config::{NerCliOverrides, default_global_policy_path, load_from_with_ner};
+use localshield_cli::config::{
+    NerCliOverrides, default_global_policy_path, is_team_policy_managed,
+    load_from_optional_project, load_team_policy,
+};
 use localshield_cli::default_audit_log_path;
 use localshield_cli::start::validate_bind_addr;
 use localshield_core::{AuditSink, Detector, Gate, ScanInput, SessionId};
@@ -35,10 +38,16 @@ use crate::policy_editor::{
     load_draft_with_inherited, resolve_scope_path, save_draft_to_path,
     validate_combined_layers_pre_write, validate_draft,
 };
+use crate::settings::{
+    DesktopSettingsSnapshot, DesktopSettingsUpdateResult, PersistedDesktopSettings,
+    save_desktop_settings, validate_project_dir,
+};
 use crate::setup::{IntegrationReport, ShellKind, build_integration_report, write_env_script};
 
 /// Configuration for [`DesktopController`].
-#[derive(Debug, Clone)]
+///
+/// [`fmt::Debug`] is redacted to avoid leaking local filesystem paths into logs.
+#[derive(Clone)]
 pub struct DesktopConfig {
     /// Loopback bind address (strictly `127.0.0.1`, Invariant 1).
     pub bind: String,
@@ -50,10 +59,18 @@ pub struct DesktopConfig {
     pub openai_upstream: String,
     /// Single-session vault identifier.
     pub session_id: String,
-    /// Project directory used for `.localshield.toml` discovery and project-scope editing.
-    pub project_dir: PathBuf,
+    /// Explicitly chosen project directory used for `.localshield.toml` discovery and
+    /// project-scope editing. `None` disables project-scope discovery/editing so GUI
+    /// launcher CWDs (`/` or `$HOME`) can never accidentally load or create stray files.
+    pub project_dir: Option<PathBuf>,
     /// Optional explicit global policy path (isolated tests); `None` uses standard `~/.config/localshield/policy.toml`.
     pub global_policy_path: Option<PathBuf>,
+    /// Optional path where editable desktop preferences (`desktop.toml`) are persisted.
+    pub settings_path: Option<PathBuf>,
+    /// Optional plaintext-free startup diagnostic (for example, a deleted persisted project
+    /// directory). When `Some`, the controller initializes in [`TrayStatus::Error`] with no
+    /// listener bound so the desktop GUI can open for Settings recovery while staying fail-closed.
+    pub startup_error: Option<String>,
     /// Append-only hash-chained JSONL audit log path.
     pub audit_log: PathBuf,
     /// Optional explicit preset override.
@@ -64,6 +81,23 @@ pub struct DesktopConfig {
     pub feed_capacity: usize,
 }
 
+impl fmt::Debug for DesktopConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DesktopConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("session_id", &self.session_id)
+            .field("has_project_dir", &self.project_dir.is_some())
+            .field("has_global_policy_path", &self.global_policy_path.is_some())
+            .field("has_settings_path", &self.settings_path.is_some())
+            .field("has_startup_error", &self.startup_error.is_some())
+            .field("preset_override", &self.preset_override)
+            .field("ner_overrides", &self.ner_overrides)
+            .field("feed_capacity", &self.feed_capacity)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
@@ -72,8 +106,10 @@ impl Default for DesktopConfig {
             anthropic_upstream: DEFAULT_ANTHROPIC_UPSTREAM.to_owned(),
             openai_upstream: DEFAULT_OPENAI_UPSTREAM.to_owned(),
             session_id: DEFAULT_SESSION_ID.to_owned(),
-            project_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            project_dir: None,
             global_policy_path: None,
+            settings_path: None,
+            startup_error: None,
             audit_log: default_audit_log_path(),
             preset_override: None,
             ner_overrides: NerCliOverrides::default(),
@@ -103,6 +139,16 @@ pub struct TrayStateSnapshot {
     pub last_error: Option<String>,
     /// Display label for the audit log path (dictionary-masked when policy is loaded).
     pub audit_log_label: String,
+    /// `true` when an explicit project directory has been configured for `.localshield.toml`.
+    #[serde(default)]
+    pub project_dir_configured: bool,
+    /// Basename display label for the configured project directory (dictionary-masked when policy is loaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_dir_label: Option<String>,
+    /// `true` when P4.1 signed team policy management is active (`team/` present or
+    /// `LOCALSHIELD_REQUIRE_TEAM` set); local policy editing is read-only.
+    #[serde(default)]
+    pub team_policy_managed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +166,13 @@ struct StatusMeta {
     ner_enabled: Option<bool>,
     last_error: Option<String>,
     audit_log_label: String,
+    project_dir_label: Option<String>,
+}
+
+#[derive(Clone)]
+struct RuntimeSettings {
+    port: u16,
+    project_dir: Option<PathBuf>,
 }
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -237,6 +290,7 @@ impl Drop for RunningProxy {
 
 struct ControllerInner {
     config: DesktopConfig,
+    settings: RwLock<RuntimeSettings>,
     feed: Arc<FeedState>,
     status_tx: broadcast::Sender<TrayStateSnapshot>,
     meta: RwLock<StatusMeta>,
@@ -266,19 +320,30 @@ impl DesktopController {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "audit.jsonl".to_owned());
+        let project_dir_label = config.project_dir.as_deref().and_then(path_basename_label);
+        let initial_settings = RuntimeSettings {
+            port: config.port,
+            project_dir: config.project_dir.clone(),
+        };
         let feed = Arc::new(FeedState::new(config.feed_capacity));
         let (status_tx, _) = broadcast::channel(64);
+        let (initial_lifecycle, initial_error) = match config.startup_error.clone() {
+            Some(err) => (LifecycleState::Error, Some(err)),
+            None => (LifecycleState::Paused, None),
+        };
         let meta = StatusMeta {
-            lifecycle: LifecycleState::Paused,
+            lifecycle: initial_lifecycle,
             bound_addr: None,
             preset: config.preset_override,
             ner_enabled: None,
-            last_error: None,
+            last_error: initial_error,
             audit_log_label: audit_label,
+            project_dir_label,
         };
         Self {
             inner: Arc::new(ControllerInner {
                 config,
+                settings: RwLock::new(initial_settings),
                 feed,
                 status_tx,
                 meta: RwLock::new(meta),
@@ -320,11 +385,205 @@ impl DesktopController {
     /// Resolves the effective global policy path (`DesktopConfig::global_policy_path`, or
     /// the standard `~/.config/localshield/policy.toml` path when `None`).
     fn effective_global_policy_path(&self) -> Option<PathBuf> {
+        effective_global_policy_path_from(&self.inner.config)
+    }
+
+    fn current_runtime_settings(&self) -> Result<RuntimeSettings, String> {
         self.inner
-            .config
-            .global_policy_path
-            .clone()
-            .or_else(default_global_policy_path)
+            .settings
+            .read()
+            .map(|g| g.clone())
+            .map_err(|_| "controller settings lock poisoned".to_owned())
+    }
+
+    fn current_lifecycle(&self) -> LifecycleState {
+        self.inner
+            .meta
+            .read()
+            .map_or(LifecycleState::Error, |g| g.lifecycle)
+    }
+
+    /// Returns editable desktop preferences (target loopback port and explicit project directory).
+    pub fn get_settings(&self) -> Result<DesktopSettingsSnapshot, String> {
+        let settings = self.current_runtime_settings()?;
+        Ok(DesktopSettingsSnapshot {
+            port: settings.port,
+            project_dir: settings
+                .project_dir
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            project_dir_configured: settings.project_dir.is_some(),
+            settings_persisted: self.inner.config.settings_path.is_some(),
+        })
+    }
+
+    /// Validates, persists (if `settings_path` is configured), and applies updated desktop
+    /// preferences (`port` and optional explicit `project_dir`).
+    ///
+    /// Transactional safety: if the updated settings cannot be applied (for example, the new
+    /// port is already in use or a project policy conflicts with a signed team policy), the
+    /// previous settings and `desktop.toml` are restored atomically.
+    pub async fn update_settings(
+        &self,
+        port: u16,
+        project_dir: Option<PathBuf>,
+        restart_if_active: bool,
+    ) -> Result<DesktopSettingsUpdateResult, String> {
+        if port == 0 {
+            return Err("loopback port must be within 1..=65535".to_owned());
+        }
+        let validated_project_dir = match project_dir {
+            Some(raw) if !raw.to_string_lossy().trim().is_empty() => {
+                Some(validate_project_dir(&raw)?)
+            }
+            _ => None,
+        };
+
+        let mut guard = self.inner.runtime.lock().await;
+        if guard.as_ref().is_some_and(RunningProxy::is_finished) {
+            let _ = guard.take();
+        }
+        let was_running = guard.is_some();
+        let was_errored = !was_running && self.current_lifecycle() == LifecycleState::Error;
+
+        let prev_settings = self.current_runtime_settings()?;
+        let global_path = self.effective_global_policy_path();
+
+        // Pre-validate combined policy layers before persisting or stopping a running proxy
+        // whenever the proxy is active or a project directory was explicitly selected.
+        if was_running
+            || (validated_project_dir != prev_settings.project_dir
+                && validated_project_dir.is_some())
+        {
+            load_from_optional_project(
+                global_path.as_deref(),
+                validated_project_dir.as_deref(),
+                self.inner.config.preset_override,
+                &self.inner.config.ner_overrides,
+            )?;
+        }
+
+        let prev_settings_bytes = match self.inner.config.settings_path.as_deref() {
+            Some(path) => read_bounded_policy_snapshot(path)?,
+            None => None,
+        };
+
+        let persisted = PersistedDesktopSettings {
+            port,
+            project_dir: validated_project_dir.clone(),
+        };
+        if let Some(settings_path) = self.inner.config.settings_path.as_deref() {
+            save_desktop_settings(settings_path, &persisted)?;
+        }
+
+        let next_settings = RuntimeSettings {
+            port,
+            project_dir: validated_project_dir.clone(),
+        };
+        {
+            let mut settings_guard = self
+                .inner
+                .settings
+                .write()
+                .map_err(|_| "controller settings lock poisoned".to_owned())?;
+            *settings_guard = next_settings;
+        }
+        let prev_project_label = self
+            .inner
+            .meta
+            .read()
+            .ok()
+            .and_then(|m| m.project_dir_label.clone());
+        let next_project_label = validated_project_dir
+            .as_deref()
+            .and_then(path_basename_label);
+        self.update_meta(|m| {
+            m.project_dir_label = next_project_label;
+        });
+
+        let (restarted, snapshot) = if restart_if_active && was_running {
+            match self.reload_locked(&mut guard).await {
+                Ok(snap) => (true, snap),
+                Err(err) => {
+                    let rb_status = self
+                        .rollback_settings_update(
+                            &mut guard,
+                            prev_settings,
+                            prev_project_label,
+                            prev_settings_bytes.as_deref(),
+                            true,
+                        )
+                        .await;
+                    return Err(format!(
+                        "failed to apply desktop settings ({rb_status}): {err}"
+                    ));
+                }
+            }
+        } else if restart_if_active && was_errored {
+            match self.start_locked(&mut guard).await {
+                Ok(snap) => (true, snap),
+                Err(err) => {
+                    let rb_status = self
+                        .rollback_settings_update(
+                            &mut guard,
+                            prev_settings,
+                            prev_project_label,
+                            prev_settings_bytes.as_deref(),
+                            false,
+                        )
+                        .await;
+                    return Err(format!(
+                        "failed to start proxy with new settings ({rb_status}): {err}"
+                    ));
+                }
+            }
+        } else {
+            if was_errored {
+                self.update_meta(|m| {
+                    if m.lifecycle == LifecycleState::Error {
+                        m.lifecycle = LifecycleState::Paused;
+                        m.last_error = None;
+                    }
+                });
+            }
+            (false, self.snapshot())
+        };
+
+        let settings = self.get_settings()?;
+        Ok(DesktopSettingsUpdateResult {
+            settings,
+            restarted,
+            snapshot,
+        })
+    }
+
+    async fn rollback_settings_update(
+        &self,
+        guard: &mut Option<RunningProxy>,
+        prev_settings: RuntimeSettings,
+        prev_project_label: Option<String>,
+        prev_settings_bytes: Option<&[u8]>,
+        restore_running: bool,
+    ) -> &'static str {
+        if let Ok(mut settings_guard) = self.inner.settings.write() {
+            *settings_guard = prev_settings;
+        }
+        self.update_meta(|m| {
+            m.project_dir_label = prev_project_label;
+        });
+        if let Some(settings_path) = self.inner.config.settings_path.as_deref() {
+            if rollback_policy_file(settings_path, prev_settings_bytes).is_err() {
+                return "settings rollback failed";
+            }
+        }
+        if restore_running && guard.is_none() {
+            match self.start_locked(guard).await {
+                Ok(_) => "settings reverted and previous proxy restored",
+                Err(_) => "settings reverted, but restarting previous proxy failed",
+            }
+        } else {
+            "settings reverted"
+        }
     }
 
     /// Prunes finished retiring generations and fails closed if any previous proxy generation
@@ -351,6 +610,13 @@ impl DesktopController {
     /// On any failure, transitions to [`TrayStatus::Error`] without binding a listener.
     pub async fn start(&self) -> Result<TrayStateSnapshot, String> {
         let mut guard = self.inner.runtime.lock().await;
+        self.start_locked(&mut guard).await
+    }
+
+    async fn start_locked(
+        &self,
+        guard: &mut Option<RunningProxy>,
+    ) -> Result<TrayStateSnapshot, String> {
         if guard.as_ref().is_some_and(RunningProxy::is_finished) {
             // Reclaim a dead/exited server handle so recovery via `start()` works cleanly.
             let _ = guard.take();
@@ -367,7 +633,7 @@ impl DesktopController {
             return Err(err);
         }
         match self.spawn_proxy().await {
-            Ok((running, preset, ner_enabled, audit_label)) => {
+            Ok((running, preset, ner_enabled, audit_label, project_label)) => {
                 let bound = running.bound_addr;
                 *guard = Some(running);
                 self.update_meta(|m| {
@@ -377,6 +643,7 @@ impl DesktopController {
                     m.ner_enabled = Some(ner_enabled);
                     m.last_error = None;
                     m.audit_log_label = audit_label;
+                    m.project_dir_label = project_label;
                 });
                 Ok(self.snapshot())
             }
@@ -426,19 +693,37 @@ impl DesktopController {
     /// untouched (fail-safe against broken edits) and an error is returned.
     pub async fn reload(&self) -> Result<TrayStateSnapshot, String> {
         let mut guard = self.inner.runtime.lock().await;
+        self.reload_locked(&mut guard).await
+    }
 
-        // Pre-validate policy and bind address BEFORE stopping an active proxy.
+    async fn reload_locked(
+        &self,
+        guard: &mut Option<RunningProxy>,
+    ) -> Result<TrayStateSnapshot, String> {
+        if guard.as_ref().is_some_and(RunningProxy::is_finished) {
+            let _ = guard.take();
+        }
+        let runtime_settings = self.current_runtime_settings()?;
+
+        // Pre-validate policy, project directory, and bind address BEFORE stopping an active proxy.
         validate_bind_addr(&self.inner.config.bind)?;
+        if let Some(dir) = runtime_settings.project_dir.as_deref() {
+            validate_project_dir(dir)?;
+        }
         let global_path = self.effective_global_policy_path();
-        let loaded = load_from_with_ner(
+        let loaded = load_from_optional_project(
             global_path.as_deref(),
-            &self.inner.config.project_dir,
+            runtime_settings.project_dir.as_deref(),
             self.inner.config.preset_override,
             &self.inner.config.ner_overrides,
         )?;
         let preset = loaded.preset;
         let ner_enabled = loaded.ner_enabled();
         let audit_label = mask_path_label(&loaded.dictionary, &self.inner.config.audit_log)?;
+        let project_label = match runtime_settings.project_dir.as_deref() {
+            Some(dir) => mask_basename_label(&loaded.dictionary, dir)?,
+            None => None,
+        };
         drop(loaded);
 
         if let Some(running) = guard.take() {
@@ -459,7 +744,7 @@ impl DesktopController {
                 return Err(err);
             }
             match self.spawn_proxy().await {
-                Ok((new_running, new_preset, new_ner, new_audit_label)) => {
+                Ok((new_running, new_preset, new_ner, new_audit_label, new_project_label)) => {
                     let bound = new_running.bound_addr;
                     *guard = Some(new_running);
                     self.update_meta(|m| {
@@ -469,6 +754,7 @@ impl DesktopController {
                         m.ner_enabled = Some(new_ner);
                         m.last_error = None;
                         m.audit_log_label = new_audit_label;
+                        m.project_dir_label = new_project_label;
                     });
                     Ok(self.snapshot())
                 }
@@ -486,6 +772,7 @@ impl DesktopController {
                 m.preset = Some(preset);
                 m.ner_enabled = Some(ner_enabled);
                 m.audit_log_label = audit_label;
+                m.project_dir_label = project_label;
                 if m.lifecycle == LifecycleState::Error {
                     m.lifecycle = LifecycleState::Paused;
                     m.last_error = None;
@@ -520,15 +807,30 @@ impl DesktopController {
 
     /// Loads the editable policy draft for `scope` (`global` or `project`).
     ///
+    /// When P4.1 signed team policy management is active (`team/` present or
+    /// `LOCALSHIELD_REQUIRE_TEAM` set), returns a read-only view of the verified active team
+    /// policy (or fails closed if missing/invalid/expired) instead of local defaults.
+    ///
     /// For [`PolicyScope::Project`], uses the effective global policy file (if present) as the
     /// display baseline while keeping inherited settings non-explicit so saving a sparse project
     /// file preserves global configuration.
     pub fn load_policy_draft(&self, scope: PolicyScope) -> Result<PolicyDraft, String> {
         let global_path = self.effective_global_policy_path();
+        if is_team_policy_managed(global_path.as_deref())? {
+            let loaded = load_team_policy(global_path.as_deref())?
+                .ok_or_else(|| "required team policy is missing".to_owned())?;
+            return Ok(PolicyDraft::from_loaded_team_policy(&loaded));
+        }
+        let runtime_settings = self.current_runtime_settings()?;
+        if scope == PolicyScope::Project {
+            if let Some(dir) = runtime_settings.project_dir.as_deref() {
+                validate_project_dir(dir)?;
+            }
+        }
         let path = resolve_scope_path(
             scope,
             global_path.as_deref(),
-            &self.inner.config.project_dir,
+            runtime_settings.project_dir.as_deref(),
         )?;
         match scope {
             PolicyScope::Global => load_draft(&path),
@@ -539,21 +841,33 @@ impl DesktopController {
     /// Rebuilds preset-derived defaults on `draft` for `preset` while preserving tenant
     /// dictionary entries, NER settings, and independent user overrides.
     pub fn apply_policy_preset(&self, mut draft: PolicyDraft, preset: PolicyPreset) -> PolicyDraft {
+        if draft.managed_by_team_policy {
+            return draft;
+        }
         draft.apply_preset(preset);
         draft
     }
 
     /// Validates a [`PolicyDraft`] without saving it to disk.
+    ///
+    /// Fails closed when P4.1 signed team policy management is active.
     pub fn validate_policy_draft(
         &self,
         draft: &PolicyDraft,
     ) -> Result<PolicyValidationResult, String> {
+        let global_path = self.effective_global_policy_path();
+        if is_team_policy_managed(global_path.as_deref())? {
+            return Err(
+                "policy is managed by a signed team policy; local edits are disabled".to_owned(),
+            );
+        }
         validate_draft(draft)
     }
 
     /// Validates, atomically saves (`0600`) a [`PolicyDraft`] to `scope`, and optionally reloads
     /// the active proxy.
     ///
+    /// Refuses all filesystem writes when P4.1 signed team policy management is active.
     /// Transactional safety: if the combined policy layers fail to load or reload fails, the
     /// previous file content is restored atomically and the existing active proxy stays untouched.
     pub async fn save_policy_draft(
@@ -562,17 +876,28 @@ impl DesktopController {
         draft: &PolicyDraft,
         reload_if_active: bool,
     ) -> Result<PolicySaveResult, String> {
+        let mut guard = self.inner.runtime.lock().await;
         let global_path = self.effective_global_policy_path();
+        if is_team_policy_managed(global_path.as_deref())? {
+            return Err(
+                "policy is managed by a signed team policy; cannot write unsigned local policy"
+                    .to_owned(),
+            );
+        }
+        let runtime_settings = self.current_runtime_settings()?;
+        if let Some(dir) = runtime_settings.project_dir.as_deref() {
+            validate_project_dir(dir)?;
+        }
         let path = resolve_scope_path(
             scope,
             global_path.as_deref(),
-            &self.inner.config.project_dir,
+            runtime_settings.project_dir.as_deref(),
         )?;
         // Validate aggregate global+project dictionary and policy layers BEFORE touching disk.
         validate_combined_layers_pre_write(
             scope,
             global_path.as_deref(),
-            &self.inner.config.project_dir,
+            runtime_settings.project_dir.as_deref(),
             draft,
         )?;
         let previous_bytes = read_bounded_policy_snapshot(&path)?;
@@ -580,9 +905,9 @@ impl DesktopController {
         let validated = save_draft_to_path(&path, draft)?;
 
         // Verify the effective combined layers (global + project + NER) before committing.
-        let combined_check = load_from_with_ner(
+        let combined_check = load_from_optional_project(
             global_path.as_deref(),
-            &self.inner.config.project_dir,
+            runtime_settings.project_dir.as_deref(),
             self.inner.config.preset_override,
             &self.inner.config.ner_overrides,
         );
@@ -597,19 +922,13 @@ impl DesktopController {
             };
         }
 
-        let was_running = self
-            .inner
-            .runtime
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|r| !r.is_finished());
+        let was_running = guard.as_ref().is_some_and(|r| !r.is_finished());
         let (reloaded, snapshot) = if reload_if_active && was_running {
-            match self.reload().await {
+            match self.reload_locked(&mut guard).await {
                 Ok(snap) => (true, snap),
                 Err(err) => {
                     let rb_status = match rollback_policy_file(&path, previous_bytes.as_deref()) {
-                        Ok(()) => match self.start().await {
+                        Ok(()) => match self.start_locked(&mut guard).await {
                             Ok(_) => "policy reverted and previous proxy restored",
                             Err(_) => "policy reverted, but restarting previous proxy failed",
                         },
@@ -639,20 +958,30 @@ impl DesktopController {
         export_audit_log(&self.inner.config.audit_log, request)
     }
 
-    async fn spawn_proxy(&self) -> Result<(RunningProxy, PolicyPreset, bool, String), String> {
+    async fn spawn_proxy(
+        &self,
+    ) -> Result<(RunningProxy, PolicyPreset, bool, String, Option<String>), String> {
         let cfg = &self.inner.config;
+        let runtime_settings = self.current_runtime_settings()?;
         validate_bind_addr(&cfg.bind)?;
+        if let Some(dir) = runtime_settings.project_dir.as_deref() {
+            validate_project_dir(dir)?;
+        }
         let global_path = self.effective_global_policy_path();
 
-        let loaded = load_from_with_ner(
+        let loaded = load_from_optional_project(
             global_path.as_deref(),
-            &cfg.project_dir,
+            runtime_settings.project_dir.as_deref(),
             cfg.preset_override,
             &cfg.ner_overrides,
         )?;
         let preset = loaded.preset;
         let ner_enabled = loaded.ner_enabled();
         let audit_label = mask_path_label(&loaded.dictionary, &cfg.audit_log)?;
+        let project_label = match runtime_settings.project_dir.as_deref() {
+            Some(dir) => mask_basename_label(&loaded.dictionary, dir)?,
+            None => None,
+        };
         let (detectors, policy) = loaded.detectors();
 
         let session_id = SessionId::new(cfg.session_id.clone())
@@ -691,9 +1020,9 @@ impl DesktopController {
         .with_cancel(cancel_rx);
 
         let server = proxy
-            .bind(cfg.port)
+            .bind(runtime_settings.port)
             .await
-            .map_err(|e| format!("failed to bind 127.0.0.1:{}: {e}", cfg.port))?;
+            .map_err(|e| format!("failed to bind 127.0.0.1:{}: {e}", runtime_settings.port))?;
         let bound_addr = server
             .local_addr()
             .map_err(|e| format!("failed to read bound address: {e}"))?;
@@ -752,6 +1081,7 @@ impl DesktopController {
             preset,
             ner_enabled,
             audit_label,
+            project_label,
         ))
     }
 
@@ -763,8 +1093,15 @@ impl DesktopController {
     }
 }
 
+fn effective_global_policy_path_from(config: &DesktopConfig) -> Option<PathBuf> {
+    config
+        .global_policy_path
+        .clone()
+        .or_else(default_global_policy_path)
+}
+
 fn snapshot_from_inner(inner: &ControllerInner) -> TrayStateSnapshot {
-    let meta = match inner.meta.read() {
+    let mut meta = match inner.meta.read() {
         Ok(g) => g.clone(),
         Err(_) => StatusMeta {
             lifecycle: LifecycleState::Error,
@@ -773,7 +1110,17 @@ fn snapshot_from_inner(inner: &ControllerInner) -> TrayStateSnapshot {
             ner_enabled: None,
             last_error: Some("controller state lock poisoned".to_owned()),
             audit_log_label: "audit.jsonl".to_owned(),
+            project_dir_label: None,
         },
+    };
+    let (configured_port, project_dir_configured) = match inner.settings.read() {
+        Ok(s) => (s.port, s.project_dir.is_some()),
+        Err(_) => {
+            meta.lifecycle = LifecycleState::Error;
+            meta.bound_addr = None;
+            meta.last_error = Some("controller settings lock poisoned".to_owned());
+            (inner.config.port, false)
+        }
     };
     let unacknowledged_blocks = inner.feed.unacknowledged_blocks();
     let status = match meta.lifecycle {
@@ -787,7 +1134,9 @@ fn snapshot_from_inner(inner: &ControllerInner) -> TrayStateSnapshot {
         LifecycleState::Paused => TrayStatus::Paused,
         LifecycleState::Error => TrayStatus::Error,
     };
-    let port = meta.bound_addr.map_or(inner.config.port, |a| a.port());
+    let port = meta.bound_addr.map_or(configured_port, |a| a.port());
+    let global_path = effective_global_policy_path_from(&inner.config);
+    let team_policy_managed = is_team_policy_managed(global_path.as_deref()).unwrap_or(true);
     TrayStateSnapshot {
         status,
         bind_addr: meta.bound_addr.map(|a| format!("http://{a}")),
@@ -798,6 +1147,28 @@ fn snapshot_from_inner(inner: &ControllerInner) -> TrayStateSnapshot {
         unacknowledged_blocks,
         last_error: meta.last_error,
         audit_log_label: meta.audit_log_label,
+        project_dir_configured,
+        project_dir_label: meta.project_dir_label,
+        team_policy_managed,
+    }
+}
+
+fn path_basename_label(path: &std::path::Path) -> Option<String> {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn mask_basename_label(
+    dictionary: &localshield_detector::DictionaryDetector,
+    path: &std::path::Path,
+) -> Result<Option<String>, String> {
+    match path_basename_label(path) {
+        Some(base) => Ok(Some(mask_path_label(
+            dictionary,
+            std::path::Path::new(&base),
+        )?)),
+        None => Ok(None),
     }
 }
 
@@ -824,14 +1195,12 @@ fn mask_path_label(
 }
 
 fn read_bounded_policy_snapshot(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => {}
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("cannot inspect existing policy configuration before save".into()),
-    }
-    let meta = fs::metadata(path)
-        .map_err(|_| "cannot inspect existing policy configuration before save")?;
-    if !meta.is_file() || meta.len() > MAX_POLICY_SNAPSHOT_BYTES {
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_POLICY_SNAPSHOT_BYTES {
         return Err(
             "existing policy file must be a regular file within the 2 MiB size limit".into(),
         );
@@ -886,8 +1255,9 @@ mod tests {
     fn effective_global_policy_path_uses_default_when_config_is_none() {
         let dir = temp_unit_dir("default-global");
         let cfg = DesktopConfig {
-            project_dir: dir.clone(),
+            project_dir: Some(dir.clone()),
             global_policy_path: None,
+            settings_path: None,
             audit_log: dir.join("audit.jsonl"),
             ..DesktopConfig::default()
         };
@@ -899,8 +1269,9 @@ mod tests {
 
         let explicit = dir.join("custom-global.toml");
         let cfg_explicit = DesktopConfig {
-            project_dir: dir.clone(),
+            project_dir: Some(dir.clone()),
             global_policy_path: Some(explicit.clone()),
+            settings_path: None,
             audit_log: dir.join("audit.jsonl"),
             ..DesktopConfig::default()
         };
@@ -950,8 +1321,10 @@ mod tests {
             anthropic_upstream: "http://127.0.0.1:9".to_owned(),
             openai_upstream: "http://127.0.0.1:9".to_owned(),
             session_id: "sess-retiring".to_owned(),
-            project_dir: dir.clone(),
+            project_dir: Some(dir.clone()),
             global_policy_path: Some(dir.join("global.toml")),
+            settings_path: None,
+            startup_error: None,
             audit_log: dir.join("audit.jsonl"),
             preset_override: None,
             ner_overrides: NerCliOverrides {

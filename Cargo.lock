@@ -660,6 +660,7 @@ dependencies = [
  "localshield-proxy",
  "localshield-vault",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "tokio",

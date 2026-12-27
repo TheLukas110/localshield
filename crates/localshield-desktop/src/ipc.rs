@@ -67,11 +67,24 @@ pub enum DesktopCommand {
         #[serde(default = "default_true")]
         reload_if_active: bool,
     },
+    /// Returns current editable desktop settings (loopback port and explicit project directory).
+    GetDesktopSettings,
+    /// Updates loopback port and explicit project directory (persisted to `desktop.toml` if configured).
+    UpdateDesktopSettings {
+        /// Target loopback port (`1..=65535`).
+        port: u16,
+        /// Optional explicit project workspace directory (`None` clears project scope).
+        #[serde(default)]
+        project_dir: Option<PathBuf>,
+        /// Restart an active proxy to apply the new settings immediately.
+        #[serde(default = "default_true")]
+        restart_if_active: bool,
+    },
     /// Verifies the full SHA-256 hash chain of the audit log.
     VerifyAudit,
     /// Verifies the hash chain and exports a compliance receipt (`json`/`csv`/`markdown`/`html`).
     ExportAudit {
-        /// Export format, filters, and optional output path.
+        /// Export format, filters, and optional managed-exports flag (`output_path` is rejected over IPC).
         request: AuditExportRequest,
     },
 }
@@ -120,11 +133,23 @@ impl fmt::Debug for DesktopCommand {
                 .field("draft", draft)
                 .field("reload_if_active", reload_if_active)
                 .finish(),
+            Self::GetDesktopSettings => f.write_str("DesktopCommand::GetDesktopSettings"),
+            Self::UpdateDesktopSettings {
+                port,
+                project_dir,
+                restart_if_active,
+            } => f
+                .debug_struct("DesktopCommand::UpdateDesktopSettings")
+                .field("port", port)
+                .field("has_project_dir", &project_dir.is_some())
+                .field("restart_if_active", restart_if_active)
+                .finish(),
             Self::VerifyAudit => f.write_str("DesktopCommand::VerifyAudit"),
             Self::ExportAudit { request } => f
                 .debug_struct("DesktopCommand::ExportAudit")
                 .field("format", &request.format)
                 .field("has_output_path", &request.output_path.is_some())
+                .field("save_to_exports_dir", &request.save_to_exports_dir)
                 .finish(),
         }
     }
@@ -187,12 +212,25 @@ pub async fn dispatch(controller: &DesktopController, command: DesktopCommand) -
         DesktopCommand::GetIntegrationReport => {
             DesktopResponse::ok_value(controller.integration_report())
         }
-        DesktopCommand::WriteEnvScript { path, shell } => {
-            match controller.write_env_script(&path, shell) {
-                Ok(()) => DesktopResponse::ok_value(serde_json::json!({ "written": true })),
-                Err(err) => DesktopResponse::err(err),
-            }
-        }
+        DesktopCommand::WriteEnvScript { .. } => DesktopResponse::err(
+            "arbitrary file write path is not permitted over desktop IPC; copy or download the script from the setup assistant"
+                .to_owned(),
+        ),
+        DesktopCommand::GetDesktopSettings => match controller.get_settings() {
+            Ok(settings) => DesktopResponse::ok_value(settings),
+            Err(err) => DesktopResponse::err(err),
+        },
+        DesktopCommand::UpdateDesktopSettings {
+            port,
+            project_dir,
+            restart_if_active,
+        } => match controller
+            .update_settings(port, project_dir, restart_if_active)
+            .await
+        {
+            Ok(res) => DesktopResponse::ok_value(res),
+            Err(err) => DesktopResponse::err(err),
+        },
         DesktopCommand::LoadPolicyDraft { scope } => match controller.load_policy_draft(scope) {
             Ok(draft) => DesktopResponse::ok_value(draft),
             Err(err) => DesktopResponse::err(err),
@@ -221,10 +259,17 @@ pub async fn dispatch(controller: &DesktopController, command: DesktopCommand) -
             Ok(summary) => DesktopResponse::ok_value(summary),
             Err(err) => DesktopResponse::err(err),
         },
-        DesktopCommand::ExportAudit { request } => match controller.export_audit(&request) {
-            Ok(res) => DesktopResponse::ok_value(res),
-            Err(err) => DesktopResponse::err(err),
-        },
+        DesktopCommand::ExportAudit { request } => {
+            if request.output_path.is_some() {
+                return DesktopResponse::err(
+                    "arbitrary output_path is not permitted over desktop IPC".to_owned(),
+                );
+            }
+            match controller.export_audit(&request) {
+                Ok(res) => DesktopResponse::ok_value(res),
+                Err(err) => DesktopResponse::err(err),
+            }
+        }
     }
 }
 
