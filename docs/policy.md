@@ -128,7 +128,6 @@ Für bewusst mehrdeutige Dokumentations- und Vorlagenmuster gilt verbindlich:
   vierteilige Versionsangabe wie `"assemblyVersion":"4.2.3.0"` wird dort
   nur als ganzer Zeichenkettenwert von der IP-Erkennung ausgenommen.
   Ein Port, ein Netzpräfix oder ein Wert in einer Liste fällt nicht darunter.
-  [Prüfumfang und Grenzen](../Astra6.3Report.md)
 
 ### Lokale Namenserkennung
 
@@ -283,7 +282,6 @@ For deliberately ambiguous documentation and template patterns, the policy is:
   version such as `"assemblyVersion":"4.2.3.0"` is excluded from IP detection
   only as an entire string value. A port, a network prefix or an element of
   an array does not qualify.
-  [Coverage and limitations](../Astra6.3Report.md#english-summary)
 
 ### Local named entity recognition
 

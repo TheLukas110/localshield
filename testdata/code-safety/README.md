@@ -2,9 +2,7 @@
 
 ## Erkennung nachprüfen
 
-Die [Nachprüfung](../../Astra6.3Report.md) erfüllt alle
-[182 synthetischen Sollfälle](review.json). Die [117 früheren Abweichungen](review-baseline.tsv)
-dokumentieren den Ausgangszustand. Die [aktive Liste](review-open.tsv) ist leer.
+Die Tests prüfen [182 synthetische Fälle](review.json). Die [Ausnahmeliste](review-open.tsv) ist leer.
 Im normalen und im strikten Test führt damit jede Abweichung zum Fehler.
 Für einen Einzelfall die ID statt `1` setzen.
 
@@ -32,7 +30,7 @@ Für die vollständige Prüfung beider Fehlerrichtungen einschließlich [snippet
 cargo test --workspace --locked --offline --test code_safety --no-fail-fast -- --nocapture
 ```
 
-Die Tests laufen auf der CPU. Lokale HTTP- und MCP-Gegenstellen prüfen, welche Bytes das System wirklich verlassen würden. Eine separate Prüfung der Detektoren vergleicht die Fundstellen vor der Policy. Ein Zahlenpaar wie `640 checks, 0 failures` zählt Einzelprüfungen innerhalb eines Rust-Tests. Derselbe Ausschnitt kann an mehreren Toren oder mit mehreren erwarteten Fundstellen vorkommen. Der [Messbericht](../../docs/benchmarks/Gate-4-code-safety.md) erklärt die Auswertung und die Grenzen der Stichprobe.
+Die Tests laufen auf der CPU. Lokale HTTP- und MCP-Gegenstellen prüfen, welche Bytes das System wirklich verlassen würden. Eine separate Prüfung der Detektoren vergleicht die Fundstellen vor der Policy. Ein Zahlenpaar wie `640 checks, 0 failures` zählt Einzelprüfungen innerhalb eines Rust-Tests. Derselbe Ausschnitt kann an mehreren Toren oder mit mehreren erwarteten Fundstellen vorkommen. Ein bestandener Test deckt nur die geprüften Beispiele ab.
 
 Um zwei eigene Beispiele in einer POSIX-Shell zu vergleichen, lässt sich je ein UTF-8-Ausschnitt über die Standardeingabe senden. Die folgenden Werte sind synthetisch. Echte Zugangsdaten gehören weder in die Shell-Historie noch in die Testdateien.
 
@@ -62,7 +60,7 @@ Mit der Standardkonfiguration bleibt der erste Ausschnitt unverändert. Im zweit
 
 1. Im Abschnitt `clean` von [snippets.json](snippets.json) einen eindeutigen Bezeichner und den unbedenklichen Code ergänzen. Ein einziger unerwarteter Fund lässt den Test scheitern.
 2. Unter `protected` die Gegenprobe mit synthetischen Werten ergänzen. Jedes Paar in `expected` nennt Typ und exakten Ausschnitt in Leserichtung. Für wiederholte identische Werte mit einem harmlosen Vorkommen gibt es `Matrix::check_from` in der [Detektorsuite](../../crates/localshield-detector/tests/code_safety.rs).
-3. Die vollständige Prüfung zuerst am fehlerhaften Stand ausführen, anschließend die Logik ändern. [gate4.json](gate4.json) enthält die historischen Quellenstellen aus [Gate 4](../../docs/benchmarks/Gate-4.md). Der [Protokolltest](../../crates/localshield-cli/tests/code_safety/wire.rs) prüft unter anderem die exakten weitergeleiteten Bytes, die Wiederherstellung und ausbleibende Upstream-Aufrufe.
+3. Die vollständige Prüfung zuerst am fehlerhaften Stand ausführen, anschließend die Logik ändern. [gate4.json](gate4.json) enthält die ursprünglichen Quellcodebeispiele. Der [Protokolltest](../../crates/localshield-cli/tests/code_safety/wire.rs) prüft unter anderem die exakten weitergeleiteten Bytes, die Wiederherstellung und ausbleibende Upstream-Aufrufe.
 
 ## Optionale Wiederholung der Paketstichprobe
 
@@ -75,14 +73,14 @@ python3 testdata/code-safety/replay.py
 
 ## English
 
-The first two commands run the [strict review](../../Astra6.3Report.md) for all 182 cases or a single ID.
-The [original findings](review-baseline.tsv) are archived. The [active list](review-open.tsv)
+The first two commands run the [strict review](review.json) for all 182 cases or a single ID.
+The [active list](review-open.tsv)
 is empty, so regular CI also enforces every goal. After the release build,
 `python3 testdata/code-safety/review_hints.py` checks the expected actions and
 byte ranges for each file, gate, hint and NER setting, excluding Stage 2 annotations
 when NER is disabled. It verifies the complete audit chain.
 
-Run the commands under **Schnelltest** from the workspace root with populated Cargo and ONNX caches for the original Gate 4 cases and their sensitive counterparts. The longer run covers the full CPU-only suite, including [snippets.json](snippets.json), exact detector spans before policy, CLI tests and local HTTP and MCP counterparts. A check can cover a different gate, hint or expected span. One Rust test can run many checks. See the [previous results and limitations](../../docs/benchmarks/Gate-4-code-safety.md).
+Run the commands under **Schnelltest** from the workspace root with populated Cargo and ONNX caches for the original Gate 4 cases and their sensitive counterparts. The longer run covers the full CPU-only suite, including [snippets.json](snippets.json), exact detector spans before policy, CLI tests and local HTTP and MCP counterparts. A check can cover a different gate, hint or expected span. One Rust test can run many checks. Passing these checks only covers the tested examples.
 
 Use the two `printf` examples above for individual UTF-8 snippets. Keep real credentials out of shell history and fixtures. With default settings the first snippet is clean. The second triggers one `secret.env` block on line 2. The report and audit omit matched values. File paths may be visible.
 

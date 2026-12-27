@@ -811,7 +811,7 @@ mod tests {
         );
     }
 
-    /// BS-23 (BeforeShipping.md): the preset Rustdoc and `docs/policy.md` must
+    /// BS-23: the preset Rustdoc and `docs/policy.md` must
     /// describe exactly what the presets materialize. This test pins the
     /// implemented semantics so the documentation cannot silently drift again:
     /// * `dev-strict` and `dach-kmu-dsgvo` share the secure defaults,

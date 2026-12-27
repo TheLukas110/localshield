@@ -1,4 +1,4 @@
-//! Pre-ship regression tests for the bundled CLI package (BeforeShipping.md):
+//! Pre-ship regression tests for the bundled CLI package:
 //! BS-12 (`keychain set` TTY), BS-14 (`scan` oversized binaries), BS-27 (`doctor`
 //! strict URL/proxy/policy checks), BS-28 (`--flag=value`, flag diagnostics,
 //! incompatible-flag rejection), BS-36 (whitespace home variables, Windows help).
