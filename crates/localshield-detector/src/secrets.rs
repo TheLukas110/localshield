@@ -485,7 +485,13 @@ pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
                     let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
                     if boundary {
                         if let Some(len) = jwt(&text[i..]) {
-                            scan.push(EntityType::Jwt, "secret.jwt", i, i + len, &text[i..i + len])?;
+                            scan.push(
+                                EntityType::Jwt,
+                                "secret.jwt",
+                                i,
+                                i + len,
+                                &text[i..i + len],
+                            )?;
                         }
                     }
                 }

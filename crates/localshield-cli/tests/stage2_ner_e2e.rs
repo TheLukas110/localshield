@@ -989,14 +989,15 @@ async fn incomplete_ner_redaction_blocks_before_upstream_connect() {
         {"type":"text", "text":"Dr. Hannah Bergmann (synthetic)"}
     ]);
     let length = limit - large.to_string().len();
-    // Vary the model windows so a release build actually exercises the
-    // detector timeout instead of reusing the same cached inference.
+    // Lowercase filler contains no NER candidates. Keep the synthetic
+    // names and varying task numbers together in each model window so
+    // this still exercises the detector deadline with the scan cache.
     use std::fmt::Write as _;
     let mut line = String::with_capacity(length + 80);
     for i in 0.. {
         write!(
             line,
-            "please review the following source code for the test number {i}. "
+            "please ask Hannah Bergmann {i} or Tobias Lindner {i} to review the code. "
         )
         .unwrap();
         if line.len() >= length {
@@ -1056,4 +1057,41 @@ fn explicit_policy_replaces_builtin_tech_terms_and_sets_detector_confidence() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn scan_keeps_order_and_offsets_across_waves_and_binary_files() {
+    let fixture = WorkspaceFixture::new("scan-waves");
+    let dir = fixture.project_dir();
+    let mut expected = Vec::new();
+    for index in 0..260 {
+        let path = dir.join(format!("{index:03}.txt"));
+        if matches!(index, 0 | 127 | 128 | 259) {
+            fs::write(path, b"\0binary").unwrap();
+            continue;
+        }
+        let prefix = "ü\n".repeat(index % 7);
+        let text = format!("{prefix}Kontakt: Hannah Bergmann\n");
+        fs::write(&path, text).unwrap();
+        expected.push((path, prefix.len() + "Kontakt: ".len(), index % 7 + 1));
+    }
+    let result = fixture
+        .cmd()
+        .arg("scan")
+        .arg(&dir)
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["files_scanned"], expected.len());
+    assert_eq!(report["skipped_binary"], 4);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), expected.len());
+    for (finding, (file, offset, line)) in findings.iter().zip(expected) {
+        assert_eq!(finding["file"], file.to_str().unwrap());
+        assert_eq!(finding["start_byte"], offset);
+        assert_eq!(finding["end_byte"], offset + "Hannah Bergmann".len());
+        assert_eq!(finding["line"], line);
+        assert_eq!(finding["entity_type"], "PERSON");
+    }
 }

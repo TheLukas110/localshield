@@ -224,7 +224,10 @@ pub(super) fn is_closing_signoff(line: &str) -> bool {
     }
     // Fast-reject by first byte (ASCII case-insensitive) before lowering.
     let first = trimmed.as_bytes()[0].to_ascii_lowercase();
-    if !matches!(first, b'v' | b'm' | b'f' | b'b' | b'l' | b'h' | b's' | b'k' | b'w' | b'y' | b'r') {
+    if !matches!(
+        first,
+        b'v' | b'm' | b'f' | b'b' | b'l' | b'h' | b's' | b'k' | b'w' | b'y' | b'r'
+    ) {
         return false;
     }
     let mut buf = [0u8; 64];

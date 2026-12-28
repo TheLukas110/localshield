@@ -153,7 +153,10 @@ fn argument(text: &str, at: usize) -> Option<(Key, &str)> {
                 break;
             }
         }
-        let rhs = args[atom_len..].trim_start().strip_prefix(',')?.trim_start();
+        let rhs = args[atom_len..]
+            .trim_start()
+            .strip_prefix(',')?
+            .trim_start();
         if !value::starts_literal(rhs) {
             return None;
         }

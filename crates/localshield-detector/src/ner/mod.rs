@@ -47,6 +47,9 @@ use self::tokenizer::{SubwordToken, WordPieceTokenizer};
 use ort::session::Session;
 use zeroize::{Zeroize, Zeroizing};
 
+type WorkerResults<T> = Vec<Vec<(usize, Result<T, DetectorError>)>>;
+type WindowMiss = (usize, Zeroizing<Vec<i64>>, Option<[u8; 32]>);
+
 const ID: &str = "stage2.ner";
 const MAX_TOKENIZER_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SCAN_INPUT_BYTES: usize = 8 * 1024 * 1024;
@@ -451,9 +454,6 @@ impl Stage2NerDetector {
 
         let workers = workers.max(1).min(inputs.len());
         let max_subwords = self.config.max_seq_len - 2;
-        let prof = std::env::var_os("LS_PROF").is_some();
-        let tp0 = std::time::Instant::now();
-
         enum PrepSlot {
             Cached(CachedWindowPreds),
             Miss(usize),
@@ -473,112 +473,112 @@ impl Stage2NerDetector {
         }
 
         // Phase 1: Parallel CodeContext analysis, candidate slicing, tokenization, and cache lookup.
+        // Schedule the longest inputs first. Results and errors are still
+        // collected in input order, including when a worker fails.
+        let mut schedule: Vec<_> = (0..inputs.len()).collect();
+        schedule.sort_unstable_by_key(|&fi| std::cmp::Reverse(inputs[fi].text.len()));
         let prep_idx = AtomicUsize::new(0);
         let prep_err = AtomicUsize::new(usize::MAX);
-        let prep_batches: Vec<Vec<(usize, Result<Option<FilePrep>, DetectorError>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local = Vec::new();
-                        let mut window = Vec::with_capacity(max_subwords + 1);
-                        loop {
-                            let fi = prep_idx.fetch_add(1, Ordering::Relaxed);
-                            if fi >= inputs.len() || fi > prep_err.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let input = &inputs[fi];
-                            let res = (|| -> Result<Option<FilePrep>, DetectorError> {
-                                if input.text.len() > MAX_SCAN_INPUT_BYTES {
-                                    return Err(failed(
-                                        "input exceeds 8 MiB Stage 2 NER scan limit",
-                                    ));
-                                }
-                                if input.text.trim().is_empty() {
-                                    return Ok(None);
-                                }
-                                let code_ctx = CodeContext::analyze(input.text, input.hint);
-                                let slices =
-                                    code_ctx.candidate_slices(input.text, &self.tech_allowlist_lower);
-                                let mut chunks: Vec<Vec<SubwordToken>> =
-                                    Vec::with_capacity(slices.len());
-                                for (slice_start, slice_end) in slices {
-                                    let mut tokens = loaded.tokenizer.pieces_range(
-                                        input.text,
-                                        slice_start,
-                                        slice_end,
-                                        max_subwords,
-                                    );
-                                    window.clear();
-                                    loop {
-                                        let remaining = max_subwords + 1 - window.len();
-                                        window.extend(tokens.by_ref().take(remaining));
-                                        if window.is_empty() {
-                                            break;
-                                        }
-                                        let (end, advance) =
-                                            window_boundary(&window, input.text, max_subwords)?;
-                                        let chunk_sw = &window[..end];
-                                        let chunk_start = chunk_sw[0].byte_start;
-                                        let chunk_end = chunk_sw[end - 1].byte_end;
-                                        if input.text[chunk_start..chunk_end]
-                                            .contains(char::is_alphanumeric)
-                                        {
-                                            chunks.push(chunk_sw.to_vec());
-                                        }
-                                        window.drain(..advance);
-                                    }
-                                }
-                                let mut slots = Vec::with_capacity(chunks.len());
-                                let mut local_dedup: HashMap<[u8; 32], usize> = HashMap::new();
-                                let mut misses: Vec<LocalMiss> = Vec::new();
-                                for (ci, chunk_sw) in chunks.iter().enumerate() {
-                                    let key = cache.key_for(chunk_sw);
-                                    if let Some(hit) = cache.get(&key) {
-                                        slots.push(PrepSlot::Cached(hit));
-                                        continue;
-                                    }
-                                    if let Some(&mi) = local_dedup.get(&key) {
-                                        slots.push(PrepSlot::Miss(mi));
-                                    } else {
-                                        let mut ids_vec = Vec::with_capacity(chunk_sw.len() + 2);
-                                        ids_vec.push(loaded.tokenizer.cls_id());
-                                        ids_vec.extend(chunk_sw.iter().map(|sw| sw.id));
-                                        ids_vec.push(loaded.tokenizer.sep_id());
-                                        let mi = misses.len();
-                                        local_dedup.insert(key, mi);
-                                        misses.push(LocalMiss {
-                                            chunk_idx: ci,
-                                            key,
-                                            ids: Zeroizing::new(ids_vec),
-                                        });
-                                        slots.push(PrepSlot::Miss(mi));
-                                    }
-                                }
-                                Ok(Some(FilePrep {
-                                    code_ctx,
-                                    chunks,
-                                    slots,
-                                    misses,
-                                }))
-                            })();
-                            if res.is_err() {
-                                prep_err.fetch_min(fi, Ordering::Relaxed);
-                            }
-                            local.push((fi, res));
+        let prep_batches: WorkerResults<Option<FilePrep>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    let mut window = Vec::with_capacity(max_subwords + 1);
+                    while let Some(&fi) = schedule.get(prep_idx.fetch_add(1, Ordering::Relaxed)) {
+                        if fi > prep_err.load(Ordering::Relaxed) {
+                            continue;
                         }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            vec![(0, Err(failed("worker panic during Stage 2 preparation")))]
-                        })
+                        let input = &inputs[fi];
+                        let res = (|| -> Result<Option<FilePrep>, DetectorError> {
+                            if input.text.len() > MAX_SCAN_INPUT_BYTES {
+                                return Err(failed("input exceeds 8 MiB Stage 2 NER scan limit"));
+                            }
+                            if input.text.trim().is_empty() {
+                                return Ok(None);
+                            }
+                            let code_ctx = CodeContext::analyze(input.text, input.hint);
+                            let slices =
+                                code_ctx.candidate_slices(input.text, &self.tech_allowlist_lower);
+                            let mut chunks: Vec<Vec<SubwordToken>> =
+                                Vec::with_capacity(slices.len());
+                            for (slice_start, slice_end) in slices {
+                                let mut tokens = loaded.tokenizer.pieces_range(
+                                    input.text,
+                                    slice_start,
+                                    slice_end,
+                                    max_subwords,
+                                );
+                                window.clear();
+                                loop {
+                                    let remaining = max_subwords + 1 - window.len();
+                                    window.extend(tokens.by_ref().take(remaining));
+                                    if window.is_empty() {
+                                        break;
+                                    }
+                                    let (end, advance) =
+                                        window_boundary(&window, input.text, max_subwords)?;
+                                    let chunk_sw = &window[..end];
+                                    let chunk_start = chunk_sw[0].byte_start;
+                                    let chunk_end = chunk_sw[end - 1].byte_end;
+                                    if input.text[chunk_start..chunk_end]
+                                        .contains(char::is_alphanumeric)
+                                    {
+                                        chunks.push(chunk_sw.to_vec());
+                                    }
+                                    window.drain(..advance);
+                                }
+                            }
+                            let mut slots = Vec::with_capacity(chunks.len());
+                            let mut local_dedup: HashMap<[u8; 32], usize> = HashMap::new();
+                            let mut misses: Vec<LocalMiss> = Vec::new();
+                            for (ci, chunk_sw) in chunks.iter().enumerate() {
+                                let key = cache.key_for(chunk_sw);
+                                if let Some(hit) = cache.get(&key) {
+                                    slots.push(PrepSlot::Cached(hit));
+                                    continue;
+                                }
+                                if let Some(&mi) = local_dedup.get(&key) {
+                                    slots.push(PrepSlot::Miss(mi));
+                                } else {
+                                    let mut ids_vec = Vec::with_capacity(chunk_sw.len() + 2);
+                                    ids_vec.push(loaded.tokenizer.cls_id());
+                                    ids_vec.extend(chunk_sw.iter().map(|sw| sw.id));
+                                    ids_vec.push(loaded.tokenizer.sep_id());
+                                    let mi = misses.len();
+                                    local_dedup.insert(key, mi);
+                                    misses.push(LocalMiss {
+                                        chunk_idx: ci,
+                                        key,
+                                        ids: Zeroizing::new(ids_vec),
+                                    });
+                                    slots.push(PrepSlot::Miss(mi));
+                                }
+                            }
+                            Ok(Some(FilePrep {
+                                code_ctx,
+                                chunks,
+                                slots,
+                                misses,
+                            }))
+                        })();
+                        if res.is_err() {
+                            prep_err.fetch_min(fi, Ordering::Relaxed);
+                        }
+                        local.push((fi, res));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        vec![(0, Err(failed("worker panic during Stage 2 preparation")))]
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
 
         let mut preps: Vec<Option<FilePrep>> = (0..inputs.len()).map(|_| None).collect();
         let mut prep_ordered: Vec<Option<Result<Option<FilePrep>, DetectorError>>> =
@@ -637,8 +637,6 @@ impl Stage2NerDetector {
         for (mut k, _) in wave_map.drain() {
             k.zeroize();
         }
-        let tp1 = std::time::Instant::now();
-
         // Phase 3: Parallel batched neural inference over unique wave misses.
         let mut global_results: Vec<CachedWindowPreds> =
             vec![CachedWindowPreds::AllOutside; global_misses.len()];
@@ -659,36 +657,43 @@ impl Stage2NerDetector {
                     std::thread::scope(|scope| {
                         let mut handles = Vec::with_capacity(batch_workers);
                         for _ in 0..batch_workers {
-                            handles.push(scope.spawn(|| -> Result<Vec<(usize, CachedWindowPreds)>, DetectorError> {
-                                let mut local_res = Vec::new();
-                                loop {
-                                    let bi = next_batch.fetch_add(1, Ordering::Relaxed);
-                                    if bi >= batch_ranges.len() {
-                                        break;
+                            handles.push(scope.spawn(
+                                || -> Result<Vec<(usize, CachedWindowPreds)>, DetectorError> {
+                                    let mut local_res = Vec::new();
+                                    loop {
+                                        let bi = next_batch.fetch_add(1, Ordering::Relaxed);
+                                        if bi >= batch_ranges.len() {
+                                            break;
+                                        }
+                                        let (bs, be) = batch_ranges[batch_ranges.len() - 1 - bi];
+                                        let group = &order[bs..be];
+                                        let seq_refs: Vec<&[i64]> = group
+                                            .iter()
+                                            .map(|&g| global_misses[g].ids.as_slice())
+                                            .collect();
+                                        let batch_logits = bm.infer_batch_inner(&seq_refs)?;
+                                        if batch_logits.len() != group.len() {
+                                            return Err(failed("incomplete NER inference batch"));
+                                        }
+                                        for (&g, logits) in group.iter().zip(batch_logits) {
+                                            let logits = Zeroizing::new(logits);
+                                            let gm = &global_misses[g];
+                                            let Some(prep) = preps[gm.file_idx].as_ref() else {
+                                                return Err(failed(
+                                                    "missing prepared file for wave chunk",
+                                                ));
+                                            };
+                                            let compact = loaded.compact_word_predictions_inner(
+                                                &prep.chunks[gm.chunk_idx],
+                                                &logits,
+                                            );
+                                            cache.insert(gm.key, compact.clone());
+                                            local_res.push((g, compact));
+                                        }
                                     }
-                                    let (bs, be) = batch_ranges[bi];
-                                    let group = &order[bs..be];
-                                    let seq_refs: Vec<&[i64]> = group
-                                        .iter()
-                                        .map(|&g| global_misses[g].ids.as_slice())
-                                        .collect();
-                                    let batch_logits = bm.infer_batch_inner(&seq_refs)?;
-                                    for (&g, logits) in group.iter().zip(batch_logits.into_iter()) {
-                                        let logits = Zeroizing::new(logits);
-                                        let gm = &global_misses[g];
-                                        let Some(prep) = preps[gm.file_idx].as_ref() else {
-                                            return Err(failed("missing prepared file for wave chunk"));
-                                        };
-                                        let compact = loaded.compact_word_predictions_inner(
-                                            &prep.chunks[gm.chunk_idx],
-                                            &logits,
-                                        );
-                                        cache.insert(gm.key, compact.clone());
-                                        local_res.push((g, compact));
-                                    }
-                                }
-                                Ok(local_res)
-                            }));
+                                    Ok(local_res)
+                                },
+                            ));
                         }
                         handles
                             .into_iter()
@@ -720,91 +725,74 @@ impl Stage2NerDetector {
             }
         }
 
-        let tp2 = std::time::Instant::now();
         // Phase 4: Parallel entity decoding, structured value recovery, validation, and overlap resolution.
         let dec_idx = AtomicUsize::new(0);
         let dec_err = AtomicUsize::new(usize::MAX);
-        let dec_batches: Vec<Vec<(usize, Result<Vec<Finding>, DetectorError>)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    handles.push(scope.spawn(|| {
-                        let mut local = Vec::new();
-                        let mut scratch = native::Scratch::default();
-                        loop {
-                            let fi = dec_idx.fetch_add(1, Ordering::Relaxed);
-                            if fi >= inputs.len() || fi > dec_err.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let res = (|| -> Result<Vec<Finding>, DetectorError> {
-                                let Some(prep) = preps[fi].as_ref() else {
-                                    return Ok(Vec::new());
-                                };
-                                let input = &inputs[fi];
-                                let mut raw_findings = Vec::new();
-                                for (ci, slot) in prep.slots.iter().enumerate() {
-                                    let compact = match slot {
-                                        PrepSlot::Cached(c) => c,
-                                        PrepSlot::Miss(mi) => {
-                                            &global_results[local_to_global[fi][*mi]]
-                                        }
-                                    };
-                                    if let Some(word_preds) =
-                                        materialize_word_preds(&prep.chunks[ci], compact)
-                                    {
-                                        let chunk_findings = decode_chunk_entities(
-                                            input.text,
-                                            word_preds,
-                                            &prep.code_ctx,
-                                            &self.config,
-                                            &self.tech_allowlist_lower,
-                                        )?;
-                                        raw_findings.extend(chunk_findings);
-                                    }
-                                }
-                                values::recover(
-                                    self,
-                                    loaded,
-                                    input.text,
-                                    &prep.code_ctx,
-                                    &mut raw_findings,
-                                    &mut scratch,
-                                    Some(cache),
-                                    &|| Ok(()),
-                                )?;
-                                validate_findings(self, input, &raw_findings)?;
-                                super::resolve_overlaps(raw_findings)
-                            })();
-                            if res.is_err() {
-                                dec_err.fetch_min(fi, Ordering::Relaxed);
-                            }
-                            local.push((fi, res));
+        let dec_batches: WorkerResults<Vec<Finding>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    let mut scratch = native::Scratch::default();
+                    while let Some(&fi) = schedule.get(dec_idx.fetch_add(1, Ordering::Relaxed)) {
+                        if fi > dec_err.load(Ordering::Relaxed) {
+                            continue;
                         }
-                        local
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            vec![(0, Err(failed("worker panic during Stage 2 decoding")))]
-                        })
+                        let res = (|| -> Result<Vec<Finding>, DetectorError> {
+                            let Some(prep) = preps[fi].as_ref() else {
+                                return Ok(Vec::new());
+                            };
+                            let input = &inputs[fi];
+                            let mut raw_findings = Vec::new();
+                            for (ci, slot) in prep.slots.iter().enumerate() {
+                                let compact = match slot {
+                                    PrepSlot::Cached(c) => c,
+                                    PrepSlot::Miss(mi) => &global_results[local_to_global[fi][*mi]],
+                                };
+                                if let Some(word_preds) =
+                                    materialize_word_preds(&prep.chunks[ci], compact)?
+                                {
+                                    let chunk_findings = decode_chunk_entities(
+                                        input.text,
+                                        word_preds,
+                                        &prep.code_ctx,
+                                        &self.config,
+                                        &self.tech_allowlist_lower,
+                                    )?;
+                                    raw_findings.extend(chunk_findings);
+                                }
+                            }
+                            values::recover(
+                                self,
+                                loaded,
+                                input.text,
+                                &prep.code_ctx,
+                                &mut raw_findings,
+                                &mut scratch,
+                                Some(cache),
+                                &|| Ok(()),
+                            )?;
+                            validate_findings(self, input, &raw_findings)?;
+                            super::resolve_overlaps(raw_findings)
+                        })();
+                        if res.is_err() {
+                            dec_err.fetch_min(fi, Ordering::Relaxed);
+                        }
+                        local.push((fi, res));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        vec![(0, Err(failed("worker panic during Stage 2 decoding")))]
                     })
-                    .collect()
-            });
+                })
+                .collect()
+        });
 
-        if prof {
-            let tp3 = std::time::Instant::now();
-            eprintln!(
-                "[PROF-S2] files={} misses={} uniq_toks={} | p1+p2={:.2}ms p3_infer={:.2}ms p4_dec+rec={:.2}ms",
-                inputs.len(),
-                global_misses.len(),
-                total_tokens,
-                (tp1 - tp0).as_secs_f64() * 1e3,
-                (tp2 - tp1).as_secs_f64() * 1e3,
-                (tp3 - tp2).as_secs_f64() * 1e3,
-            );
-        }
         let mut ordered: Vec<Option<Result<Vec<Finding>, DetectorError>>> =
             (0..inputs.len()).map(|_| None).collect();
         for batch in dec_batches {
@@ -884,13 +872,13 @@ impl Stage2NerDetector {
                 }
 
                 let mut slots: Vec<ChunkSlot> = Vec::with_capacity(chunks.len());
-                let mut local_dedup: HashMap<Vec<i64>, usize> = HashMap::new();
-                let mut miss_chunks: Vec<(usize, Zeroizing<Vec<i64>>, Option<[u8; 32]>)> =
-                    Vec::new();
+                let mut local_dedup = HashMap::new();
+                let mut miss_chunks: Vec<WindowMiss> = Vec::new();
 
                 for (ci, chunk_sw) in chunks.iter().enumerate() {
-                    let cache_key = scan_cache.map(|c| c.key_for(chunk_sw));
-                    if let (Some(cache), Some(key)) = (scan_cache, cache_key) {
+                    let key = window_key(scan_cache.map_or(&[], |c| &c.salt[..]), chunk_sw);
+                    let cache_key = scan_cache.map(|_| key);
+                    if let Some(cache) = scan_cache {
                         if let Some(hit) = cache.get(&key) {
                             slots.push(ChunkSlot::Cached(hit));
                             continue;
@@ -901,11 +889,11 @@ impl Stage2NerDetector {
                     ids_vec.extend(chunk_sw.iter().map(|sw| sw.id));
                     ids_vec.push(loaded.tokenizer.sep_id());
 
-                    if let Some(&uidx) = local_dedup.get(&ids_vec) {
+                    if let Some(&uidx) = local_dedup.get(&key) {
                         slots.push(ChunkSlot::Unique(uidx));
                     } else {
                         let uidx = miss_chunks.len();
-                        local_dedup.insert(ids_vec.clone(), uidx);
+                        local_dedup.insert(key, uidx);
                         miss_chunks.push((ci, Zeroizing::new(ids_vec), cache_key));
                         slots.push(ChunkSlot::Unique(uidx));
                     }
@@ -942,13 +930,15 @@ impl Stage2NerDetector {
                                 #[cfg(test)]
                                 MODEL_CALLS.set(MODEL_CALLS.get() + group.len());
                                 let batch_logits = bm.infer_batch(&seq_refs)?;
-                                for (&u, logits) in group.iter().zip(batch_logits.into_iter()) {
+                                if batch_logits.len() != group.len() {
+                                    return Err(failed("incomplete NER inference batch"));
+                                }
+                                for (&u, logits) in group.iter().zip(batch_logits) {
                                     let logits = Zeroizing::new(logits);
                                     let ci = miss_chunks[u].0;
                                     let compact =
                                         loaded.compact_word_predictions(&chunks[ci], &logits);
-                                    if let (Some(cache), Some(key)) =
-                                        (scan_cache, miss_chunks[u].2)
+                                    if let (Some(cache), Some(key)) = (scan_cache, miss_chunks[u].2)
                                     {
                                         cache.insert(key, compact.clone());
                                     }
@@ -977,7 +967,7 @@ impl Stage2NerDetector {
                         ChunkSlot::Cached(c) => c,
                         ChunkSlot::Unique(u) => unique_results[u].clone(),
                     };
-                    if let Some(word_preds) = materialize_word_preds(&chunks[ci], &compact) {
+                    if let Some(word_preds) = materialize_word_preds(&chunks[ci], &compact)? {
                         let chunk_findings = decode_chunk_entities(
                             input.text,
                             word_preds,
@@ -1405,6 +1395,22 @@ impl Default for ScanNerCache {
     }
 }
 
+// A compact prediction is per word. Equal token IDs alone are insufficient
+// when the tokenizer grouped the pieces into different words.
+fn window_key(salt: &[u8], chunk_sw: &[SubwordToken]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update((chunk_sw.len() as u32).to_le_bytes());
+    let mut prev_word_idx = usize::MAX;
+    for sw in chunk_sw {
+        hasher.update((sw.id as u32).to_le_bytes());
+        let same_word = u8::from(sw.word_idx == prev_word_idx);
+        hasher.update([same_word]);
+        prev_word_idx = sw.word_idx;
+    }
+    hasher.finalize().into()
+}
+
 impl ScanNerCache {
     /// Creates a fresh ephemeral cache with a unique per-scan salt.
     pub fn new() -> Self {
@@ -1421,17 +1427,7 @@ impl ScanNerCache {
     }
 
     fn key_for(&self, chunk_sw: &[SubwordToken]) -> [u8; 32] {
-        let mut hasher = Sha256::new();
-        hasher.update(self.salt);
-        hasher.update((chunk_sw.len() as u32).to_le_bytes());
-        let mut prev_word_idx = usize::MAX;
-        for sw in chunk_sw {
-            hasher.update((sw.id as u32).to_le_bytes());
-            let same_word = u8::from(sw.word_idx == prev_word_idx);
-            hasher.update([same_word]);
-            prev_word_idx = sw.word_idx;
-        }
-        hasher.finalize().into()
+        window_key(&self.salt, chunk_sw)
     }
 
     fn get(&self, key: &[u8; 32]) -> Option<CachedWindowPreds> {
@@ -1466,9 +1462,9 @@ impl Drop for ScanNerCache {
 fn materialize_word_preds(
     chunk_sw: &[SubwordToken],
     compact: &CachedWindowPreds,
-) -> Option<Vec<WordPred>> {
+) -> Result<Option<Vec<WordPred>>, DetectorError> {
     let CachedWindowPreds::Words(entries) = compact else {
-        return None;
+        return Ok(None);
     };
     let mut out = Vec::with_capacity(entries.len());
     let mut i = 0usize;
@@ -1491,7 +1487,10 @@ fn materialize_word_preds(
         });
         wi += 1;
     }
-    Some(out)
+    if i != chunk_sw.len() || wi != entries.len() {
+        return Err(failed("inconsistent cached NER word count"));
+    }
+    Ok(Some(out))
 }
 
 impl LoadedModel {
@@ -1509,7 +1508,7 @@ impl LoadedModel {
         };
         if let (Some(cache), Some(key)) = (scan_cache, cache_key) {
             if let Some(hit) = cache.get(&key) {
-                return Ok(materialize_word_preds(chunk_sw, &hit)
+                return Ok(materialize_word_preds(chunk_sw, &hit)?
                     .unwrap_or_else(|| all_outside_word_preds(chunk_sw)));
             }
         }
@@ -2227,5 +2226,69 @@ mod tests {
         )
         .unwrap();
         assert!(result.is_none());
+    }
+}
+
+#[cfg(test)]
+mod scan_regression {
+    use super::*;
+    use localshield_core::{ContentHint, Gate};
+
+    #[test]
+    fn incomplete_prediction_cache_blocks_the_wave() {
+        let detector = Stage2NerDetector::bundled().unwrap();
+        let cache = ScanNerCache::new();
+        let text = "Hannah Bergmann";
+        let input = ScanInput::new(text, Gate::RagChunk).with_hint(ContentHint::Prose);
+        let tokens: Vec<_> = detector
+            .model
+            .as_ref()
+            .unwrap()
+            .tokenizer
+            .pieces_range(text, 0, text.len(), detector.config.max_seq_len - 2)
+            .collect();
+        cache.insert(
+            cache.key_for(&tokens),
+            CachedWindowPreds::Words(Arc::from([CompactWordPred {
+                label: BioLabel::Outside,
+                prob: 1.0,
+                entity_prob: 0.0,
+            }])),
+        );
+        assert!(
+            detector
+                .detect_batch_with_scan_cache(&[input], &cache, 1)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn prose_list_preserves_context_after_comma() {
+        let text = concat!(
+            "  nur als ganzer Zeichenkettenwert von der IP-Erkennung ausgenommen.\n",
+            "  Ein Port, ein Netzpräfix oder ein Wert in einer Liste fällt nicht darunter.\n",
+        );
+        let at = text.find("Ein Port,").unwrap();
+        let input = ScanInput::new(text, Gate::RagChunk).with_hint(ContentHint::Prose);
+        let detector = Stage2NerDetector::bundled().unwrap();
+        assert!(
+            !detector
+                .detect(&input)
+                .unwrap()
+                .iter()
+                .any(|f| f.span.start() == at)
+        );
+    }
+
+    #[test]
+    fn escaped_invoice_keeps_addressee_after_postal_address() {
+        let text = include_str!("../../../../testdata/dach-corpus/business_docs.json");
+        let at = text.find("Herrn Lukas Lindner").unwrap() + "Herrn ".len();
+        let input = ScanInput::new(text, Gate::RagChunk).with_hint(ContentHint::Structured);
+        let detector = Stage2NerDetector::bundled().unwrap();
+        let found = detector.detect(&input).unwrap();
+        assert!(found.iter().any(|f| f.entity_type == EntityType::Person
+            && f.span.start() == at
+            && f.span.end() == at + "Lukas Lindner".len()));
     }
 }

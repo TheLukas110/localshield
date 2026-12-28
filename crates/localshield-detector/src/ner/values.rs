@@ -391,7 +391,7 @@ fn form(value: &str, contact: bool, explicit: bool, address: bool) -> Option<For
         return None;
     }
     let words = &words_buf[..word_len];
-    if has_legal_company_suffix(&words) {
+    if has_legal_company_suffix(words) {
         let suffix_len = if words.len() >= 3
             && matches!(
                 words[words.len() - 2..],
@@ -409,13 +409,13 @@ fn form(value: &str, contact: bool, explicit: bool, address: bool) -> Option<For
             return Some(Form::Field(EntityType::Organization));
         }
     }
-    if address_shape(value, &words, address) {
+    if address_shape(value, words, address) {
         return Some(Form::Field(EntityType::Location));
     }
     if explicit && (comma_inverted_name(value) || lowercase_contact_name(value)) {
         return Some(Form::Field(EntityType::Person));
     }
-    if !name_words(&words) {
+    if !name_words(words) {
         return None;
     }
     if contact || matches!(words[0], "Dr." | "Prof.") {
@@ -1050,9 +1050,7 @@ pub(super) fn csv_contact_header(line: &str) -> Option<(char, Vec<bool>)> {
     if bytes.is_empty() || matches!(bytes[0], b' ' | b'\t') {
         return None;
     }
-    if memchr::memchr3(b',', b';', b'\t', bytes).is_none() {
-        return None;
-    }
+    memchr::memchr3(b',', b';', b'\t', bytes)?;
     for delim in [',', ';', '\t'] {
         if memchr::memchr(delim as u8, bytes).is_none() {
             continue;
@@ -1179,7 +1177,7 @@ fn recover_structured_contacts(
                 .ok()
         })
         .as_ref()
-        .map_or(true, |ac| ac.is_match(text));
+        .is_none_or(|ac| ac.is_match(text));
     if has_insert && memchr::memchr(b'(', text.as_bytes()).is_some() {
         for pos in memchr::memchr_iter(b'(', text.as_bytes()) {
             let start = (pos.saturating_sub(256)..=pos)
@@ -1558,7 +1556,8 @@ fn prose_cue_matcher() -> Option<&'static AhoCorasick> {
     static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
     AC.get_or_init(|| {
         // Include both `ß` and `ẞ` variants for German case-insensitivity alongside ASCII CI.
-        let mut patterns: Vec<&str> = Vec::with_capacity(CI_PROSE_CUES.len() + CASE_PROSE_SALUTATIONS.len() + 1);
+        let mut patterns: Vec<&str> =
+            Vec::with_capacity(CI_PROSE_CUES.len() + CASE_PROSE_SALUTATIONS.len() + 1);
         patterns.extend_from_slice(CI_PROSE_CUES);
         patterns.push("ich heiẞe");
         patterns.extend_from_slice(CASE_PROSE_SALUTATIONS);

@@ -299,11 +299,12 @@ impl WordPieceTokenizer {
                 .iter()
                 .map(|(tok, &id)| (tok.as_bytes(), i64::from(id))),
         );
-        let cont_trie = ByteTrie::from_entries(parsed.model.vocab.iter().filter_map(|(tok, &id)| {
-            tok.strip_prefix(prefix)
-                .filter(|piece| !piece.is_empty())
-                .map(|piece| (piece.as_bytes(), i64::from(id)))
-        }));
+        let cont_trie =
+            ByteTrie::from_entries(parsed.model.vocab.iter().filter_map(|(tok, &id)| {
+                tok.strip_prefix(prefix)
+                    .filter(|piece| !piece.is_empty())
+                    .map(|piece| (piece.as_bytes(), i64::from(id)))
+            }));
 
         Ok(Self {
             init_trie,

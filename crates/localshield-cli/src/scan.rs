@@ -309,17 +309,13 @@ fn finish_file_outcome(
 
 fn read_and_stage1_one(
     file_path: &Path,
+    hint_len: usize,
     display: &str,
     opts: &ScanOptions,
     detectors: &[Arc<dyn Detector>],
 ) -> Result<Stage1Outcome, String> {
     let file = fs::File::open(file_path)
         .map_err(|e| format!("failed to open `{display}`: {}", e.kind()))?;
-    let hint_len = file
-        .metadata()
-        .ok()
-        .and_then(|m| usize::try_from(m.len()).ok())
-        .unwrap_or(0);
     let Some(input) = read_text(file, display, opts.max_file_bytes, hint_len)? else {
         return Ok(Stage1Outcome::SkippedBinary(display.to_owned()));
     };
@@ -459,17 +455,32 @@ fn apply_outcome(
     Ok(())
 }
 
+// Schedule larger files first to keep the last worker from dominating a
+// wave. Sizes are hints only. read_text enforces the limit on the actual bytes.
+fn schedule_wave(targets: &[(PathBuf, String)]) -> Vec<(usize, usize)> {
+    const WAVE_BYTES: u64 = 4 * 1024 * 1024;
+    let mut budget = WAVE_BYTES;
+    let mut schedule = Vec::with_capacity(targets.len().min(NER_WAVE_SIZE));
+    for (index, (path, _)) in targets.iter().take(NER_WAVE_SIZE).enumerate() {
+        let size = path.symlink_metadata().map_or(WAVE_BYTES, |m| m.len());
+        if size > budget && index != 0 {
+            break;
+        }
+        schedule.push((index, usize::try_from(size).unwrap_or(0)));
+        budget = budget.saturating_sub(size);
+    }
+    schedule.sort_unstable_by_key(|&(_, size)| std::cmp::Reverse(size));
+    schedule
+}
+
 /// Runs the dry-run scan and returns a plaintext-free [`ScanReport`].
 pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
-    let prof = std::env::var_os("LS_PROF").is_some();
-    let t_all = Instant::now();
     let stdin = opts.path == Path::new("-");
     let targets = if stdin {
         vec![opts.path.clone()]
     } else {
         collect_targets(&opts.path)?
     };
-    let t_collect = t_all.elapsed();
     let target = if stdin { Path::new(".") } else { &opts.path }
         .canonicalize()
         .map_err(|_| "cannot resolve scan target")?;
@@ -493,15 +504,6 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         })
         .collect::<Result<Vec<_>, String>>()?;
     let (detectors, ner, policy) = loaded.detectors_for_scan();
-    let t_setup = t_all.elapsed();
-    if prof {
-        eprintln!(
-            "[PROF] collect={:.2}ms setup+load_ner={:.2}ms targets={}",
-            t_collect.as_secs_f64() * 1e3,
-            (t_setup - t_collect).as_secs_f64() * 1e3,
-            targets.len()
-        );
-    }
     let ner_cache = (ner.is_some() && targets.len() > 1).then(ScanNerCache::new);
     let audit = match &opts.audit_log {
         Some(path) => {
@@ -560,12 +562,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
         // Wave-batched parallel scan: pools Stage 2 NER windows across bounded file waves
         // to eliminate cross-thread duplicate work and fill SIMD batches cleanly.
         let mut prewarmed = false;
-        let mut tot_s1 = 0.0f64;
-        let mut tot_s2 = 0.0f64;
-        let mut tot_fin = 0.0f64;
-        for wave in targets.chunks(NER_WAVE_SIZE) {
-            let tw0 = Instant::now();
-            let wave_len = wave.len();
+        let mut remaining = targets.as_slice();
+        while !remaining.is_empty() {
+            let schedule = schedule_wave(remaining);
+            let wave_len = schedule.len();
+            let (wave, rest) = remaining.split_at(wave_len);
+            remaining = rest;
             let wave_workers = workers.min(wave_len);
             let next_idx = AtomicUsize::new(0);
             let first_err_idx = AtomicUsize::new(usize::MAX);
@@ -573,18 +575,21 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
             prewarmed = true;
 
             let (per_thread, prewarm_res) = std::thread::scope(|scope| {
-                let prewarm_handle = do_prewarm.then(|| scope.spawn(|| stage2.prewarm_scan_backend()));
+                let prewarm_handle =
+                    do_prewarm.then(|| scope.spawn(|| stage2.prewarm_scan_backend()));
                 let mut handles = Vec::with_capacity(wave_workers);
                 for _ in 0..wave_workers {
                     handles.push(scope.spawn(|| {
                         let mut local = Vec::new();
-                        loop {
-                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                            if idx >= wave_len || idx > first_err_idx.load(Ordering::Relaxed) {
-                                break;
+                        while let Some(&(idx, size)) =
+                            schedule.get(next_idx.fetch_add(1, Ordering::Relaxed))
+                        {
+                            if idx > first_err_idx.load(Ordering::Relaxed) {
+                                continue;
                             }
                             let (file_path, display) = &wave[idx];
-                            let res = read_and_stage1_one(file_path, display, opts, &detectors);
+                            let res =
+                                read_and_stage1_one(file_path, size, display, opts, &detectors);
                             if res.is_err() {
                                 first_err_idx.fetch_min(idx, Ordering::Relaxed);
                             }
@@ -609,17 +614,12 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     Some(h) => h
                         .join()
                         .map_err(|_| "fail-closed worker panic during NER prewarm".to_owned())
-                        .and_then(|r| {
-                            r.map_err(|e| format!("fail-closed NER backend error: {e}"))
-                        }),
+                        .and_then(|r| r.map_err(|e| format!("fail-closed NER backend error: {e}"))),
                     None => Ok(()),
                 };
                 (out, prewarm_res)
             });
             prewarm_res?;
-            let tw1 = Instant::now();
-            tot_s1 += (tw1 - tw0).as_secs_f64();
-
             let mut ordered: Vec<Option<Result<Stage1Outcome, String>>> =
                 (0..wave_len).map(|_| None).collect();
             for batch in per_thread {
@@ -650,16 +650,13 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 }
             }
 
-            let mut ready_indices: Vec<usize> = Vec::with_capacity(prefix_items.len());
             let mut scan_inputs: Vec<ScanInput<'_>> = Vec::with_capacity(prefix_items.len());
-            for (i, item) in prefix_items.iter().enumerate() {
+            for item in &prefix_items {
                 if let Stage1Outcome::Ready(f) = item {
-                    ready_indices.push(i);
                     scan_inputs.push(ScanInput::new(f.text.expose(), f.gate).with_hint(f.hint));
                 }
             }
 
-            let tw2 = Instant::now();
             let ner_results = if scan_inputs.is_empty() {
                 Vec::new()
             } else {
@@ -673,21 +670,18 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                 })
                 .map_err(|e| format!("fail-closed detector error during wave scan: {e}"))?
             };
-            let tw3 = Instant::now();
-            tot_s2 += (tw3 - tw2).as_secs_f64();
-
+            if ner_results.len() != scan_inputs.len() {
+                return Err("fail-closed incomplete Stage 2 batch".into());
+            }
             let mut ner_iter = ner_results.into_iter();
-            let mut ready_cursor = 0usize;
-            for (i, item) in prefix_items.into_iter().enumerate() {
+            for item in prefix_items {
                 let outcome = match item {
                     Stage1Outcome::SkippedBinary(display) => FileOutcome::SkippedBinary(display),
                     Stage1Outcome::Ready(mut f) => {
-                        if ready_indices.get(ready_cursor) == Some(&i) {
-                            ready_cursor += 1;
-                            if let Some(ner_found) = ner_iter.next() {
-                                f.stage1_findings.extend(ner_found);
-                            }
-                        }
+                        let detected = ner_iter
+                            .next()
+                            .ok_or("fail-closed missing Stage 2 result")?;
+                        f.stage1_findings.extend(detected);
                         finish_file_outcome(
                             &f.display,
                             f.text.expose(),
@@ -707,20 +701,9 @@ pub fn run_scan(opts: &ScanOptions) -> Result<ScanReport, String> {
                     &mut event_seq,
                 )?;
             }
-            tot_fin += tw3.elapsed().as_secs_f64();
-
             if let Some(err) = trailing_err {
                 return Err(err);
             }
-        }
-        if prof {
-            eprintln!(
-                "[PROF] waves: s1+io+prewarm={:.2}ms s2_wave={:.2}ms finish={:.2}ms total={:.2}ms",
-                tot_s1 * 1e3,
-                tot_s2 * 1e3,
-                tot_fin * 1e3,
-                t_all.elapsed().as_secs_f64() * 1e3
-            );
         }
     } else {
         let next_idx = AtomicUsize::new(0);

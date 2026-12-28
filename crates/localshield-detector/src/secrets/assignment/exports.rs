@@ -239,9 +239,7 @@ fn csv_header(line: &str) -> Option<(u8, Vec<Option<Key>>)> {
     if bytes.is_empty() || matches!(bytes[0], b' ' | b'\t') {
         return None;
     }
-    if memchr::memchr3(b',', b';', b'\t', bytes).is_none() {
-        return None;
-    }
+    memchr::memchr3(b',', b';', b'\t', bytes)?;
     for delim in *b",;\t" {
         if memchr::memchr(delim, bytes).is_none() {
             continue;
@@ -359,7 +357,7 @@ pub(super) fn scan(
                     .ok()
             })
             .as_ref()
-            .map_or(true, |ac| ac.is_match(text));
+            .is_none_or(|ac| ac.is_match(text));
     if may_have_csv_key {
         csv(scan, known)?;
     }
@@ -372,7 +370,7 @@ pub(super) fn scan(
                 .ok()
         })
         .as_ref()
-        .map_or(true, |ac| ac.is_match(text));
+        .is_none_or(|ac| ac.is_match(text));
     if !has_sql_export {
         return Ok(());
     }

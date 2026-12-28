@@ -127,7 +127,7 @@ pub(super) fn scan(
                 .ok()
         })
         .as_ref()
-        .map_or(true, |ac| ac.is_match(text));
+        .is_none_or(|ac| ac.is_match(text));
     if !has_clause {
         return Ok(());
     }

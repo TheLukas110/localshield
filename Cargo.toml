@@ -37,3 +37,12 @@ expect_used = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The 8 MiB HTTP test parses JSON and searches for patterns before
+# the NER deadline starts. Keep both steps within the client timeout
+# while retaining debug assertions and overflow checks in the workspace.
+[profile.test.package.serde_json]
+opt-level = 2
+
+[profile.test.package.aho-corasick]
+opt-level = 2

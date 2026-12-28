@@ -338,7 +338,7 @@ pub(super) fn scan(
                 .ok()
         })
         .as_ref()
-        .map_or(true, |ac| ac.is_match(text));
+        .is_none_or(|ac| ac.is_match(text));
     if has_bearer || memchr::memmem::find(bytes, b"ENV").is_some() {
         let mut start = 0;
         for line in text.split_inclusive('\n') {
@@ -813,7 +813,7 @@ fn config(
                 .ok()
         })
         .as_ref()
-        .map_or(true, |ac| ac.is_match(scan.text));
+        .is_none_or(|ac| ac.is_match(scan.text));
     if !has_config_cue {
         return Ok(HashSet::new());
     }
@@ -823,18 +823,14 @@ fn config(
     let mut continued_curl = false;
     let mut list = ArgumentList::default();
     for line in scan.text.lines() {
-        if list.indent.is_some()
-            || memchr::memchr(b':', line.as_bytes()).is_some()
-        {
+        if list.indent.is_some() || memchr::memchr(b':', line.as_bytes()).is_some() {
             if let Some((key, raw)) = list.item(scan.text, line)? {
                 literal(scan, key, raw, known)?;
             }
         }
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            if !continued_curl && !machine && variable.is_none() && !credentials {
-                continue;
-            }
+        if trimmed.is_empty() && !continued_curl && !machine && variable.is_none() && !credentials {
+            continue;
         }
         let line = if memchr::memchr(b':', trimmed.as_bytes()).is_some()
             || trimmed.starts_with("docker")

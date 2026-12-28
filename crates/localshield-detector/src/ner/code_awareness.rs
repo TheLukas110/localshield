@@ -107,10 +107,7 @@ impl CodeContext {
         strictest
     }
 
-    /// Returns `true` if any non-`CodeSyntax` byte span overlapping `[start, end)` can
-    /// possibly produce a valid Stage 2 NER finding under `is_valid_ner_candidate` (when
-    /// `code_awareness == true`). A `false` return is a mathematically sound proof that
-    /// every prediction in `[start, end)` would be rejected by post-filtering.
+    /// Checks non-syntax regions for structural cues before tokenization.
     pub(super) fn window_has_ner_candidate(&self, text: &str, start: usize, end: usize) -> bool {
         let idx = self.regions.partition_point(|r| r.end <= start);
         let mut span_start: Option<usize> = None;
@@ -150,12 +147,9 @@ impl CodeContext {
         span_start.is_some_and(|s| non_syntax_span_has_candidate(text, s, span_end))
     }
 
-    /// Collects compact, non-`CodeSyntax` byte slices centered on every structurally
-    /// eligible NER candidate anchor (plus generous neural context on each side).
-    ///
-    /// Guarantees that `CodeSyntax` regions and candidate-free prose spans are skipped
-    /// before tokenization and neural inference while preserving full Conv1D (`±7` subwords)
-    /// and label-prefix context around every potential `Person`, `Organization`, or `Location`.
+    /// Finds plausible name, company and address spans in prose and comments.
+    /// Keep adjacent words, field labels and extra context for escaped text.
+    /// Merging nearby spans saves repeated tokenization and model calls.
     pub(super) fn candidate_slices(
         &self,
         text: &str,
@@ -200,13 +194,7 @@ impl CodeContext {
             }
         }
         if let Some(s) = span_start {
-            collect_span_candidate_slices(
-                text,
-                s,
-                span_end,
-                tech_allowlist_lower,
-                &mut raw_slices,
-            );
+            collect_span_candidate_slices(text, s, span_end, tech_allowlist_lower, &mut raw_slices);
         }
         if raw_slices.len() <= 1 {
             return raw_slices;
@@ -425,7 +413,8 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
                 let cur_is_signoff = super::phrases::is_closing_signoff(line);
                 let promoted = is_csv_row
                     || ((has_colon || lb.len() >= 10) && super::values::data_line(line))
-                    || (memchr::memchr(b'<', lb).is_some() && super::values::xml_contact_line(line))
+                    || (memchr::memchr(b'<', lb).is_some()
+                        && super::values::xml_contact_line(line))
                     || super::values::prose_cue_line(line)
                     || cur_is_signoff
                     || (has_prev && prev_was_signoff)
@@ -1502,10 +1491,23 @@ fn expand_anchor(
     a_end: usize,
 ) -> (usize, usize) {
     const LEFT_LABEL_CTX_BYTES: usize = 32;
-    const LEFT_PROSE_CTX_BYTES: usize = 20;
-    const RIGHT_CTX_BYTES: usize = 24;
-
+    // Escaped line breaks expand to several punctuation tokens. Allow extra
+    // context on both sides so salutations in serialized documents survive.
     let bytes = full_text.as_bytes();
+    let before = &bytes[a_start.saturating_sub(24).max(span_start)..a_start];
+    let after = &bytes[a_end..(a_end + 24).min(span_end)];
+    let escaped = before.contains(&b'\\') || after.contains(&b'\\');
+    let left_context = if escaped { 20 } else { 4 };
+    // A comma can separate surnames, ordinary list items or a postal address.
+    // Include the next word to let the model disambiguate these cases.
+    let right_context = if escaped {
+        24
+    } else if bytes[a_end - 1] == b',' || after.first() == Some(&b',') {
+        8
+    } else {
+        4
+    };
+
     let label_probe_start = a_start.saturating_sub(36).max(span_start);
     let raw_colon = memchr::memrchr(b':', &bytes[label_probe_start..a_start])
         .map(|rel| label_probe_start + rel);
@@ -1554,13 +1556,13 @@ fn expand_anchor(
         while key_start > span_start && !full_text.is_char_boundary(key_start) {
             key_start -= 1;
         }
-        key_start.min(a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start))
+        key_start.min(a_start.saturating_sub(left_context).max(span_start))
     } else if has_sal_or_addr {
         a_start.saturating_sub(LEFT_LABEL_CTX_BYTES).max(span_start)
     } else if let Some(nc_floor) = numeric_colon_floor {
-        nc_floor.max(a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start))
+        nc_floor.max(a_start.saturating_sub(left_context).max(span_start))
     } else {
-        a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start)
+        a_start.saturating_sub(left_context).max(span_start)
     };
 
     let mut left_floor: Option<usize> = numeric_colon_floor.filter(|_| !has_sal_or_addr);
@@ -1583,23 +1585,19 @@ fn expand_anchor(
     let s_start = if let Some(floor) = left_floor {
         floor
     } else {
-        let line_floor = memchr::memrchr(b'\n', &bytes[span_start..left_limit])
-            .map_or(span_start, |r| span_start + r + 1);
         let walk = if colon_pos.is_some() || has_sal_or_addr {
             16
         } else {
             8
         };
-        snap_left_word_boundary(full_text, line_floor, left_limit, walk)
+        snap_left_word_boundary(full_text, span_start, left_limit, walk)
     };
 
-    let right_limit = a_end.saturating_add(RIGHT_CTX_BYTES).min(span_end);
+    let right_limit = a_end.saturating_add(right_context).min(span_end);
     let s_end = if let Some(rel_nl) = memchr::memchr(b'\n', &bytes[a_end..right_limit]) {
         a_end + rel_nl
     } else {
-        let line_ceil = memchr::memchr(b'\n', &bytes[right_limit..span_end])
-            .map_or(span_end, |r| right_limit + r);
-        snap_right_word_boundary(full_text, a_end, line_ceil, right_limit, 8)
+        snap_right_word_boundary(full_text, a_end, span_end, right_limit, 8)
     };
 
     (s_start.min(a_start), s_end.max(a_end))
@@ -1609,7 +1607,20 @@ fn expand_anchor(
 fn is_hard_run_sep(c: char) -> bool {
     matches!(
         c,
-        ',' | '!' | '?' | '—' | '–' | '…' | '*' | '`' | '“' | '”' | '„' | '«' | '»' | '•' | '·'
+        ',' | '!'
+            | '?'
+            | '—'
+            | '–'
+            | '…'
+            | '*'
+            | '`'
+            | '“'
+            | '”'
+            | '„'
+            | '«'
+            | '»'
+            | '•'
+            | '·'
     )
 }
 
@@ -1665,6 +1676,28 @@ struct AnchorWord<'a> {
     is_house_or_plz: bool,
 }
 
+// After splitting fields at colons, an ISO time can leave a token such
+// as "05Z" next to a capitalized log level. Only reject the seconds
+// fragment itself. Keep scanning the rest of the line for all anchors.
+fn utc_seconds(prefix: &[u8], word: &[u8]) -> bool {
+    if !matches!(word, [b'0'..=b'5', b'0'..=b'9', b'Z']) {
+        return false;
+    }
+    matches!(
+        prefix,
+        [
+            ..,
+            b'T',
+            b'0'..=b'2',
+            b'0'..=b'9',
+            b':',
+            b'0'..=b'5',
+            b'0'..=b'9',
+            b':'
+        ]
+    )
+}
+
 fn collect_span_candidate_slices(
     full_text: &str,
     span_start: usize,
@@ -1676,20 +1709,23 @@ fn collect_span_candidate_slices(
     if slice.len() < 3 {
         return;
     }
-    let short_span = slice.len() <= 128;
+    let short_span = slice.len() <= 32;
     let mut words: Vec<AnchorWord<'_>> = Vec::with_capacity(32);
 
     let emit = |a_start: usize, a_end: usize, out: &mut Vec<(usize, usize)>| {
         if short_span {
             out.push((span_start, span_end));
         } else {
-            out.push(expand_anchor(full_text, span_start, span_end, a_start, a_end));
+            out.push(expand_anchor(
+                full_text, span_start, span_end, a_start, a_end,
+            ));
         }
     };
 
     let mut part_off = span_start;
-    for part in slice.split(['(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '='])
-    {
+    for part in slice.split([
+        '(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '=',
+    ]) {
         let p_start = part_off;
         let p_end = p_start + part.len();
         part_off = p_end + 1;
@@ -1713,7 +1749,7 @@ fn collect_span_candidate_slices(
                 .any(|b| b.is_ascii_alphabetic() || b >= 0x80)
         {
             let line_end = first_non_ws
-                + memchr::memchr(b'\n', full_text[first_non_ws..p_end].as_bytes())
+                + memchr::memchr(b'\n', &full_text.as_bytes()[first_non_ws..p_end])
                     .unwrap_or(p_end - first_non_ws);
             if line_end > first_non_ws {
                 emit(first_non_ws, line_end, out);
@@ -1742,7 +1778,7 @@ fn collect_span_candidate_slices(
         let mut pos = 0usize;
         let p_bytes = part.as_bytes();
         let p_len = p_bytes.len();
-        let mut prev_end = 0usize;
+
         while pos < p_len {
             let mut nl_count = 0u32;
             while pos < p_len {
@@ -1792,8 +1828,7 @@ fn collect_span_candidate_slices(
                 }
             }
             let w_rel_end = pos;
-            let _ = prev_end;
-            prev_end = w_rel_end;
+
             let raw = &part[w_rel_start..w_rel_end];
             let rbytes = raw.as_bytes();
             let first_b = rbytes[0];
@@ -1848,10 +1883,8 @@ fn collect_span_candidate_slices(
             } else {
                 starts_with_uppercase(w_no_dot)
             };
-            let is_upper = starts_upper
-                && !wb
-                    .iter()
-                    .any(|&b| matches!(b, b'_' | b'\\' | b'$' | b'@'));
+            let is_upper =
+                starts_upper && !wb.iter().any(|&b| matches!(b, b'_' | b'\\' | b'$' | b'@'));
             let is_upper_loc = is_upper
                 && (w_no_dot.len() >= 3
                     && w_no_dot.chars().filter(|c| c.is_alphabetic()).count() >= 3
@@ -1868,12 +1901,16 @@ fn collect_span_candidate_slices(
             let is_legal = !w.is_empty()
                 && (is_legal_suffix_token(w)
                     || (!w_no_dot.is_empty() && is_legal_suffix_token(w_no_dot)));
-            let maybe_digit = !wb.is_empty() && (wb[0].is_ascii_digit() || wb.len() >= 6 && wb[1] == b'-' || wb.len() >= 7 && wb[2] == b'-');
+            let maybe_digit = !wb.is_empty()
+                && (wb[0].is_ascii_digit()
+                    || wb.len() >= 6 && wb[1] == b'-'
+                    || wb.len() >= 7 && wb[2] == b'-');
             let is_postcode = maybe_digit && is_postcode_token(w_no_dot);
             let is_house_or_plz = is_postcode
                 || (maybe_digit
                     && wb[0].is_ascii_digit()
-                    && (house_number(w_no_dot) || house_designator(w_no_dot)));
+                    && (house_number(w_no_dot) || house_designator(w_no_dot))
+                    && !utc_seconds(&full_text.as_bytes()[..p_start + w_rel_start], wb));
 
             words.push(AnchorWord {
                 start: p_start + w_rel_start,
@@ -1955,7 +1992,8 @@ fn collect_span_candidate_slices(
                     run_has_non_tech = None;
                     particle_run = 0;
                 }
-            } else if run_start_idx.is_some() && !wi.trail_sep && wi.is_particle && particle_run < 2 {
+            } else if run_start_idx.is_some() && !wi.trail_sep && wi.is_particle && particle_run < 2
+            {
                 run_has_lower = true;
                 run_has_non_tech = Some(true);
                 particle_run += 1;
@@ -2066,7 +2104,9 @@ fn non_syntax_span_has_candidate(full_text: &str, start: usize, end: usize) -> b
         // Split on hard delimiters that `decode_chunk_entities` and `is_valid_ner_candidate`
         // never allow inside an entity span.
         let mut part_off = seg_start;
-        for part in line.split(['(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '=']) {
+        for part in line.split([
+            '(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '=',
+        ]) {
             let p_start = part_off;
             part_off += part.len() + 1;
             let trimmed_start = part.trim_start();
@@ -2076,7 +2116,9 @@ fn non_syntax_span_has_candidate(full_text: &str, start: usize, end: usize) -> b
             let first_non_ws = p_start + (part.len() - trimmed_start.len());
             let prefix = &full_text[..first_non_ws];
             if super::values::has_explicit_contact_prefix(prefix)
-                && trimmed_start.bytes().any(|b| b.is_ascii_alphabetic() || b >= 0x80)
+                && trimmed_start
+                    .bytes()
+                    .any(|b| b.is_ascii_alphabetic() || b >= 0x80)
             {
                 return true;
             }
@@ -2097,8 +2139,25 @@ fn non_syntax_span_has_candidate(full_text: &str, start: usize, end: usize) -> b
                 let w = raw.trim_matches(|c: char| {
                     matches!(
                         c,
-                        '\'' | '`' | ',' | '!' | '?' | '*' | '~' | '–' | '—' | '„' | '“' | '”'
-                            | '‘' | '’' | '«' | '»' | '•' | '·' | '…' | '#'
+                        '\'' | '`'
+                            | ','
+                            | '!'
+                            | '?'
+                            | '*'
+                            | '~'
+                            | '–'
+                            | '—'
+                            | '„'
+                            | '“'
+                            | '”'
+                            | '‘'
+                            | '’'
+                            | '«'
+                            | '»'
+                            | '•'
+                            | '·'
+                            | '…'
+                            | '#'
                     )
                 });
                 let w_no_dot = w.trim_end_matches('.');
@@ -2178,5 +2237,26 @@ mod shipping_tests {
         assert_eq!(ranges[1].kind, RegionKind::InlineCode);
         assert_eq!(&text[ranges[1].start..ranges[1].end], "``x ` y``");
         assert_eq!(ranges[2].kind, RegionKind::Prose);
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_seconds_are_not_street_numbers() {
+        // Synthetic log fixture. Preserve real names and street numbers after the timestamp.
+        let line = "2030-01-02T03:04:05Z INFO worker=42 status=200\n";
+        let mut text = line.repeat(8);
+        let terms = default_ner_tech_allowlist();
+        let slices =
+            |s: &str| CodeContext::analyze(s, ContentHint::Unknown).candidate_slices(s, &terms);
+        assert!(slices(&text).is_empty());
+        text.push_str("2030-01-02T03:04:05Z INFO Kontakt: Liora Fiktiva, Teststraße 12\n");
+        let spans = slices(&text);
+        for value in ["Liora Fiktiva", "Teststraße 12"] {
+            assert!(spans.iter().any(|&(s, e)| text[s..e].contains(value)));
+        }
     }
 }

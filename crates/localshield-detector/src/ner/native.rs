@@ -1,4 +1,4 @@
-//! Exact, lock-free, 100% safe-Rust executor for the SHA-256-verified bundled
+//! Rust and batched ONNX Runtime executors for the SHA-256-verified bundled
 //! INT8 ONNX token-classification model (`BUNDLED_NER_MODEL_SHA256`).
 //!
 //! All weights and layer parameters are parsed directly from the verified ONNX
@@ -20,8 +20,8 @@ const D: usize = 64;
 const A: usize = 32;
 const L: usize = 7;
 const LN_EPS: f32 = 1e-5;
-const MAX_BATCH_SIZE: usize = 8;
-const TARGET_BATCH_TOKENS: usize = 384;
+const MAX_BATCH_SIZE: usize = 16;
+const TARGET_BATCH_TOKENS: usize = 512;
 
 /// Packed `[D, D]` matrix stored as 16 column-panels of `[D, 4]` matching SSE2
 /// 4-wide registers without spilling, while still unrolling cleanly on AVX2/NEON.
@@ -69,7 +69,7 @@ pub(super) struct BundledModel {
     cls_w: [[f32; 8]; D],
     cls_b: [f32; L],
     /// Lazily initialized, shared, thread-safe batched ORT session executing the
-    /// compact `x1 -> x4` (`Conv2 + Conv3 + Self-Attention`) subgraph derived
+    /// compact `x1 -> logits` subgraph derived
     /// strictly from the SHA-256-verified bundled weights.
     batched_session: OnceLock<Session>,
 }
@@ -375,10 +375,10 @@ fn parse_bundled_model(bytes: &[u8]) -> Result<BundledModel, &'static str> {
             let z = f32::from(zp[oc]);
             let panel = oc / 4;
             let lane = oc % 4;
-            for ic in 0..D {
-                let off = (oc * D + ic) * k;
-                for tap in 0..k {
-                    taps[tap][panel][ic][lane] = (f32::from(wq[off + tap]) - z) * s;
+            for (tap, weights) in taps.iter_mut().enumerate() {
+                for (ic, row) in weights[panel].iter_mut().enumerate() {
+                    let off = (oc * D + ic) * k;
+                    row[lane] = (f32::from(wq[off + tap]) - z) * s;
                 }
             }
         }
@@ -409,8 +409,7 @@ fn parse_bundled_model(bytes: &[u8]) -> Result<BundledModel, &'static str> {
         let mut packed = [[[0.0f32; 4]; D]; 8];
         for r in 0..D {
             for c in 0..A {
-                packed[c / 4][r][c % 4] =
-                    (f32::from(wq[r * A + c]) - f32::from(zp[c])) * sc[c];
+                packed[c / 4][r][c % 4] = (f32::from(wq[r * A + c]) - f32::from(zp[c])) * sc[c];
             }
         }
         Ok(packed)
@@ -430,8 +429,7 @@ fn parse_bundled_model(bytes: &[u8]) -> Result<BundledModel, &'static str> {
         let mut packed = [[[0.0f32; 4]; D]; 16];
         for r in 0..D {
             for c in 0..D {
-                packed[c / 4][r][c % 4] =
-                    (f32::from(wq[r * D + c]) - f32::from(zp[c])) * sc[c];
+                packed[c / 4][r][c % 4] = (f32::from(wq[r * D + c]) - f32::from(zp[c])) * sc[c];
             }
         }
         Ok(packed)
@@ -531,11 +529,8 @@ fn fast_exp_neg(x: f32) -> f32 {
     let ni = (xc * LOG2E - 0.5) as i32;
     let n = ni as f32;
     let r = (xc - n * LN2_HI) - n * LN2_LO;
-    let p = 1.0
-        + r * (1.0
-            + r * (0.5
-                + r * (0.166_666_67
-                    + r * (0.041_666_668 + r * 0.008_333_334))));
+    let p =
+        1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * 0.008_333_334))));
     let pow2 = f32::from_bits(((ni + 127) as u32) << 23);
     if x < -87.336_54 { 0.0 } else { p * pow2 }
 }
@@ -823,7 +818,7 @@ impl BundledModel {
         self.batched_session.get().is_some()
     }
 
-    /// Prewarms the ONNX Runtime environment and shared compact `x1 -> x4` dynamic-batch
+    /// Prewarms the ONNX Runtime environment and shared compact `x1 -> logits` dynamic-batch
     /// session once so multi-file scan waves run without startup stall on the critical path.
     pub(super) fn prewarm_batched_ort(&self) -> Result<(), DetectorError> {
         let _ = self.get_batched_session()?;
@@ -1028,9 +1023,7 @@ impl BundledModel {
         }
 
         // Output projection + bias + residual + LayerNorm -> x4 in scratch.x_a.
-        for row in &mut scratch.x_a {
-            *row = self.bo;
-        }
+        scratch.x_a.fill(self.bo);
         gemm_add_64x64(&scratch.ctx, &self.wo, &mut scratch.x_a);
         for (dst, x3) in scratch.x_a.iter_mut().zip(scratch.x_b.iter()) {
             for j in 0..D {
@@ -1134,83 +1127,15 @@ impl BundledModel {
         }
     }
 
-    /// Runs exact per-sequence `DynamicQuantizeLinear + FFN + Classifier Head` in Rust
-    /// over `x4_seq` (`[seq_len * 64]`), returning `[emit_len * 7]` logits for
-    /// `emit_start..emit_end` while computing exact quantization bounds over ALL `0..seq_len`.
-    fn run_block5_exact(
-        &self,
-        x4_seq: &[f32],
-        seq_len: usize,
-        emit_start: usize,
-        emit_end: usize,
-        scratch: &mut Scratch,
-    ) -> Result<Vec<f32>, DetectorError> {
-        let mut x_min = 0.0f32;
-        let mut x_max = 0.0f32;
-        for &v in &x4_seq[..seq_len * D] {
-            x_min = x_min.min(v);
-            x_max = x_max.max(v);
-        }
-        let emit_len = emit_end.saturating_sub(emit_start);
-        if emit_len == 0 {
-            return Ok(Vec::new());
-        }
-        let x_scale = (x_max - x_min) / 255.0;
-        let inv_x_scale = if x_scale > 0.0 { 1.0 / x_scale } else { 0.0 };
-        let x_zp = if x_scale > 0.0 {
-            (-x_min * inv_x_scale).round_ties_even().clamp(0.0, 255.0) as i32
-        } else {
-            0
-        };
-        let x_zp_f = x_zp as f32;
-        scratch.x_b.resize(emit_len, [0.0f32; D]);
-        for (dst_idx, t) in (emit_start..emit_end).enumerate() {
-            let src = &x4_seq[t * D..(t + 1) * D];
-            let dst = &mut scratch.x_b[dst_idx];
-            for j in 0..D {
-                let q = (src[j] * inv_x_scale + x_zp_f)
-                    .round_ties_even()
-                    .clamp(0.0, 255.0);
-                dst[j] = q - x_zp_f;
-            }
-        }
-        let comb_scale = x_scale * self.ffn_w_scale;
-        scratch.ffn_act.resize(emit_len, [0.0f32; D]);
-        gemm_64x64(&scratch.x_b, &self.ffn_w, &mut scratch.ffn_act);
-        let mut logits = Vec::with_capacity(emit_len * L);
-        for row in &mut scratch.ffn_act {
-            let mut acc = [0.0f32; 8];
-            for k in 0..D {
-                let a = (row[k] * comb_scale + self.ffn_b[k]).max(0.0);
-                row[k] = a;
-                if a == 0.0 {
-                    continue;
-                }
-                let w = &self.cls_w[k];
-                for j in 0..8 {
-                    acc[j] += a * w[j];
-                }
-            }
-            for j in 0..L {
-                let v = acc[j] + self.cls_b[j];
-                if !v.is_finite() {
-                    return Err(failed("non-finite batched NER logit"));
-                }
-                logits.push(v);
-            }
-        }
-        Ok(logits)
-    }
-
-    /// Runs exact dynamic-batch inference over `seqs` using the shared compact `x1 -> x4`
-    /// ORT session plus exact Rust Block 1 and Block 5 (`DQL + FFN + Cls`).
+    /// Runs exact dynamic-batch inference over `seqs` using the shared compact `x1 -> logits`
+    /// ORT session plus Rust Block 1 and batched Block 5 (`DQL + FFN + Cls`).
     /// Each returned `Vec<f32>` matches `B=1` logits within `< 1e-4`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn infer_batch(&self, seqs: &[&[i64]]) -> Result<Vec<Vec<f32>>, DetectorError> {
         self.infer_batch_impl(seqs, false)
     }
 
-    /// Like [`infer_batch`], but skips FFN+Classifier work on `[CLS]` (position `0`) and
+    /// Like [`infer_batch`], but excludes the logits for `[CLS]` (position `0`) and
     /// `[SEP]` (position `seq.len() - 1`) while still using all `0..seq.len()` tokens for
     /// exact `DynamicQuantizeLinear` bounds. Returns `[seq.len().saturating_sub(2) * 7]`
     /// inner logits per sequence.
@@ -1240,7 +1165,6 @@ impl BundledModel {
             }
         }
         let sess = self.get_batched_session()?;
-        let mut scratch = Scratch::default();
         let mut all_outputs: Vec<Vec<f32>> = Vec::with_capacity(seqs.len());
         let mut start = 0usize;
         while start < seqs.len() {
@@ -1291,38 +1215,29 @@ impl BundledModel {
                     ("mask_bias", t_mbias),
                 ])
                 .map_err(|_| failed("batched ONNX NER inference failed"))?;
-            let (shape, x4_flat) = outputs
-                .get("x4")
-                .ok_or_else(|| failed("missing batched ONNX NER x4 output"))?
+            let (shape, logits) = outputs
+                .get("logits")
+                .ok_or_else(|| failed("missing batched NER logits"))?
                 .try_extract_raw_tensor::<f32>()
-                .map_err(|_| failed("cannot extract batched ONNX NER x4 output"))?;
-            let expected = [b as i64, max_s as i64, D as i64];
-            if shape != expected || x4_flat.len() != total * D {
-                return Err(failed("invalid batched ONNX NER x4 shape"));
+                .map_err(|_| failed("cannot extract batched NER logits"))?;
+            if shape != [b as i64, max_s as i64, L as i64] || logits.len() != total * L {
+                return Err(failed("invalid batched ONNX NER output shape"));
+            }
+            if logits.iter().any(|v| !v.is_finite()) {
+                return Err(failed("non-finite batched NER logit"));
             }
             for (bi, seq) in group.iter().enumerate() {
-                let l = seq.len();
-                let off = bi * max_s * D;
-                let (emit_start, emit_end) = if inner_only {
-                    (1usize.min(l), l.saturating_sub(1))
-                } else {
-                    (0, l)
-                };
-                let logits = self.run_block5_exact(
-                    &x4_flat[off..off + l * D],
-                    l,
-                    emit_start,
-                    emit_end,
-                    &mut scratch,
-                )?;
-                all_outputs.push(logits);
+                let trim = usize::from(inner_only);
+                let start = bi * max_s + trim;
+                let end = (bi * max_s + seq.len()).saturating_sub(trim).max(start);
+                all_outputs.push(logits[start * L..end * L].to_vec());
             }
         }
         Ok(all_outputs)
     }
 
     /// Serializes a compact (~211 KiB) pre-dequantized dynamic-batch `[B, S, 64]` ONNX
-    /// opset-17 subgraph (`Conv2 + Conv3 + Self-Attention -> x4`) mathematically
+    /// opset-17 subgraph (`Conv2 + Conv3 + Self-Attention + FFN + Classifier`) mathematically
     /// equivalent to `BUNDLED_ONNX_BYTES` per sequence.
     fn build_batched_x1_onnx_bytes(&self) -> Vec<u8> {
         use std::collections::BTreeMap;
@@ -1552,12 +1467,7 @@ impl BundledModel {
             &["attn_mm"],
             Vec::new(),
         ));
-        nodes.push(node(
-            "Add",
-            &["attn_mm", "bo"],
-            &["attn_out"],
-            Vec::new(),
-        ));
+        nodes.push(node("Add", &["attn_mm", "bo"], &["attn_out"], Vec::new()));
         nodes.push(node("Add", &["x3", "attn_out"], &["r4"], Vec::new()));
         nodes.push(node(
             "LayerNormalization",
@@ -1565,6 +1475,77 @@ impl BundledModel {
             &["x4"],
             vec![attr_int("axis", -1), attr_float("epsilon", LN_EPS)],
         ));
+
+        // DynamicQuantizeLinear normally shares one range across the entire
+        // tensor. Reduce only the sequence and feature axes so other files in
+        // this batch cannot influence the prediction. Zero padding is neutral
+        // because the range already includes zero. Quantized products fit
+        // exactly in f32, allowing ORT to use its optimized MatMul kernel.
+        inits.push(f32_tensor("zero", &[], &[0.0]));
+        inits.push(f32_tensor("one", &[], &[1.0]));
+        inits.push(f32_tensor("qmax", &[], &[255.0]));
+        inits.push(f32_tensor("ffn_scale", &[], &[self.ffn_w_scale]));
+        inits.push(f32_tensor("ffn_w", &[D, D], &unpack_64x64(&self.ffn_w)));
+        inits.push(f32_tensor("ffn_b", &[D], &self.ffn_b));
+        let classifier: Vec<f32> = self
+            .cls_w
+            .iter()
+            .flat_map(|w| w[..L].iter().copied())
+            .collect();
+        inits.push(f32_tensor("cls_w", &[D, L], &classifier));
+        inits.push(f32_tensor("cls_b", &[L], &self.cls_b));
+        nodes.push(node("Mul", &["x4", "mask_3d"], &["features"], vec![]));
+        for (op, out) in [("ReduceMin", "xmin"), ("ReduceMax", "xmax")] {
+            nodes.push(node(
+                op,
+                &["features"],
+                &[out],
+                vec![attr_ints("axes", &[1, 2]), attr_int("keepdims", 1)],
+            ));
+        }
+        for (op, inputs, out) in [
+            ("Min", &["zero", "xmin"][..], "lo"),
+            ("Max", &["zero", "xmax"], "hi"),
+            ("Sub", &["hi", "lo"], "range"),
+            ("Div", &["range", "qmax"], "scale"),
+        ] {
+            nodes.push(node(op, inputs, &[out], vec![]));
+        }
+        // Fully masked (empty) rows yield scale == 0; a plain Reciprocal would
+        // emit Inf and turn the batched logits non-finite. Use 0/1 there.
+        nodes.push(node("Equal", &["scale", "zero"], &["zero_scale"], vec![]));
+        nodes.push(node(
+            "Where",
+            &["zero_scale", "one", "scale"],
+            &["denominator"],
+            vec![],
+        ));
+        nodes.push(node(
+            "Where",
+            &["zero_scale", "zero", "one"],
+            &["numerator"],
+            vec![],
+        ));
+        nodes.push(node("Div", &["numerator", "denominator"], &["inv"], vec![]));
+        for (op, inputs, out) in [
+            ("Neg", &["lo"][..], "neg_lo"),
+            ("Mul", &["neg_lo", "inv"], "zp_raw"),
+            ("Round", &["zp_raw"], "zp"),
+            ("Mul", &["features", "inv"], "scaled"),
+            ("Add", &["scaled", "zp"], "shifted"),
+            ("Round", &["shifted"], "rounded"),
+            ("Clip", &["rounded", "zero", "qmax"], "quant"),
+            ("Sub", &["quant", "zp"], "centered"),
+            ("MatMul", &["centered", "ffn_w"], "ffn_product"),
+            ("Mul", &["scale", "ffn_scale"], "combined_scale"),
+            ("Mul", &["ffn_product", "combined_scale"], "ffn_scaled"),
+            ("Add", &["ffn_scaled", "ffn_b"], "pre_activation"),
+            ("Relu", &["pre_activation"], "activation"),
+            ("MatMul", &["activation", "cls_w"], "scores"),
+            ("Add", &["scores", "cls_b"], "logits"),
+        ] {
+            nodes.push(node(op, inputs, &[out], vec![]));
+        }
 
         let graph = GraphProto {
             name: "localshield_bundled_ner_x1".to_owned(),
@@ -1600,12 +1581,12 @@ impl BundledModel {
                 },
             ],
             outputs: vec![ValueInfoProto {
-                name: "x4".to_owned(),
+                name: "logits".to_owned(),
                 elem_type: Some(DataType::Float),
                 dims: vec![
                     ShapeDim::Dynamic("batch".to_owned()),
                     ShapeDim::Dynamic("seq_len".to_owned()),
-                    ShapeDim::Fixed(D as i64),
+                    ShapeDim::Fixed(L as i64),
                 ],
             }],
         };
@@ -1651,6 +1632,21 @@ mod tests {
     };
 
     #[test]
+    fn native_bundled_mixed_empty_sequence_keeps_valid_logits() {
+        let model = load_verified_bundled(BUNDLED_ONNX_BYTES).unwrap();
+        let tok = WordPieceTokenizer::from_json_str(BUNDLED_TOKENIZER_JSON).unwrap();
+        let ids = [tok.cls_id(), tok.sep_id()];
+        let expected = model.infer_batch(&[&ids]).unwrap();
+        let mixed = model.infer_batch(&[&[], &ids, &[]]).unwrap();
+        assert_eq!(mixed.len(), 3);
+        assert!(mixed[0].is_empty() && mixed[2].is_empty());
+        assert_eq!(mixed[1].len(), ids.len() * L);
+        for (got, want) in mixed[1].iter().zip(&expected[0]) {
+            assert!((got - want).abs() < 1e-4);
+        }
+    }
+
+    #[test]
     fn native_bundled_executor_matches_ort_logits_exactly() {
         let native = load_verified_bundled(BUNDLED_ONNX_BYTES).expect("load native");
         let ort_session = onnx::load(BUNDLED_ONNX_BYTES).expect("load ort");
@@ -1681,7 +1677,7 @@ mod tests {
             all_ids.push(ids);
         }
 
-        // Verify batched x1-ORT + Rust DQL/FFN/Cls matches B=1 ORT exactly on mixed-length padded batches.
+        // Verify batched x1-ORT + batched DQL/FFN/Cls matches B=1 ORT exactly on mixed-length padded batches.
         let refs: Vec<&[i64]> = all_ids.iter().map(Vec::as_slice).collect();
         let batched = native.infer_batch(&refs).expect("batched infer");
         let batched_inner = native.infer_batch_inner(&refs).expect("batched inner");

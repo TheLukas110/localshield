@@ -211,6 +211,7 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
+| Umfangs-optimierung | DONE | Mit NER 50-fache Dateimenge in allen vier Kapazitätstests gegen `4bc51f7` erreicht. Messwerte in [scan_capacity.md](docs/benchmarks/scan_capacity.md). |
 | Speed-optimierung | IN_PROGRESS | CPU-Messung, Detektoren und Pipeline gegen `f342280` |
 | CLI als einzige Bedienoberfläche | DONE | Desktop-App und Packaging entfernt |
 | CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
@@ -220,6 +221,8 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-28 · Codex · `Umfangs-optimierung` ab Gemini-Checkpoint `21a453c` fortgesetzt. `localshield-core/src/placeholder.rs` nutzt seit dem Checkpoint `memchr` für die Platzhaltersuche (ADR-003, API unverändert). CLI verteilt nach Dateigröße, verarbeitet Ergebnisse in Pfadreihenfolge und bricht bei unvollständigen Batches ab. NER bündelt die Inferenz, prüft Wortgrenzen im Scan-Cache und begrenzt Kontextfenster. Andere Texte können abweichend klassifiziert werden. Der ONNX-Graph behandelt eine Skala von null in gemischten Batches mit leeren Sequenzen. Regressionstest vor der Korrektur rot, danach grün. Gegen `4bc51f7` stimmten alle Berichte der vier Kapazitätstests. 50.000 Varianten von 1.000 Vorlagen mit je einer eigenen synthetischen Adresse in 14,40 s gegenüber 27,53 s für die Vorlagen. Bei gleicher Dateizahl 41,74–65,67× mit NER und 2,92–3,63× ohne NER. Der Timeout-Test nutzt synthetische Namen mit wechselnden Nummern. Das Testprofil optimiert nur die Abhängigkeiten `serde_json` und `aho-corasick` auf Stufe 2. Die Zeitlimits bleiben unverändert. Format, Clippy und Offline-Workspace-Tests bestanden.
 
 - 2026-12-28 · Codex · Desktop-App, Backend, Packaging und GUI-CI entfernt. CLI-Installation im README, Laufzeit-Audit aus Git entfernt. CI prüft Format, Clippy, Workspace-Tests und MSRV.
 
