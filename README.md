@@ -95,13 +95,12 @@ Mit `localshield up --secrets redact claude` ersetzt der Proxy erkannte Secrets 
 
 ## Messwerte
 
-**Was kommt beim Modell an?** Im [OpenCode-Praxistest](HANDOFF.md#92-handover-log) mit drei Modellen (`gpt-5.6-luna`, `deepseek-v4.1-flash`, `glm-5.3`) kam der synthetische Secret-Wert im Modus `redact` als `<ENV_SECRET_1>` an. Im Modus `block` stoppte der Proxy die Anfrage mit HTTP 422. Dieser frühere Test nutzte `localshield run`.
 
 | Frage | Ergebnis | Testumfang |
 | --- | ---: | --- |
-| Wie viele markierte Funde erkannte Stufe 1? | **118 / 118** | [53 synthetische Fälle, 17 Kategorien](docs/benchmarks/P1.6-empirical-benchmark.md) |
-| Wie viele Fehlalarme gab es bei den Negativfällen? | **0 / 12 Fälle** | [Stufe 1, gleicher Testbericht](docs/benchmarks/P1.6-empirical-benchmark.md) |
-| Was ging bei Fehlern an die Gegenstelle? | **0 Bytes** | [7 Szenarien](docs/benchmarks/P1.6-empirical-benchmark.md), darunter Timeout, ungültiges JSON und Audit-Fehler |
+| Wie viele markierte Funde erkannte Stufe 1? | **118 / 118** | 53 synthetische Fälle, 17 Kategorien |
+| Wie viele Fehlalarme gab es bei den Negativfällen? | **0 / 12 Fälle** | Stufe 1, gleicher Testbericht |
+| Was ging bei Fehlern an die Gegenstelle? | **0 Bytes** | 7 Szenarien, darunter Timeout, ungültiges JSON und Audit-Fehler |
 | Wie lange dauerte die erste lokale HTTP-Anfrage? | **9,35 ms** | [112.733 Bytes](crates/localshield-proxy/tests/throughput.rs), sechs synthetische Codeblöcke |
 | Wie schnell waren die Folgeanfragen? | **3,94 ms** Median | 21 Anfragen mit wiederverwendetem Kontext, p95 **8,52 ms** |
 
@@ -120,11 +119,10 @@ One loopback run with a local mock API that checks every request for the placeho
 
 </details>
 
-Weitere Messungen mit eigenen Vergleichsständen · [Dateiscans mit NER](docs/benchmarks/scan_capacity.md) · [HTTP und Streaming](docs/benchmarks/Speed-optimierung.md)
 
 ## Schutzumfang und Grenzen
 
-- **Fünf Eingänge** umfassen Nutzerprompts, Systemkontext wie `CLAUDE.md`, eingebettete Dateien, Tool-Argumente und Tool-Ergebnisse. Für direkte MCP-Verbindungen gibt es [separate Wrapper und Proxys](docs/mcp.md).
+- **Fünf Eingänge** umfassen Nutzerprompts, Systemkontext wie `CLAUDE.md`, eingebettete Dateien, Tool-Argumente und Tool-Ergebnisse. Für direkte MCP-Verbindungen gibt es [separate Wrapper und Proxys](ARCHITECTURE.md#mcp).
 - **Auf dem Rückweg** setzt localshield reversible Platzhalter auch in JSON und gestreamten SSE-Antworten wieder ein. Lokale Tools können Klartext sehen. Das Audit speichert Aktionsmetadaten.
 - **HTTP** unterstützt `POST /v1/messages`, `/v1/responses` und `/v1/chat/completions`. Hilfsrouten wie `/v1/models` und `/v1/messages/count_tokens` liefern 404. Bilder, Base64-PDFs und externe Dateiverweise werden mit 422 abgewiesen. Gib Inhalte als eingebetteten Text weiter.
 - **Erkennung** kombiniert Regeln und Prüfziffern mit einem lokalen DE/EN-Modell für Namen, Firmen und Adressen. Die Messwerte gelten für die getesteten Beispiele. Fehler und Reidentifikation aus dem Kontext bleiben möglich. localshield ersetzt keinen Auftragsverarbeitungsvertrag (AVV). Bei Prüfungsfehlern oder Timeouts blockiert der Proxy.
@@ -147,15 +145,15 @@ Without an agent or interactive terminal, automatic discovery falls back to prox
 
 ### Evidence and limits
 
-The [test report](docs/benchmarks/P1.6-empirical-benchmark.md) records 118/118 annotated rule-based findings and zero bytes forwarded in seven failure scenarios. Our [local HTTP benchmark](#messwerte) measured a **3.94 ms median** across 21 follow-ups. These synthetic tests cannot predict accuracy or latency on your workload.
+The empirical benchmark records 118/118 annotated rule-based findings and zero bytes forwarded in seven failure scenarios. Our [local HTTP benchmark](#messwerte) measured a **3.94 ms median** across 21 follow-ups. These synthetic tests cannot predict accuracy or latency on your workload.
 
-The proxy checks user and system prompts, embedded text, tool arguments and results. Direct MCP traffic needs [separate setup](docs/mcp.md). Supported HTTP routes are Anthropic Messages, OpenAI Responses and Chat Completions. Supply inline text. Images, base64 PDFs and external references are blocked. Local tools may see plaintext. Detection can miss data or flag harmless content. Context may still identify people. Any required data processing agreement remains necessary.
+The proxy checks user and system prompts, embedded text, tool arguments and results. Direct MCP traffic needs [separate setup](ARCHITECTURE.md#mcp). Supported HTTP routes are Anthropic Messages, OpenAI Responses and Chat Completions. Supply inline text. Images, base64 PDFs and external references are blocked. Local tools may see plaintext. Detection can miss data or flag harmless content. Context may still identify people. Any required data processing agreement remains necessary.
 
 ## Docs
 
-[Projektregeln / Policies](docs/policy.md) · [MCP](docs/mcp.md) · [Keychain](docs/keychain.md) · [Team policies](crates/localshield-cli/TEAM-POLICY.md) · [CPU-NER](docs/benchmarks/P2.2-cpu-ner.md) · [Testdaten / Fixtures](testdata/README.md)
+[Technischer Aufbau / Architecture](ARCHITECTURE.md)
 
-Bitte nur synthetische Daten in Issues und PRs verwenden. Please use synthetic examples only. [Development](AGENTS.md) · [CI](.github/workflows/ci.yml) · [MIT](LICENSE)
+Bitte nur synthetische Daten in Issues und PRs verwenden. Please use synthetic examples only. [CI](.github/workflows/ci.yml) · [MIT](LICENSE)
 
 ```bash
 cargo fmt --all --check

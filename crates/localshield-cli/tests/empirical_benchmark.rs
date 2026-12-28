@@ -1,6 +1,6 @@
 //! P1.6 Empirical Benchmark & Validation Suite (100% offline, CPU-only, synthetic fixtures).
 //!
-//! Covers all verification dimensions from `HANDOFF.md` §6 (P1.6 / Phase 1 DoD) and §7:
+//! Verification dimensions:
 //! 1. Precision / Recall / F1 per DACH & secret category across the full P0.3 gold corpus
 //!    (including Wavect regression breakdown and zero-FP verification on `false_positives.json`).
 //! 2. Latency distribution (P50 / P95 / P99 / Max) for Stage 1 detector, 50 KiB payload,

@@ -1,6 +1,6 @@
 //! OS keychain integration for upstream LLM API keys and MCP credentials (P4.2).
 //!
-//! Guarantees (HANDOFF.md §2 Invariants 2, 4, 5 & 8):
+//! Guarantees:
 //! * **Zero plaintext in logs, CLI argv, or errors:** secrets live exclusively inside
 //!   [`SensitiveString`] or zeroizing byte buffers; every error type and `Debug` impl
 //!   is strictly redacted.

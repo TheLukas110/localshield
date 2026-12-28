@@ -1,6 +1,6 @@
 //! Fail-closed rule-based policy engine (`localshield_core::PolicyEngine`).
 //!
-//! Responsibilities (HANDOFF.md §2, §4.3, §6 P1.2):
+//! Responsibilities:
 //! * Deterministic per-entity, per-gate and per-rule actions:
 //!   `BLOCK`, `REDACT_REVERSIBLE`, `REDACT_ONEWAY`, `ALLOW`.
 //! * Secure defaults: `EntityCategory::Secret` → `BLOCK`, `EntityCategory::Pii` → `REDACT_REVERSIBLE`.
@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// Built-in default tech-term allowlist for Stage 2 NER findings (lowercase).
 ///
 /// Prevents common developer libraries, runtimes and cloud/AI vendor names from being
-/// misclassified as `<PERSON_N>` or `<KUNDE_N>` in code contexts (HANDOFF.md §4.3 Stufe 2).
+/// misclassified as `<PERSON_N>` or `<KUNDE_N>` in code contexts.
 /// Never applied to secrets or deterministic checksum-validated PII.
 const DEFAULT_TECH_TERMS: &[&str] = &[
     "anthropic",
@@ -81,7 +81,7 @@ pub fn default_tech_terms() -> BTreeSet<String> {
     DEFAULT_TECH_TERMS.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Built-in policy presets (HANDOFF.md §6 P2.3).
+/// Built-in policy presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PolicyPreset {

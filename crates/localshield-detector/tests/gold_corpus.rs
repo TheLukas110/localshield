@@ -476,7 +476,7 @@ fn gold_corpus_suites_are_valid_and_checksum_verified() {
         }
     }
 
-    // Coverage invariants from HANDOFF.md §3 & §6 P0.3.
+    // Coverage invariants.
     assert!(
         grouped_es_ibans >= 10,
         "Wavect regression requires >= 10 grouped Spanish IBANs, found {grouped_es_ibans}"

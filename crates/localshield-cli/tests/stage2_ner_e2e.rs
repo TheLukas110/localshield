@@ -1,5 +1,5 @@
 //! End-to-end CLI, HTTP/SSE proxy, MCP proxy, `scan`, and Fail-Closed chaos tests for P2.2
-//! Stage 2 CPU ONNX NER (`HANDOFF.md` §2, §4.3 Stufe 2, §6 P2.2, §7).
+//! Stage 2 CPU ONNX NER.
 //! All test fixtures are 100% synthetic and run 100% offline on CPU.
 #![cfg(test)]
 

@@ -472,7 +472,7 @@ fn nested_assignments_have_bounded_memory_cost() {
 
 #[test]
 fn pem_doc_placeholders_do_not_crash_while_real_unterminated_keys_still_fail_closed() {
-    // Documentation references (such as HANDOFF.md) mention placeholder PEM markers without a key body.
+    // Documentation references mention placeholder PEM markers without a key body.
     for doc in [
         "Detects `-----BEGIN ... PRIVATE KEY-----` blocks in Stage 1.",
         "Format: -----BEGIN <TYPE> PRIVATE KEY-----",

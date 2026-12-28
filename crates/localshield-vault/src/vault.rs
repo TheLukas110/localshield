@@ -1,6 +1,6 @@
 //! RAM-only, thread-safe session vault (`localshield_core::SessionVault`).
 //!
-//! Guarantees (HANDOFF.md §2 Invariants 4, 5 & 7, ADR-003):
+//! Guarantees:
 //! * **RAM-only & Zeroize on Drop:** all plaintext is stored exclusively as
 //!   [`SensitiveString`], so `end_session`, TTL expiration, `clear_all` and `Drop`
 //!   zeroize every plaintext heap buffer.

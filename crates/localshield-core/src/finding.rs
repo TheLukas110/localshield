@@ -24,7 +24,7 @@ pub enum DetectorStage {
 
 impl DetectorStage {
     /// Overlap-resolution precedence: higher wins. Deterministic matches always beat
-    /// dictionary matches, which always beat NER (HANDOFF.md §4.3 Stufe 1).
+    /// dictionary matches, which always beat NER.
     pub const fn precedence(self) -> u8 {
         match self {
             DetectorStage::Deterministic => 3,

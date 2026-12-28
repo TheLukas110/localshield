@@ -1,4 +1,4 @@
-//! Multi-layer Code-Awareness filter for Stage 2 NER (`HANDOFF.md` §4.3 Stufe 2, §6 P2.2).
+//! Multi-layer Code-Awareness filter for Stage 2 NER.
 //!
 //! Combines four orthogonal guards to eliminate false positives on source code and
 //! technical prose without creating a blind spot for real customer/person PII inside

@@ -1,4 +1,4 @@
-//! Strict fail-closed wrappers around every pipeline stage (HANDOFF.md §2 Invariant 2, §6 P1.2).
+//! Strict fail-closed wrappers around every pipeline stage.
 //!
 //! Any error, contract violation, panic or timeout in any stage (`Parse`, `Detect`,
 //! `Policy`, `Vault`, `Audit`, `Rehydrate`) aborts processing and returns a
@@ -239,7 +239,7 @@ fn stage_internal_error(stage: PipelineStage, reason: &'static str) -> ShieldErr
     }
 }
 
-/// Deterministic overlap resolution for findings (HANDOFF.md §4.3 Stufe 1, `localshield-core`).
+/// Deterministic overlap resolution for findings.
 ///
 /// Precedence order when two spans overlap:
 /// 1. Higher [`DetectorStage::precedence`] (`Deterministic` > `Dictionary` > `Ner`).

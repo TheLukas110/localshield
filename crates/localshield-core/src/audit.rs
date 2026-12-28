@@ -135,7 +135,7 @@ pub struct AuditFinding {
     pub sha256_prefix_salted: Option<HashPrefix>,
 }
 
-/// One audit record (HANDOFF.md §4.3 Stufe 5).
+/// One audit record.
 ///
 /// **Zero plaintext by construction:** no field can hold a [`crate::SensitiveString`]
 /// or scanned text. Hash-chain fields (`prev_hash`, `entry_hash`) are added by the

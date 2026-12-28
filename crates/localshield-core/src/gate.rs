@@ -1,4 +1,4 @@
-//! The five mandatory data gates (HANDOFF.md §4.2).
+//! The five mandatory data gates.
 
 use std::fmt;
 
@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 /// One of the five data gates every payload fragment must pass through.
 ///
 /// The serialized names are the exact values used in the audit log
-/// (`gate` field, HANDOFF.md §4.3 Stufe 5).
+/// (`gate` field).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gate {

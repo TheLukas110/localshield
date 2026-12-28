@@ -1,6 +1,6 @@
 //! Stage 2 CPU-only ONNX Named Entity Recognition (`PERSON`, `KUNDE`, `ADRESSE`).
 //!
-//! Features (`HANDOFF.md` §2, §4.3 Stufe 2, §5 ADR-004, §6 P2.2, §7):
+//! Features:
 //! * CPU ONNX Runtime via `ort` executing quantized INT8/UINT8 token-classification
 //!   `ModelProto` graphs offline with zero GPU and zero network access.
 //! * Mandatory constant-time SHA-256 integrity verification before parsing any `.onnx` bytes.

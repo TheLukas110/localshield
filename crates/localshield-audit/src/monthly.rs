@@ -150,7 +150,7 @@ impl OrganizationMetadata {
     }
 }
 
-/// Embedded bilingual legal notices per HANDOFF.md §1.3 (legal realism).
+/// Embedded bilingual legal notices.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LegalDisclaimers {

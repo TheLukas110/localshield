@@ -20,7 +20,7 @@ pub enum EntityCategory {
 }
 
 impl EntityCategory {
-    /// Default policy action for this category (HANDOFF.md §4.3, Kategorie A/B).
+    /// Default policy action for this category.
     pub const fn default_action(self) -> Action {
         match self {
             EntityCategory::Secret => Action::Block,
