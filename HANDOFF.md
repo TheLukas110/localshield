@@ -211,6 +211,7 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
+| Speed-optimierung | IN_PROGRESS | CPU-Messung, Detektoren und Pipeline gegen `f342280` |
 | CLI als einzige Bedienoberfläche | DONE | Desktop-App und Packaging entfernt |
 | CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
