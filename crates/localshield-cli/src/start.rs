@@ -148,8 +148,8 @@ pub struct BoundProxy {
     pub audit_path: PathBuf,
     audit_label: String,
     keychain_summary: Option<String>,
-    resources: crate::shutdown::Resources,
-    cancel_tx: tokio::sync::watch::Sender<bool>,
+    pub(crate) resources: crate::shutdown::Resources,
+    pub(crate) cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl fmt::Debug for BoundProxy {
@@ -214,7 +214,10 @@ pub async fn start_bound_with_keychain(
     }
 
     let cwd = std::env::current_dir().map_err(|_| "cannot resolve working directory")?;
-    let loaded = crate::config::load_with_ner(&cwd, opts.preset, ner_cli)?;
+    let mut loaded = crate::config::load_with_ner(&cwd, opts.preset, ner_cli)?;
+    if let Some(secret_action) = opts.secret_action {
+        loaded = loaded.with_secret_action(secret_action)?;
+    }
     let preset = loaded.preset;
     let ner_enabled = loaded.ner_enabled();
 
@@ -341,6 +344,14 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
                 bound.addr
             );
             eprintln!("  preset    : {:?}", bound.preset);
+            if let Some(action) = opts.secret_action {
+                let mode = match action {
+                    localshield_core::Action::RedactOneWay => "redact (one-way <TYPE_N>)",
+                    localshield_core::Action::Block => "block (HTTP 422)",
+                    _ => "custom",
+                };
+                eprintln!("  secrets   : {mode}");
+            }
             eprintln!(
                 "  stage2 ner: {}",
                 if bound.ner_enabled {
@@ -353,6 +364,7 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
             if let Some(ref summary) = bound.keychain_summary {
                 eprintln!("  keychain  : {summary}");
             }
+            eprintln!("  Quick env : eval \"$(localshield env --port {port})\"");
             eprintln!("  Claude    : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
             eprintln!("  OpenAI    : export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");
         }

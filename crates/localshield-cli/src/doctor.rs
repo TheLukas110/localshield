@@ -106,8 +106,11 @@ pub fn run_doctor(opts: &DoctorOptions) -> DoctorReport {
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     let port = opts.port;
     let setup_hints = vec![
+        "One-command : localshield run -- <agent>  (e.g. `localshield run -- claude` or `localshield run --secrets redact -- opencode run ...`)".to_owned(),
+        format!("Shell env   : eval \"$(localshield env --port {port})\""),
         format!("Claude Code : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}"),
         format!("Codex/OpenAI: export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1"),
+        "OpenCode    : use `localshield run -- opencode ...` (adds --standalone + OPENCODE_CONFIG_CONTENT)".to_owned(),
         "Proxy Bypass: export NO_PROXY=127.0.0.1,localhost".to_owned(),
     ];
     DoctorReport {

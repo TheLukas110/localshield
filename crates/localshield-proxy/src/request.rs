@@ -825,7 +825,11 @@ impl Pass<'_, '_> {
                         && matches!(value, Node::Text(_, text) if is_ui_label(text.expose()));
                     let tokenizer_field = tokenizer_config
                         && matches!(value, Node::Text(_, text) if is_tokenizer_sentinel(key, text.expose()));
-                    let label = if tokenizer_field {
+                    let protocol_cache_key = matches!(
+                        scope,
+                        Scope::Root(Protocol::Responses | Protocol::ChatCompletions)
+                    ) && key == "prompt_cache_key";
+                    let label = if tokenizer_field || protocol_cache_key {
                         FieldCtx::None
                     } else if is_auth_container_key(key) && matches!(value, Node::Object(_)) {
                         FieldCtx::AuthObject(credential_field(key))

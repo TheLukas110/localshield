@@ -402,6 +402,24 @@ impl fmt::Debug for Proxy {
     }
 }
 
+fn has_unsafe_path_syntax(raw: &str) -> bool {
+    let Some((_, after_scheme)) = raw.split_once("://") else {
+        return true;
+    };
+    let Some((_, path)) = after_scheme.split_once('/') else {
+        return false;
+    };
+    let lower = path.to_ascii_lowercase();
+    if path.contains('\\')
+        || lower.contains("%2e")
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+    {
+        return true;
+    }
+    path.split('/').any(|seg| seg == "." || seg == "..")
+}
+
 fn origin(value: &str) -> io::Result<Url> {
     let invalid = || {
         io::Error::new(
@@ -409,19 +427,38 @@ fn origin(value: &str) -> io::Result<Url> {
             "expected an HTTPS origin or loopback HTTP origin",
         )
     };
-    let url = Url::parse(value).map_err(|_| invalid())?;
+    let mut url = Url::parse(value).map_err(|_| invalid())?;
     let local = url.scheme() == "http" && url.host_str() == Some("127.0.0.1");
     if (!local && url.scheme() != "https")
         || !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
-        || url.path() != "/"
         || url.host_str().is_none()
+        || has_unsafe_path_syntax(value)
     {
         return Err(invalid());
     }
+    let trimmed = url.path().trim_end_matches('/');
+    if trimmed.is_empty() {
+        url.set_path("/");
+    } else if trimmed != url.path() {
+        let normalized = trimmed.to_owned();
+        url.set_path(&normalized);
+    }
     Ok(url)
+}
+
+pub(crate) fn join_endpoint(base: &Url, route_path: &str) -> Url {
+    let mut url = base.clone();
+    let base_path = base.path().trim_end_matches('/');
+    if base_path.is_empty() {
+        url.set_path(route_path);
+    } else {
+        let suffix = route_path.strip_prefix("/v1").unwrap_or(route_path);
+        url.set_path(&format!("{base_path}{suffix}"));
+    }
+    url
 }
 
 impl Proxy {

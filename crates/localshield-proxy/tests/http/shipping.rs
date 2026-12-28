@@ -533,3 +533,134 @@ async fn work_preflight_is_reused_and_large_context_gets_more_than_two_seconds()
         assert_eq!(scans.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
+
+#[tokio::test]
+async fn upstream_path_prefix_routes_endpoints_and_rejects_traversal() {
+    let mock = Mock::new(
+        "application/json",
+        r#"{"output":[],"choices":[],"content":[]}"#,
+    )
+    .await;
+    let prefixed = format!("{}/zen/go/v1/", mock.origin);
+    let origin = start(custom(&prefixed, pipeline(Stage1Detector::default()))).await;
+
+    for (route, expected_upstream_path, body) in [
+        (RESPONSES, "/zen/go/v1/responses", r#"{"input":"hello"}"#),
+        (
+            CHAT,
+            "/zen/go/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        ),
+        (
+            MESSAGES,
+            "/zen/go/v1/messages",
+            r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        ),
+        (
+            "/v1/messages?beta=true",
+            "/zen/go/v1/messages?beta=true",
+            r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        ),
+    ] {
+        let reply = post(&origin, route, body).send().await.unwrap();
+        assert_eq!(reply.status(), 200, "route={route}");
+        assert_eq!(mock.take().path, expected_upstream_path);
+    }
+
+    // Path traversal, encoded slashes/dots, backslashes, userinfo, query, fragment, and
+    // non-HTTPS non-loopback URLs must still fail closed at construction time.
+    for bad in [
+        "https://opencode.ai/zen/../v1",
+        "https://opencode.ai/zen/./v1",
+        "https://opencode.ai/zen/%2e%2e/v1",
+        "https://opencode.ai/zen/%2f/v1",
+        "https://opencode.ai/zen\\v1",
+        "https://user:pass@opencode.ai/zen/go/v1",
+        "https://opencode.ai/zen/go/v1?foo=bar",
+        "https://opencode.ai/zen/go/v1#frag",
+        "http://opencode.ai/zen/go/v1",
+    ] {
+        assert!(
+            Proxy::new(bad, bad).is_err(),
+            "expected Proxy::new to reject invalid upstream `{bad}`"
+        );
+    }
+}
+
+#[tokio::test]
+async fn coding_agent_session_headers_and_prompt_cache_key_work_without_weakening_secret_checks() {
+    let mock = Mock::new("application/json", r#"{"output":[],"content":[]}"#).await;
+    let origin = start(custom(&mock.origin, pipeline(Stage1Detector::default()))).await;
+
+    // 1. OpenCode & Codex Responses request with opaque session `prompt_cache_key` and
+    // provider/session headers must succeed while still stripping forbidden headers.
+    let body = json!({
+        "model": "gpt-5.6-luna",
+        "input": "hello",
+        "prompt_cache_key": "ses_synthetic_session_0123456789abcdef"
+    })
+    .to_string();
+    let reply = post(&origin, RESPONSES, &body)
+        .header(
+            "x-opencode-session",
+            "ses_synthetic_session_0123456789abcdef",
+        )
+        .header("x-opencode-client", "cli")
+        .header("chatgpt-account-id", "acct_synthetic")
+        .header("originator", "codex_cli_rs")
+        .header("session_id", "ses_synthetic_session_0123456789abcdef")
+        .header("x-claude-code-session-id", "claude-only-header")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 200);
+    let captured = mock.take();
+    assert_eq!(
+        captured.headers.get("x-opencode-session").unwrap(),
+        "ses_synthetic_session_0123456789abcdef"
+    );
+    assert_eq!(captured.headers.get("x-opencode-client").unwrap(), "cli");
+    assert_eq!(
+        captured.headers.get("chatgpt-account-id").unwrap(),
+        "acct_synthetic"
+    );
+    assert_eq!(captured.headers.get("originator").unwrap(), "codex_cli_rs");
+    assert!(!captured.headers.contains_key("cookie"));
+    assert!(!captured.headers.contains_key("x-forwarded-host"));
+    assert!(!captured.headers.contains_key("x-api-key"));
+    assert!(!captured.headers.contains_key("x-claude-code-session-id"));
+    assert_eq!(captured.body, body);
+
+    // 2. Anthropic route forwards Claude Code & OpenCode session headers, not OpenAI-only headers.
+    let claude_body = r#"{"messages":[{"role":"user","content":"hello"}]}"#;
+    let claude_reply = post(&origin, MESSAGES, claude_body)
+        .header("x-claude-code-session-id", "claude_ses_001")
+        .header("x-opencode-session", "ses_001")
+        .header("chatgpt-account-id", "openai-only-header")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(claude_reply.status(), 200);
+    let claude_cap = mock.take();
+    assert_eq!(
+        claude_cap.headers.get("x-claude-code-session-id").unwrap(),
+        "claude_ses_001"
+    );
+    assert_eq!(
+        claude_cap.headers.get("x-opencode-session").unwrap(),
+        "ses_001"
+    );
+    assert!(!claude_cap.headers.contains_key("chatgpt-account-id"));
+    assert!(!claude_cap.headers.contains_key("openai-project"));
+
+    // 3. A real credential placed inside `prompt_cache_key` MUST still be scanned and blocked!
+    let leaked_key = json!({
+        "model": "gpt-5.6-luna",
+        "input": "hello",
+        "prompt_cache_key": "sk-ant-api03-SyntheticFixture00000001"
+    })
+    .to_string();
+    let blocked = post(&origin, RESPONSES, &leaked_key).send().await.unwrap();
+    assert_eq!(blocked.status(), 422);
+    assert!(mock.requests.lock().unwrap().is_empty());
+}

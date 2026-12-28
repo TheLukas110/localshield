@@ -215,12 +215,18 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
 | Repository-Bereinigung | DONE | 12 interne Berichte und Prüfprotokolle entfernt |
-| Proxy-Praxistest | DONE | Synthetisches Passwort erneut in Tool-Ausgabe sichtbar |
+| Proxy-Praxistest | DONE | Reale Coding-Agent-Blocker (Upstream-Pfadpräfix, Session-Header, `prompt_cache_key`, PEM-Doku-Platzhalter, Silent-Bypass) behoben; CLI vereinfacht (`run`/`env`/`--secrets`/`--provider`); Live-Nachweis mit OpenCode (`gpt-5.6-luna`, `deepseek-v4.1-flash`, `glm-5.3`) bestanden |
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
 
 - 2026-12-28 · Codex · Desktop-App, Backend, Packaging und GUI-CI entfernt. CLI-Installation im README, Laufzeit-Audit aus Git entfernt. CI prüft Format, Clippy, Workspace-Tests und MSRV.
+
+- 2026-12-27 · Codex · In `apps/desktop/ui/{index.html,styles.css,app.js}` globale Tokens, Navigation, Status und Live-Feed umgesetzt. `apps/desktop/tests/test_live_feed.py` reproduzierte vor dem Fix den verworfenen Pausenstatus. Die WebView zeigt Status und Feed jetzt unabhängig an. IPC und Rust unverändert. Offline bestanden Format, Clippy, Workspace-Tests (635 bestanden, 2 ignoriert), Tauri-Check und -Tests (10), JS-Syntax und der WebKitGTK-Regressionstest. DE/EN bei 390, 820, 1080 und 1280 px mit synthetischen Daten geprüft, einschließlich Lade-, Leer- und Fehlerzuständen sowie 100 Ereignissen. Eingebettete Dateien in `apps/desktop/src-tauri/target/release/localshield-desktop` verifiziert. Die übrigen Ansichten bleiben außerhalb der Referenzabnahme. Installer wurden nicht neu gebaut.
+
+- 2026-12-27 · Antigravity · Praxis-Ursachenanalyse und Fixes für reale Coding-Agenten (OpenCode/Luna, Codex, Claude Code): (1) `localshield-proxy` akzeptiert nun HTTPS-/Loopback-Upstream-Basis-URLs mit Pfadpräfix (z. B. `https://opencode.ai/zen/go/v1`, `https://openrouter.ai/api/v1`) inkl. Pfad-Traversal-Schutz, reicht Provider-/Session-Header (`x-opencode-*`, `chatgpt-account-id`, `originator`, `x-claude-code-session-id` usw.) strikt isoliert durch und verhindert den Fehlblock auf Root-`prompt_cache_key` bei Responses/Chat-Completions (echte Secrets im Feld bleiben blockiert). (2) `localshield-detector` stürzt bei PEM-Doku-Platzhaltern wie `` `-----BEGIN ... PRIVATE KEY-----` `` (z. B. in `HANDOFF.md`) nicht mehr mit HTTP 503 ab; echte oder unvollständige PEM-Keys blockieren weiterhin fail-closed. (3) `localshield-cli` vereinfacht um `localshield run` (`wrap`) mit ephemeralem `127.0.0.1`-Proxy, Auto-Konfiguration (`OPENCODE_CONFIG_CONTENT`, `opencode --standalone`, `codex -c`, `NO_PROXY`, Provider-Erkennung) und 0-Request-Bypass-Warnung, `localshield env` (`sh`/`fish`/`powershell`), `--secrets block|redact` (einseitige Platzhalter, bei Team-Policies fail-closed gesperrt), `--provider` und `--upstream`. (4) Regressionstests ergänzt und live über Wire-Tap mit `opencode-go/gpt-5.6-luna`, `opencode-go/deepseek-v4.1-flash` und `opencode-go/glm-5.3` verifiziert: `.env` kommt ausschließlich als `<ENV_SECRET_1>` an (0 Klartext auf Leitung, Stdout und Audit) bzw. wird unter `--secrets block` mit HTTP 422 geblockt. `README.md` aktualisiert.
+
+- 2026-12-27 · Codex · Desktop-Release und aktuelle UI in WebKit mit synthetischen IPC-Antworten bei 390, 820, 1080 und 1280 px auf Deutsch und Englisch geprüft. Nur `DESIGN.md` und `HANDOFF.md` bearbeitet. Kontraste, Clippy und Workspace-Tests bestanden. `cargo fmt --all --check` meldete bestehende Abweichungen in `crates/localshield-cli/src/env_cmd.rs` und `crates/localshield-cli/src/run_cmd.rs`. Nächster Schritt sind globale Tokens und ausschließlich der Live-Feed. P0 vor der Korrektur als Regressionstest festhalten. Bei einem abgewiesenen Feed-Abruf verwirft `refreshAll` die gültige Statusantwort „Pausiert“ und zeigt weiterhin „Aktiv“.
 
 - 2026-12-27 · Codex · `.env` auf Platzhalter geprüft: keiner gefunden; Klartextwerte nicht ausgegeben.
 
@@ -237,6 +243,8 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 - 2026-12-27 · Codex · Vorabprüfung abgeschlossen. Regressionstests für CLI, Proxy, Parser und Audit ergänzt.
 
 - 2026-12-27 · Codex · Arbeitsprotokoll gekürzt, Berichte und alte Prüfausgaben entfernt, Links geprüft. Format und Clippy grün. Ein NER-Test überschritt im unoptimierten Build das Client-Timeout. Mit optimiertem Detector und Proxy (Stufe 2) bestanden 617 Tests einschließlich des Audit-Unterprozesses, 2 ignoriert. Offene Abnahmen siehe §9.1.
+
+- 2026-12-27 · Codex · GUI-Status nachgesehen: Tauri-v2-Desktop-Tray und WebView-UI sind laut Desktop-Doku implementiert; Build-/Startanleitung steht in `apps/desktop/README.md`. Keine Builds ausgeführt.
 
 ### 9.3 Offene Fragen
 

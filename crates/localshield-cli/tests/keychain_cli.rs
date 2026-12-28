@@ -380,6 +380,7 @@ async fn start_bound_with_keychain_preflights_fail_closed_and_injects_keys() {
         anthropic_keychain: Some("anthropic-api-key".into()),
         openai_keychain: Some("openai-api-key".into()),
         keychain_service: DEFAULT_KEYCHAIN_SERVICE.into(),
+        ..StartOptions::default()
     };
     let ner_off = NerCliOverrides {
         enabled: Some(false),

@@ -506,3 +506,191 @@ fn doctor_checks_loopback_audit_and_never_leaks_secrets() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn env_and_run_cli_ergonomics_and_silent_bypass_warning() {
+    // 1. `localshield env` renders loopback-only exports across shells and clients.
+    let sh_out = Command::new(BIN)
+        .args(["env", "-p", "9191"])
+        .output()
+        .unwrap();
+    assert_eq!(sh_out.status.code(), Some(0));
+    let sh_text = String::from_utf8(sh_out.stdout).unwrap();
+    assert!(sh_text.contains("export ANTHROPIC_BASE_URL=\"http://127.0.0.1:9191\""));
+    assert!(sh_text.contains("export OPENAI_BASE_URL=\"http://127.0.0.1:9191/v1\""));
+    assert!(sh_text.contains("NO_PROXY"));
+
+    let oc_out = Command::new(BIN)
+        .args(["env", "--port=9191", "--client=opencode", "--shell=fish"])
+        .output()
+        .unwrap();
+    assert_eq!(oc_out.status.code(), Some(0));
+    let oc_text = String::from_utf8(oc_out.stdout).unwrap();
+    assert!(oc_text.contains("set -gx OPENCODE_CONFIG_CONTENT '"));
+    assert!(oc_text.contains("http://127.0.0.1:9191/v1"));
+    assert!(oc_text.contains("opencode-go"));
+
+    let ps_out = Command::new(BIN)
+        .args(["env", "--shell", "powershell", "--client", "claude"])
+        .output()
+        .unwrap();
+    assert_eq!(ps_out.status.code(), Some(0));
+    let ps_text = String::from_utf8(ps_out.stdout).unwrap();
+    assert!(ps_text.contains("$env:ANTHROPIC_BASE_URL = \"http://127.0.0.1:8080\""));
+    assert!(!ps_text.contains("OPENAI_BASE_URL"));
+
+    // BS-28: unknown flags with inline secret values must never echo the value.
+    let bad_env = Command::new(BIN)
+        .args(["env", "--mystery=NeverEchoSecret123"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_env.status.code(), Some(2));
+    assert!(
+        !String::from_utf8_lossy(&bad_env.stderr).contains("NeverEchoSecret123"),
+        "unknown flag value leaked to stderr"
+    );
+
+    // 2. `localshield run` wrapping a command that sends 0 LLM requests must emit
+    // a loud silent-bypass warning on stderr and propagate exit code 0.
+    let dir = temp_dir("run-bypass-warn");
+    let audit_log = dir.join("audit.jsonl");
+    let run_out = Command::new(BIN)
+        .args([
+            "run",
+            "--no-ner",
+            "--secrets",
+            "redact",
+            "--audit-log",
+            audit_log.to_str().unwrap(),
+            "--",
+            BIN,
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(run_out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(stdout.contains("localshield "));
+    assert!(
+        stderr.contains("WARNING: 0 LLM requests passed through localshield"),
+        "expected silent-bypass warning on stderr, got: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn secrets_redact_mode_replaces_env_secret_one_way_over_prefixed_upstream() {
+    let dir = temp_dir("secrets-redact");
+    let audit_log = dir.join("audit.jsonl");
+
+    // Mock upstream mounted under a path prefix (like https://opencode.ai/zen/go/v1)
+    // that echoes whatever placeholder it receives back in the assistant message.
+    let captured_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_clone = Arc::clone(&captured_bodies);
+    let paths_clone = Arc::clone(&captured_paths);
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+
+    let mock_app = Router::new().fallback(move |req: axum::extract::Request| {
+        let bodies = Arc::clone(&bodies_clone);
+        let paths = Arc::clone(&paths_clone);
+        async move {
+            let (parts, body) = req.into_parts();
+            let raw = axum::body::to_bytes(body, 2 * 1024 * 1024).await.unwrap();
+            let text = String::from_utf8(raw.to_vec()).unwrap();
+            paths.lock().unwrap().push(parts.uri.to_string());
+            bodies.lock().unwrap().push(text);
+            (
+                [("content-type", "application/json")],
+                r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"DB_PASSWORD is <ENV_SECRET_1>"}]}]}"#,
+            )
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let upstream_prefixed = format!("http://{mock_addr}/zen/go/v1");
+    let opts = StartOptions {
+        port: 0,
+        bind: "127.0.0.1".to_owned(),
+        anthropic_upstream: upstream_prefixed.clone(),
+        openai_upstream: upstream_prefixed,
+        preset: Some(localshield_vault::PolicyPreset::DevStrict),
+        secret_action: Some(localshield_core::Action::RedactOneWay),
+        audit_log: Some(audit_log.clone()),
+        session_id: "redact-test".to_owned(),
+        quiet: true,
+        anthropic_keychain: None,
+        openai_keychain: None,
+        keychain_service: localshield_vault::DEFAULT_KEYCHAIN_SERVICE.to_owned(),
+    };
+    let bound = start_bound(&opts)
+        .await
+        .expect("bind proxy with redact mode");
+    let proxy_addr = bound.addr;
+    tokio::spawn(async move {
+        let _ = bound.server.serve().await;
+    });
+
+    let synthetic_secret = "Fixture-5afd79917657a453ee462cfda5708e7f";
+    let request_body = serde_json::json!({
+        "model": "gpt-5.6-luna",
+        "prompt_cache_key": "ses_synthetic_e2e_0001",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": "call_read_env",
+                "output": format!("# Password\nDB_PASSWORD={synthetic_secret}\n")
+            }
+        ]
+    })
+    .to_string();
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let res = client
+        .post(format!("http://{proxy_addr}/v1/responses"))
+        .header("content-type", "application/json")
+        .header("x-opencode-session", "ses_synthetic_e2e_0001")
+        .body(request_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let reply_text = res.text().await.unwrap();
+
+    // 1. Upstream received ONLY the placeholder on `/zen/go/v1/responses`, NEVER the plaintext.
+    let sent_path = captured_paths.lock().unwrap().pop().unwrap();
+    let sent_body = captured_bodies.lock().unwrap().pop().unwrap();
+    assert_eq!(sent_path, "/zen/go/v1/responses");
+    assert!(
+        sent_body.contains("<ENV_SECRET_1>"),
+        "expected <ENV_SECRET_1> upstream, got: {sent_body}"
+    );
+    assert!(
+        !sent_body.contains(synthetic_secret),
+        "plaintext secret leaked upstream!"
+    );
+
+    // 2. Because secrets use RedactOneWay, the assistant reply MUST stay `<ENV_SECRET_1>`
+    // and MUST NOT rehydrate the secret back into chat output!
+    assert!(reply_text.contains("<ENV_SECRET_1>"));
+    assert!(
+        !reply_text.contains(synthetic_secret),
+        "one-way secret must never be rehydrated into chat text!"
+    );
+
+    // 3. Audit log on disk has zero plaintext and valid hash chain.
+    let raw_audit = fs::read_to_string(&audit_log).unwrap();
+    assert!(!raw_audit.contains(synthetic_secret));
+    assert!(raw_audit.contains("<ENV_SECRET_1>"));
+    let verify = Command::new(BIN)
+        .args(["audit", "verify", "--log", audit_log.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(verify.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}

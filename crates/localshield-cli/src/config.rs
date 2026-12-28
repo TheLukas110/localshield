@@ -112,6 +112,20 @@ impl LoadedPolicy {
         Ok(label)
     }
 
+    /// Overrides `default_secret_action` from a CLI flag (`--secrets block|redact`).
+    ///
+    /// Fails closed when a signed team policy is active so local flags can never weaken
+    /// enforced enterprise policy rules.
+    pub fn with_secret_action(mut self, action: localshield_core::Action) -> Result<Self, String> {
+        if self.team_expiry.is_some() {
+            return Err("unsigned policy layers and overrides conflict with team policy".into());
+        }
+        let mut cfg = self.policy.config().clone();
+        cfg.default_secret_action = action;
+        self.policy = RulePolicyEngine::new(cfg).map_err(|e| e.to_string())?;
+        Ok(self)
+    }
+
     /// Builds the unified multi-stage detector chain (`Stage 1 -> Dictionary -> Stage 2 NER`).
     pub fn detectors(self) -> (Vec<Arc<dyn Detector>>, RulePolicyEngine) {
         let stage1 = if self.policy.config().allowlist_private_ips {

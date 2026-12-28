@@ -469,3 +469,37 @@ fn nested_assignments_have_bounded_memory_cost() {
         .unwrap_err();
     assert_eq!(ShieldError::from(error).http_status(), 503);
 }
+
+#[test]
+fn pem_doc_placeholders_do_not_crash_while_real_unterminated_keys_still_fail_closed() {
+    // Documentation references (such as HANDOFF.md) mention placeholder PEM markers without a key body.
+    for doc in [
+        "Detects `-----BEGIN ... PRIVATE KEY-----` blocks in Stage 1.",
+        "Format: -----BEGIN <TYPE> PRIVATE KEY-----",
+        "Pattern: -----BEGIN * PRIVATE KEY-----",
+    ] {
+        let found = Stage1Detector::default()
+            .detect(&ScanInput::new(doc, Gate::ToolResult))
+            .unwrap();
+        assert!(found.is_empty(), "unexpected finding for doc text: {doc}");
+    }
+
+    // Real unterminated PEM headers/blocks or placeholder headers followed by base64 key material
+    // or an END marker MUST still fail closed with HTTP 503.
+    for real_or_malformed in [
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----\nSyntheticFixture",
+        "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKg=",
+        "-----BEGIN ... PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKg=",
+        "-----BEGIN ... PRIVATE KEY-----\n-----END PRIVATE KEY-----",
+    ] {
+        let err = Stage1Detector::default()
+            .detect(&ScanInput::new(real_or_malformed, Gate::ToolResult))
+            .unwrap_err();
+        assert_eq!(
+            ShieldError::from(err).http_status(),
+            503,
+            "expected fail-closed 503 for: {real_or_malformed}"
+        );
+    }
+}

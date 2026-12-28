@@ -10,9 +10,15 @@ Wenn ein Coding-Agent eine Rechnung liest, kann er deren Inhalt an ein Sprachmod
 
 ### Schnellstart
 
-1. Installiere Rust stable mit [rustup](https://rustup.rs/) und führe im geklonten Repository den [Build und Beispielscan](#commands) aus. Der erste Build kann die native ONNX Runtime herunterladen. Der Scan einer synthetischen IBAN braucht keinen API-Schlüssel und meldet `redact_reversible` (Exit-Code 1 für einen Fund).
-2. Starte den Proxy mit dem zweiten Befehlsblock und lass das Terminal offen. Er lauscht auf `127.0.0.1:8080`.
-3. Setze in einem zweiten Terminal die [Basis-URL](#clients) für deinen Client und starte ihn dort mit seiner üblichen Authentifizierung. Nutze für einen ersten Test synthetische Daten. Prüfe anschließend das [Audit-Log](#audit).
+1. Installiere Rust stable mit [rustup](https://rustup.rs/) und baue das CLI (`cargo install --locked --path crates/localshield-cli`). Der erste Build kann die native ONNX Runtime herunterladen.
+2. Starte deinen Coding-Agenten direkt über **`localshield run`** — der Proxy bindet automatisch auf einem freien `127.0.0.1`-Port, setzt die Client-Konfiguration (inkl. `NO_PROXY`, OpenCode `--standalone` + `OPENCODE_CONFIG_CONTENT` sowie Codex-Basis-URL) und meldet am Ende, wie viele Anfragen geprüft wurden:
+   ```bash
+   localshield run --secrets redact -- claude
+   localshield run --secrets redact -- codex
+   localshield run --secrets redact --provider opencode-go -- opencode run "Lies .beispiel.env"
+   ```
+   Ohne `--secrets redact` blockiert die Standardrichtlinie erkannte Secrets mit HTTP 422 (`--secrets block`). Mit `--secrets redact` sieht das Modell nur Platzhalter wie `<ENV_SECRET_1>`, die einseitig maskiert bleiben und nie zurück in Antworten eingesetzt werden.
+3. Alternativ kannst du den Proxy separat starten (`localshield start`) und in einem zweiten Terminal mit `eval "$(localshield env)"` die passenden Umgebungsvariablen setzen. Prüfe anschließend das [Audit-Log](#audit).
 
 ### Schutzumfang und Grenzen
 
@@ -31,9 +37,15 @@ When a coding agent reads an invoice, it may send the contents to a language mod
 
 ### Quick start
 
-1. Install stable Rust with [rustup](https://rustup.rs/) and run the [build and sample scan](#commands) from the cloned repository. The first build may download the native ONNX Runtime. The scan uses a synthetic IBAN, requires no API key and reports `redact_reversible` (exit code 1 for a finding).
-2. Start the proxy using the second command block and leave the terminal open. It listens on `127.0.0.1:8080`.
-3. In a second terminal, set the [base URL](#clients) for your client and launch it there with its usual authentication. Use synthetic data for your first request, then check the [audit log](#audit).
+1. Install stable Rust with [rustup](https://rustup.rs/) and build the CLI (`cargo install --locked --path crates/localshield-cli`). The first build may download the native ONNX Runtime.
+2. Launch your coding agent directly through **`localshield run`** — it binds an ephemeral `127.0.0.1` port, configures the client automatically (including `NO_PROXY`, OpenCode `--standalone` + `OPENCODE_CONFIG_CONTENT`, and Codex base URL), and warns if zero LLM requests passed through the proxy:
+   ```bash
+   localshield run --secrets redact -- claude
+   localshield run --secrets redact -- codex
+   localshield run --secrets redact --provider opencode-go -- opencode run "Read .beispiel.env"
+   ```
+   Without `--secrets redact`, the default policy blocks detected secrets with HTTP 422 (`--secrets block`). With `--secrets redact`, the model only sees one-way placeholders such as `<ENV_SECRET_1>` that are never restored into model output.
+3. Alternatively, start the proxy separately (`localshield start`) and configure another shell with `eval "$(localshield env)"`. Then inspect the [audit log](#audit).
 
 ### Scope and limitations
 
@@ -48,27 +60,40 @@ Testing so far uses synthetic data and simulated upstreams. Independent field te
 
 ## Commands
 
-**Build und lokaler Scan / Build and local scan** · Bash
+**Agent direkt schützen (empfohlen) / Wrap an agent directly (recommended)** · Bash
 
 ```bash
 cargo install --locked --path crates/localshield-cli
+localshield run --secrets redact -- claude
+localshield run --secrets redact -- codex
+localshield run --secrets redact --provider opencode-go -- opencode
+```
+
+**Lokaler Scan ohne API-Schlüssel / Local scan without an API key**
+
+```bash
 printf '%s\n' 'IBAN DE89 3704 0044 0532 0130 00' | localshield scan - --hint prose
 ```
 
-**Proxy starten / Start the proxy**
+**Proxy separat starten & Shell konfigurieren / Start proxy separately & configure shell**
 
 ```bash
-localshield start --audit-log ./localshield-audit.jsonl
+localshield start --secrets redact --audit-log ./localshield-audit.jsonl
+# Im zweiten Terminal / In a second terminal:
+eval "$(localshield env)"
 ```
 
 ### Clients
 
-Eine URL pro Client / One URL per client
+`localshield run` konfiguriert Claude Code, Codex und OpenCode automatisch. Für eine manuelle Shell-Sitzung gibt `localshield env --client <all|claude|openai|codex|opencode>` die passenden Exports aus:
 
-| Client | Bash | API |
+| Client | Basis-Konfiguration / Base configuration | API |
 | --- | --- | --- |
 | Claude Code | `export ANTHROPIC_BASE_URL=http://127.0.0.1:8080` | `/v1/messages` |
-| OpenAI-kompatibel / OpenAI-compatible | `export OPENAI_BASE_URL=http://127.0.0.1:8080/v1` | `/v1/responses`, `/v1/chat/completions` |
+| OpenAI / Codex | `export OPENAI_BASE_URL=http://127.0.0.1:8080/v1` (Codex zusätzlich `-c model_providers.openai.base_url=...`) | `/v1/responses`, `/v1/chat/completions` |
+| OpenCode | `eval "$(localshield env --client opencode)"` und `opencode --standalone ...` | `/v1/responses`, `/v1/chat/completions`, `/v1/messages` |
+
+Weitere Provider-Presets für `run` und `start`: `--provider default|opencode-go|opencode-zen|openrouter|codex-chatgpt` oder `--upstream <https-url>` (unterstützt Basis-URLs mit Pfadpräfix wie `https://opencode.ai/zen/go/v1`).
 
 ### Audit
 

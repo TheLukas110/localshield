@@ -10,8 +10,10 @@ pub mod args;
 pub mod audit_cmd;
 pub mod config;
 pub mod doctor;
+pub mod env_cmd;
 pub mod keychain_cmd;
 pub mod mcp;
+pub mod run_cmd;
 pub mod scan;
 mod shutdown;
 pub mod start;
@@ -22,7 +24,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use localshield_core::{AuditAction, Gate};
+use localshield_core::{Action, AuditAction, Gate};
 use localshield_vault::PolicyPreset;
 
 use crate::args::{Command, parse_args};
@@ -47,6 +49,8 @@ where
         }
         Ok(Command::PolicyPull) => team::execute(),
         Ok(Command::Start(opts, ner)) => start::execute_with_ner(opts, ner),
+        Ok(Command::Run(opts, ner)) => run_cmd::execute(opts, ner),
+        Ok(Command::Env(opts)) => env_cmd::execute(opts),
         Ok(Command::Scan(opts)) => scan::execute(opts),
         Ok(Command::Audit(opts)) => audit_cmd::execute(opts),
         Ok(Command::Doctor(opts)) => doctor::execute(opts),
@@ -87,6 +91,15 @@ fn env_path(name: &str) -> Option<PathBuf> {
 
 fn home_path() -> Option<PathBuf> {
     env_path("HOME").or_else(|| env_path("USERPROFILE"))
+}
+
+/// Parses `--secrets <block|redact>` into a secret [`Action`].
+pub fn parse_secret_mode(raw: &str) -> Result<Action, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "block" => Ok(Action::Block),
+        "redact" | "redact-oneway" | "redact_oneway" | "placeholder" => Ok(Action::RedactOneWay),
+        _ => Err("invalid --secrets mode (expected block or redact)".into()),
+    }
 }
 
 /// Parses a built-in [`PolicyPreset`] name.

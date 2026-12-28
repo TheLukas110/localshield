@@ -120,6 +120,30 @@ fn jwt(text: &str) -> Option<usize> {
     Some(text.len() - tail.len() + signature)
 }
 
+fn is_pem_doc_placeholder(prefix: &str) -> bool {
+    matches!(prefix, "..." | "…" | "*")
+        || (prefix.starts_with('<')
+            && prefix.ends_with('>')
+            && prefix.len() > 2
+            && prefix[1..prefix.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.')))
+}
+
+fn looks_like_pem_body_after(after_header: &str) -> bool {
+    if after_header.contains("-----END ") {
+        return true;
+    }
+    let Some((_, tail)) = after_header.split_once('\n') else {
+        return false;
+    };
+    let next_line = tail.lines().next().unwrap_or_default().trim();
+    next_line.len() >= 32
+        && next_line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+}
+
 fn private_key(text: &str) -> Result<Option<usize>, DetectorError> {
     let Some(rest) = text.strip_prefix("-----BEGIN ") else {
         return Ok(None);
@@ -138,6 +162,15 @@ fn private_key(text: &str) -> Result<Option<usize>, DetectorError> {
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b' ' | b'-'))
     {
+        let prefix = label.strip_suffix("PRIVATE KEY").unwrap_or_default().trim();
+        if let Some((header_label, after_header)) = rest.split_once("-----") {
+            if header_label == label
+                && is_pem_doc_placeholder(prefix)
+                && !looks_like_pem_body_after(after_header)
+            {
+                return Ok(None);
+            }
+        }
         return Err(failure("invalid private key label"));
     }
     let footer = format!("-----END {label}-----");

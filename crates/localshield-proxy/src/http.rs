@@ -228,19 +228,21 @@ pub(crate) async fn forward(
         return Err(Failure::Stopped);
     }
     let (parts, body) = request.into_parts();
-    let (protocol, mut url, provider_headers): (_, _, &[&str]) = match parts.uri.path() {
+    let (protocol, base_url, provider_headers): (_, _, &[&str]) = match parts.uri.path() {
         "/v1/messages" => (
             Protocol::Anthropic,
-            proxy.anthropic,
+            &proxy.anthropic,
             &[
                 "x-api-key",
                 "anthropic-version",
                 "anthropic-beta",
                 "anthropic-dangerous-direct-browser-access",
+                "x-claude-code-session-id",
+                "x-app",
             ],
         ),
-        "/v1/chat/completions" => (Protocol::ChatCompletions, proxy.openai, OPENAI_HEADERS),
-        "/v1/responses" => (Protocol::Responses, proxy.openai, OPENAI_HEADERS),
+        "/v1/chat/completions" => (Protocol::ChatCompletions, &proxy.openai, OPENAI_HEADERS),
+        "/v1/responses" => (Protocol::Responses, &proxy.openai, OPENAI_HEADERS),
         _ => return Err(malformed().into()),
     };
     if !media_type(&parts.headers)?.eq_ignore_ascii_case("application/json")
@@ -248,15 +250,29 @@ pub(crate) async fn forward(
     {
         return Err(malformed().into());
     }
+    let mut url = crate::join_endpoint(base_url, parts.uri.path());
     match parts.uri.query() {
         None => (),
         Some("beta=true") if protocol == Protocol::Anthropic => url.set_query(Some("beta=true")),
         _ => return Err(malformed().into()),
     }
-    url.set_path(parts.uri.path());
     let mut headers = passthrough(
         &parts.headers,
-        &["authorization", "accept", "user-agent", "idempotency-key"],
+        &[
+            "authorization",
+            "accept",
+            "user-agent",
+            "idempotency-key",
+            "x-opencode-session",
+            "x-opencode-session-id",
+            "x-opencode-client",
+            "x-opencode-org-id",
+            "x-opencode-project",
+            "x-session-id",
+            "x-session-affinity",
+            "http-referer",
+            "x-title",
+        ],
     )?;
     headers.extend(passthrough(&parts.headers, provider_headers)?);
     let input = tokio::select! {
@@ -502,6 +518,11 @@ const OPENAI_HEADERS: &[&str] = &[
     "openai-project",
     "openai-beta",
     "x-client-request-id",
+    "chatgpt-account-id",
+    "originator",
+    "session_id",
+    "x-codex-turn-metadata",
+    "x-codex-beta-features",
 ];
 
 async fn read_json(

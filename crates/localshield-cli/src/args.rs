@@ -4,13 +4,13 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use localshield_audit::{AuditFilter, ExportFormat};
-use localshield_core::{ContentHint, Gate};
+use localshield_core::{Action, ContentHint, Gate};
 use localshield_vault::{
     CredentialRef, DEFAULT_KEYCHAIN_SERVICE, McpHttpAuthScheme, McpStdioEnvBinding, PolicyPreset,
 };
 
 use crate::config::NerCliOverrides;
-use crate::{parse_action, parse_gate, parse_preset};
+use crate::{parse_action, parse_gate, parse_preset, parse_secret_mode};
 
 /// Default loopback port for `localshield start` and `localshield doctor`.
 pub const DEFAULT_PORT: u16 = 8080;
@@ -44,6 +44,148 @@ impl OutputFormat {
     }
 }
 
+/// Built-in upstream provider presets for `--provider`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderPreset {
+    /// Standard OpenAI API (`https://api.openai.com`).
+    OpenAi,
+    /// Standard Anthropic Messages API (`https://api.anthropic.com`).
+    Anthropic,
+    /// OpenCode Go gateway (`https://opencode.ai/zen/go/v1`).
+    OpenCodeGo,
+    /// OpenCode Zen gateway (`https://opencode.ai/zen/v1`).
+    OpenCodeZen,
+    /// OpenRouter unified gateway (`https://openrouter.ai/api/v1`).
+    OpenRouter,
+    /// OpenAI Codex ChatGPT backend (`https://chatgpt.com/backend-api/codex`).
+    CodexChatGpt,
+}
+
+impl ProviderPreset {
+    /// Parses a provider preset name.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "openai" => Ok(Self::OpenAi),
+            "anthropic" => Ok(Self::Anthropic),
+            "opencode-go" | "opencode" => Ok(Self::OpenCodeGo),
+            "opencode-zen" => Ok(Self::OpenCodeZen),
+            "openrouter" => Ok(Self::OpenRouter),
+            "codex-chatgpt" | "chatgpt" => Ok(Self::CodexChatGpt),
+            _ => Err(
+                "invalid --provider (expected openai, anthropic, opencode-go, opencode-zen, openrouter or codex-chatgpt)"
+                    .into(),
+            ),
+        }
+    }
+
+    /// Upstream base URL for OpenAI-compatible routes.
+    pub const fn openai_upstream(self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::Anthropic => DEFAULT_OPENAI_UPSTREAM,
+            Self::OpenCodeGo => "https://opencode.ai/zen/go/v1",
+            Self::OpenCodeZen => "https://opencode.ai/zen/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::CodexChatGpt => "https://chatgpt.com/backend-api/codex",
+        }
+    }
+
+    /// Upstream base URL for Anthropic-compatible routes.
+    pub const fn anthropic_upstream(self) -> &'static str {
+        match self {
+            Self::OpenAi | Self::Anthropic | Self::CodexChatGpt => DEFAULT_ANTHROPIC_UPSTREAM,
+            Self::OpenCodeGo => "https://opencode.ai/zen/go/v1",
+            Self::OpenCodeZen => "https://opencode.ai/zen/v1",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+        }
+    }
+}
+
+/// Target shell syntax for `localshield env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellFormat {
+    /// POSIX `sh` / `bash` / `zsh`.
+    Sh,
+    /// Fish shell.
+    Fish,
+    /// Windows PowerShell / `pwsh`.
+    PowerShell,
+}
+
+impl ShellFormat {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "sh" | "bash" | "zsh" | "posix" => Ok(Self::Sh),
+            "fish" => Ok(Self::Fish),
+            "powershell" | "pwsh" | "ps" => Ok(Self::PowerShell),
+            _ => Err("invalid --shell (expected sh, fish or powershell)".into()),
+        }
+    }
+}
+
+/// Client filter for `localshield env`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvClient {
+    /// Export both Anthropic and OpenAI variables.
+    All,
+    /// Claude Code (`ANTHROPIC_BASE_URL`).
+    Claude,
+    /// Generic OpenAI-compatible client (`OPENAI_BASE_URL`).
+    OpenAi,
+    /// OpenAI Codex CLI (`OPENAI_BASE_URL`).
+    Codex,
+    /// OpenCode (`OPENAI_BASE_URL` + `OPENCODE_CONFIG_CONTENT`).
+    OpenCode,
+}
+
+impl EnvClient {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "claude" | "claude-code" => Ok(Self::Claude),
+            "openai" => Ok(Self::OpenAi),
+            "codex" => Ok(Self::Codex),
+            "opencode" | "opencode-go" => Ok(Self::OpenCode),
+            _ => Err("invalid --client (expected all, claude, openai, codex or opencode)".into()),
+        }
+    }
+}
+
+/// Options for `localshield env`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvOptions {
+    /// Loopback proxy port (default: 8080).
+    pub port: u16,
+    /// Target shell syntax.
+    pub shell: ShellFormat,
+    /// Target client set.
+    pub client: EnvClient,
+}
+
+impl Default for EnvOptions {
+    fn default() -> Self {
+        Self {
+            port: DEFAULT_PORT,
+            shell: ShellFormat::Sh,
+            client: EnvClient::All,
+        }
+    }
+}
+
+/// Options for `localshield run` (`wrap`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Underlying loopback proxy options (defaults to ephemeral port `0`).
+    pub start: StartOptions,
+    /// Child argv (`command[0]` is executable).
+    pub command: Vec<OsString>,
+    /// Auto-configure agent env/args (`--standalone`, `OPENCODE_CONFIG_CONTENT`, etc.).
+    pub auto_config: bool,
+    /// Whether an explicit upstream/provider flag was passed by the user.
+    pub explicit_upstream: bool,
+    /// Selected built-in provider preset, if any.
+    pub provider: Option<ProviderPreset>,
+}
+
 /// Options for `localshield start`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartOptions {
@@ -51,12 +193,14 @@ pub struct StartOptions {
     pub port: u16,
     /// Bind address (must be `127.0.0.1`).
     pub bind: String,
-    /// Fixed Anthropic API origin.
+    /// Fixed Anthropic API origin or base URL.
     pub anthropic_upstream: String,
-    /// Fixed OpenAI API origin.
+    /// Fixed OpenAI API origin or base URL.
     pub openai_upstream: String,
     /// Explicit preset override; `None` uses the configured preset or dev-strict.
     pub preset: Option<PolicyPreset>,
+    /// Optional secret handling override (`Action::Block` or `Action::RedactOneWay`).
+    pub secret_action: Option<Action>,
     /// Optional explicit audit log path.
     pub audit_log: Option<PathBuf>,
     /// Vault session id.
@@ -79,6 +223,7 @@ impl Default for StartOptions {
             anthropic_upstream: DEFAULT_ANTHROPIC_UPSTREAM.to_owned(),
             openai_upstream: DEFAULT_OPENAI_UPSTREAM.to_owned(),
             preset: None,
+            secret_action: None,
             audit_log: None,
             session_id: DEFAULT_SESSION_ID.to_owned(),
             quiet: false,
@@ -206,6 +351,10 @@ pub enum Command {
     PolicyPull,
     /// Start the loopback HTTP privacy proxy.
     Start(StartOptions, NerCliOverrides),
+    /// Run a coding agent wrapped in an ephemeral loopback proxy.
+    Run(RunOptions, NerCliOverrides),
+    /// Print shell export statements for an already-running proxy.
+    Env(EnvOptions),
     /// Dry-run audit of files or directories.
     Scan(ScanOptions),
     /// Show, verify or export hash-chained audit logs.
@@ -223,14 +372,20 @@ pub fn main_help() -> String {
     format!(
         "localshield {}\n\
          Local, reversible PII & secret firewall proxy for coding agents.\n\n\
+         QUICK START:\n\
+             localshield run -- claude\n\
+             localshield run --secrets redact -- opencode run -m opencode-go/gpt-5.6-luna \"...\"\n\
+             eval \"$(localshield env)\"\n\n\
          USAGE:\n\
              localshield <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
-             policy pull  Fetch and verify the signed team policy (team/trust.toml)\n\
-             start      Start the loopback proxy (127.0.0.1)\n\
+             run        Run a coding agent behind an ephemeral loopback proxy (alias: wrap)\n\
+             start      Start a persistent loopback proxy (127.0.0.1)\n\
+             env        Print shell exports (`eval \"$(localshield env)\"`)\n\
              scan       Dry-run audit of files, repositories or stdin\n\
              audit      Show, verify and export audit receipts\n\
              doctor     Check client environment configuration\n\
+             policy pull  Fetch and verify the signed team policy (team/trust.toml)\n\
              keychain   Manage upstream & MCP credentials in the OS keychain\n\
              mcp-wrap   Wrap a local stdio MCP server\n\
              mcp-proxy  Proxy a Streamable HTTP MCP server\n\n\
@@ -245,10 +400,13 @@ fn start_help() -> String {
     format!(
         "USAGE:\n    localshield start [OPTIONS]\n\n\
          OPTIONS:\n\
-             --port <PORT>                 Loopback port (default: {DEFAULT_PORT})\n\
+             -p, --port <PORT>             Loopback port (default: {DEFAULT_PORT})\n\
              --bind <ADDR>                 Bind address (only {DEFAULT_BIND} is supported)\n\
-             --anthropic-upstream <URL>    Anthropic API origin (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
-             --openai-upstream <URL>       OpenAI API origin (default: {DEFAULT_OPENAI_UPSTREAM})\n\
+             --provider <NAME>             Preset upstream: openai | anthropic | opencode-go | opencode-zen | openrouter | codex-chatgpt\n\
+             --upstream <URL>              Unified upstream base URL (sets both OpenAI & Anthropic)\n\
+             --anthropic-upstream <URL>    Anthropic API base URL (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
+             --openai-upstream <URL>       OpenAI API base URL (default: {DEFAULT_OPENAI_UPSTREAM})\n\
+             --secrets <MODE>              block (HTTP 422) | redact (one-way <TYPE_N> placeholders)\n\
              --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
              --no-ner                      Disable Stage 2 CPU ONNX NER (ultra-low-latency mode)\n\
              --ner                         Force-enable Stage 2 CPU ONNX NER\n\
@@ -261,7 +419,54 @@ fn start_help() -> String {
              --anthropic-keychain <REF>    Inject Anthropic x-api-key from OS keychain\n\
              --openai-keychain <REF>       Inject OpenAI Bearer token from OS keychain\n\
              --keychain-service <SVC>      OS keychain service namespace (default: {DEFAULT_KEYCHAIN_SERVICE})\n\
-             --quiet                       Suppress live per-event stderr summaries\n\
+             -q, --quiet                   Suppress live per-event stderr summaries\n\
+             -h, --help                    Print help\n"
+    )
+}
+
+fn run_help() -> String {
+    format!(
+        "USAGE:\n    localshield run [OPTIONS] [--] <COMMAND> [ARGS...]\n\n\
+         Starts an ephemeral loopback proxy on 127.0.0.1, auto-configures client routing\n\
+         (Claude Code, OpenCode, Codex, OpenAI-compatible), runs <COMMAND>, and shuts down.\n\n\
+         EXAMPLES:\n\
+             localshield run -- claude\n\
+             localshield run --secrets redact -- opencode run -m opencode-go/gpt-5.6-luna \"Check .env\"\n\
+             localshield run --provider openrouter -- codex\n\n\
+         OPTIONS:\n\
+             --secrets <MODE>              block (HTTP 422) | redact (one-way <TYPE_N> placeholders)\n\
+             --provider <NAME>             Preset upstream: openai | anthropic | opencode-go | opencode-zen | openrouter | codex-chatgpt\n\
+             --upstream <URL>              Unified upstream base URL (sets both OpenAI & Anthropic)\n\
+             --anthropic-upstream <URL>    Anthropic API base URL (default: {DEFAULT_ANTHROPIC_UPSTREAM})\n\
+             --openai-upstream <URL>       OpenAI API base URL (default: {DEFAULT_OPENAI_UPSTREAM})\n\
+             -p, --port <PORT>             Loopback port (default: 0 = ephemeral)\n\
+             --preset <PRESET>             dev-strict | dach-kmu-dsgvo | kanzlei-203-stgb\n\
+             --no-auto-config              Only inject base URL env vars; do not inject client flags/config\n\
+             --no-ner                      Disable Stage 2 CPU ONNX NER\n\
+             --ner                         Force-enable Stage 2 CPU ONNX NER\n\
+             --ner-model <PATH>            Custom local ONNX NER model (requires tokenizer + sha256)\n\
+             --ner-tokenizer <PATH>        WordPiece tokenizer.json for --ner-model\n\
+             --ner-sha256 <SHA256>         Expected 64-char hex SHA-256 of --ner-model\n\
+             Policy config: ~/.config/localshield/policy.toml (Windows: %USERPROFILE%\\.config\\localshield\\policy.toml) and .localshield.toml\n\
+             --audit-log <PATH>            Hash-chained JSONL audit log path\n\
+             --session <ID>                Vault session identifier (default: {DEFAULT_SESSION_ID})\n\
+             --anthropic-keychain <REF>    Inject Anthropic x-api-key from OS keychain\n\
+             --openai-keychain <REF>       Inject OpenAI Bearer token from OS keychain\n\
+             --keychain-service <SVC>      OS keychain service namespace (default: {DEFAULT_KEYCHAIN_SERVICE})\n\
+             -q, --quiet                   Suppress proxy status & summary lines on stderr\n\
+             -h, --help                    Print help\n"
+    )
+}
+
+fn env_help() -> String {
+    format!(
+        "USAGE:\n    localshield env [OPTIONS]\n\n\
+         Prints loopback-only shell exports for routing coding agents through `localshield start`.\n\
+         Example: eval \"$(localshield env)\"\n\n\
+         OPTIONS:\n\
+             -p, --port <PORT>             Loopback proxy port (default: {DEFAULT_PORT})\n\
+             --shell <SHELL>               sh | fish | powershell (default: sh)\n\
+             --client <CLIENT>             all | claude | openai | codex | opencode (default: all)\n\
              -h, --help                    Print help\n"
     )
 }
@@ -351,6 +556,8 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
         }
         "policy" => Err("expected: localshield policy pull".into()),
         "start" => parse_start(rest),
+        "run" | "wrap" => parse_run(rest),
+        "env" => parse_env(rest),
         "scan" => parse_scan(rest),
         "audit" => parse_audit(rest),
         "doctor" => parse_doctor(rest),
@@ -402,9 +609,106 @@ fn try_parse_ner_flag(
     }
 }
 
+fn apply_common_proxy_flag(
+    flag: &str,
+    inline: Option<&str>,
+    args: &[OsString],
+    idx: &mut usize,
+    opts: &mut StartOptions,
+    provider_out: &mut Option<ProviderPreset>,
+    explicit_upstream: &mut bool,
+) -> Result<bool, String> {
+    match flag {
+        "-q" | "--quiet" => {
+            reject_inline_value(inline, flag)?;
+            opts.quiet = true;
+            *idx += 1;
+            Ok(true)
+        }
+        "-p" | "--port" => {
+            let val = take_str(args, idx, inline, flag)?;
+            opts.port = val
+                .parse::<u16>()
+                .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
+            Ok(true)
+        }
+        "--bind" => {
+            opts.bind = take_str(args, idx, inline, flag)?.to_owned();
+            Ok(true)
+        }
+        "--provider" => {
+            let preset = ProviderPreset::parse(take_str(args, idx, inline, flag)?)?;
+            opts.openai_upstream = preset.openai_upstream().to_owned();
+            opts.anthropic_upstream = preset.anthropic_upstream().to_owned();
+            *provider_out = Some(preset);
+            *explicit_upstream = true;
+            Ok(true)
+        }
+        "--upstream" => {
+            let url = take_str(args, idx, inline, flag)?.to_owned();
+            opts.openai_upstream = url.clone();
+            opts.anthropic_upstream = url;
+            *explicit_upstream = true;
+            Ok(true)
+        }
+        "--anthropic-upstream" => {
+            opts.anthropic_upstream = take_str(args, idx, inline, flag)?.to_owned();
+            *explicit_upstream = true;
+            Ok(true)
+        }
+        "--openai-upstream" => {
+            opts.openai_upstream = take_str(args, idx, inline, flag)?.to_owned();
+            *explicit_upstream = true;
+            Ok(true)
+        }
+        "--secrets" => {
+            opts.secret_action = Some(parse_secret_mode(take_str(args, idx, inline, flag)?)?);
+            Ok(true)
+        }
+        "--preset" => {
+            opts.preset = Some(parse_preset(take_str(args, idx, inline, flag)?)?);
+            Ok(true)
+        }
+        "--audit-log" => {
+            opts.audit_log = Some(take_path(args, idx, inline, flag)?);
+            Ok(true)
+        }
+        "--session" => {
+            opts.session_id = take_str(args, idx, inline, flag)?.to_owned();
+            Ok(true)
+        }
+        "--anthropic-keychain" => {
+            opts.anthropic_keychain = Some(take_str(args, idx, inline, flag)?.to_owned());
+            Ok(true)
+        }
+        "--openai-keychain" => {
+            opts.openai_keychain = Some(take_str(args, idx, inline, flag)?.to_owned());
+            Ok(true)
+        }
+        "--keychain-service" => {
+            opts.keychain_service = take_str(args, idx, inline, flag)?.to_owned();
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn validate_start_options(opts: &StartOptions, ner: &NerCliOverrides) -> Result<(), String> {
+    crate::config::validate_ner_cli(ner)?;
+    if let Some(ref raw) = opts.anthropic_keychain {
+        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref raw) = opts.openai_keychain {
+        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 fn parse_start(args: &[OsString]) -> Result<Command, String> {
     let mut opts = StartOptions::default();
     let mut ner = NerCliOverrides::default();
+    let mut provider = None;
+    let mut explicit_upstream = false;
     let mut i = 0;
     while i < args.len() {
         let tok = token(os_str(&args[i])?);
@@ -412,42 +716,21 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
         if try_parse_ner_flag(flag, tok.inline, args, &mut i, &mut ner)? {
             continue;
         }
+        if apply_common_proxy_flag(
+            flag,
+            tok.inline,
+            args,
+            &mut i,
+            &mut opts,
+            &mut provider,
+            &mut explicit_upstream,
+        )? {
+            continue;
+        }
         match flag {
             "-h" | "--help" => {
                 reject_inline_value(tok.inline, flag)?;
                 return Ok(Command::Help(start_help()));
-            }
-            "--quiet" => {
-                reject_inline_value(tok.inline, flag)?;
-                opts.quiet = true;
-                i += 1;
-            }
-            "--port" => {
-                let val = take_str(args, &mut i, tok.inline, flag)?;
-                opts.port = val
-                    .parse::<u16>()
-                    .map_err(|_| "invalid value for --port (expected 0..=65535)".to_owned())?;
-            }
-            "--bind" => opts.bind = take_str(args, &mut i, tok.inline, flag)?.to_owned(),
-            "--anthropic-upstream" => {
-                opts.anthropic_upstream = take_str(args, &mut i, tok.inline, flag)?.to_owned()
-            }
-            "--openai-upstream" => {
-                opts.openai_upstream = take_str(args, &mut i, tok.inline, flag)?.to_owned()
-            }
-            "--preset" => {
-                opts.preset = Some(parse_preset(take_str(args, &mut i, tok.inline, flag)?)?)
-            }
-            "--audit-log" => opts.audit_log = Some(take_path(args, &mut i, tok.inline, flag)?),
-            "--session" => opts.session_id = take_str(args, &mut i, tok.inline, flag)?.to_owned(),
-            "--anthropic-keychain" => {
-                opts.anthropic_keychain = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
-            }
-            "--openai-keychain" => {
-                opts.openai_keychain = Some(take_str(args, &mut i, tok.inline, flag)?.to_owned())
-            }
-            "--keychain-service" => {
-                opts.keychain_service = take_str(args, &mut i, tok.inline, flag)?.to_owned()
             }
             other if other.starts_with('-') => {
                 return Err(format!(
@@ -462,14 +745,131 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
             }
         }
     }
-    crate::config::validate_ner_cli(&ner)?;
-    if let Some(ref raw) = opts.anthropic_keychain {
-        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
-    }
-    if let Some(ref raw) = opts.openai_keychain {
-        CredentialRef::parse(raw, &opts.keychain_service).map_err(|e| e.to_string())?;
-    }
+    validate_start_options(&opts, &ner)?;
     Ok(Command::Start(opts, ner))
+}
+
+fn parse_run(args: &[OsString]) -> Result<Command, String> {
+    let mut opts = StartOptions {
+        port: 0,
+        ..StartOptions::default()
+    };
+    let mut ner = NerCliOverrides::default();
+    let mut provider = None;
+    let mut explicit_upstream = false;
+    let mut auto_config = true;
+    let mut i = 0;
+    while i < args.len() {
+        let raw = os_str(&args[i])?;
+        if raw == "--" {
+            let child = &args[i + 1..];
+            if child.first().is_none_or(|p| p.is_empty()) {
+                return Err("`run` requires a non-empty command after `--`".into());
+            }
+            validate_start_options(&opts, &ner)?;
+            return Ok(Command::Run(
+                RunOptions {
+                    start: opts,
+                    command: child.to_vec(),
+                    auto_config,
+                    explicit_upstream,
+                    provider,
+                },
+                ner,
+            ));
+        }
+        let tok = token(raw);
+        let flag = tok.name;
+        if try_parse_ner_flag(flag, tok.inline, args, &mut i, &mut ner)? {
+            continue;
+        }
+        if apply_common_proxy_flag(
+            flag,
+            tok.inline,
+            args,
+            &mut i,
+            &mut opts,
+            &mut provider,
+            &mut explicit_upstream,
+        )? {
+            continue;
+        }
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(run_help()));
+            }
+            "--no-auto-config" => {
+                reject_inline_value(tok.inline, flag)?;
+                auto_config = false;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `run` (try `localshield run --help`)",
+                    flag_label(other)
+                ));
+            }
+            _ => {
+                let child = &args[i..];
+                if child.first().is_none_or(|p| p.is_empty()) {
+                    return Err("`run` requires a non-empty command".into());
+                }
+                validate_start_options(&opts, &ner)?;
+                return Ok(Command::Run(
+                    RunOptions {
+                        start: opts,
+                        command: child.to_vec(),
+                        auto_config,
+                        explicit_upstream,
+                        provider,
+                    },
+                    ner,
+                ));
+            }
+        }
+    }
+    Err("`run` requires a <COMMAND> (try `localshield run --help`)".into())
+}
+
+fn parse_env(args: &[OsString]) -> Result<Command, String> {
+    let mut opts = EnvOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        let tok = token(os_str(&args[i])?);
+        let flag = tok.name;
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(tok.inline, flag)?;
+                return Ok(Command::Help(env_help()));
+            }
+            "-p" | "--port" => {
+                let val = take_str(args, &mut i, tok.inline, flag)?;
+                opts.port = val
+                    .parse::<u16>()
+                    .map_err(|_| "invalid value for --port (expected 1..=65535)".to_owned())?;
+                if opts.port == 0 {
+                    return Err("invalid value for --port (expected 1..=65535)".into());
+                }
+            }
+            "--shell" => {
+                opts.shell = ShellFormat::parse(take_str(args, &mut i, tok.inline, flag)?)?;
+            }
+            "--client" => {
+                opts.client = EnvClient::parse(take_str(args, &mut i, tok.inline, flag)?)?;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown option `{}` for `env` (try `localshield env --help`)",
+                    flag_label(other)
+                ));
+            }
+            _ => {
+                return Err("unexpected argument for `env` (try `localshield env --help`)".into());
+            }
+        }
+    }
+    Ok(Command::Env(opts))
 }
 
 fn parse_scan(args: &[OsString]) -> Result<Command, String> {
