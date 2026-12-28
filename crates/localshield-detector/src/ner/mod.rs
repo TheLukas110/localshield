@@ -221,6 +221,7 @@ enum InferenceBackend {
 }
 
 struct LoadedModel {
+    cache: crate::cache::ScanCache,
     backend: InferenceBackend,
     tokenizer: Arc<WordPieceTokenizer>,
     labels: Vec<BioLabel>,
@@ -361,6 +362,7 @@ impl Stage2NerDetector {
 
         // Dry-run a 2-token `[CLS], [SEP]` probe at load time to verify graph/shape health fail-closed.
         let loaded = LoadedModel {
+            cache: crate::cache::ScanCache::default(),
             backend,
             tokenizer,
             labels,
@@ -498,6 +500,9 @@ impl Stage2NerDetector {
                                 return Ok(None);
                             }
                             let code_ctx = CodeContext::analyze(input.text, input.hint);
+                            if code_ctx.syntax_only(0, input.text.len()) {
+                                return Ok(None);
+                            }
                             let slices =
                                 code_ctx.candidate_slices(input.text, &self.tech_allowlist_lower);
                             let mut chunks: Vec<Vec<SubwordToken>> =
@@ -521,8 +526,9 @@ impl Stage2NerDetector {
                                     let chunk_sw = &window[..end];
                                     let chunk_start = chunk_sw[0].byte_start;
                                     let chunk_end = chunk_sw[end - 1].byte_end;
-                                    if input.text[chunk_start..chunk_end]
-                                        .contains(char::is_alphanumeric)
+                                    if !code_ctx.syntax_only(chunk_start, chunk_end)
+                                        && input.text[chunk_start..chunk_end]
+                                            .contains(char::is_alphanumeric)
                                     {
                                         chunks.push(chunk_sw.to_vec());
                                     }
@@ -831,7 +837,35 @@ impl Stage2NerDetector {
         if input.text.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let bundled = loaded.verified_sha256 == BUNDLED_NER_MODEL_SHA256
+            && self.config.mode == NerMode::Bundled;
+        if bundled && self.config.code_awareness {
+            loaded.cache.detect(self, input, check, || {
+                self.scan(loaded, input, check, true, scan_cache)
+            })
+        } else {
+            self.scan(loaded, input, check, false, scan_cache)
+        }
+    }
+}
+
+impl Stage2NerDetector {
+    fn scan(
+        &self,
+        loaded: &LoadedModel,
+        input: &ScanInput<'_>,
+        check: &dyn Fn() -> Result<(), DetectorError>,
+        prune_syntax: bool,
+        scan_cache: Option<&ScanNerCache>,
+    ) -> Result<Vec<Finding>, DetectorError> {
         let code_ctx = CodeContext::analyze(input.text, input.hint);
+        // Both model output and structured recovery pass through
+        // checked_finding, which rejects any overlap with CodeSyntax.
+        // Mixed fields retain the original tokenization and windows.
+        if prune_syntax && code_ctx.syntax_only(0, input.text.len()) {
+            check()?;
+            return Ok(Vec::new());
+        }
         let max_subwords = self.config.max_seq_len - 2;
         let mut window = Vec::with_capacity(max_subwords + 1);
         let mut scratch = native::Scratch::default();
@@ -858,7 +892,9 @@ impl Stage2NerDetector {
                     let chunk_sw = &window[..end];
                     let chunk_start = chunk_sw[0].byte_start;
                     let chunk_end = chunk_sw[end - 1].byte_end;
-                    if input.text[chunk_start..chunk_end].contains(char::is_alphanumeric) {
+                    if !(prune_syntax && code_ctx.syntax_only(chunk_start, chunk_end))
+                        && input.text[chunk_start..chunk_end].contains(char::is_alphanumeric)
+                    {
                         chunks.push(chunk_sw.to_vec());
                     }
                     window.drain(..advance);
@@ -2125,6 +2161,58 @@ mod generator_tests {
 mod tests {
     use super::*;
     use localshield_core::ContentHint;
+
+    #[test]
+    fn syntax_pruning_matches_full_inference_in_mixed_windows() {
+        use localshield_core::Gate;
+        let det = Stage2NerDetector::new(NerConfig::default().with_max_seq_len(64)).unwrap();
+        let model = det.model.as_ref().unwrap();
+        let code = "pub fn add(value: usize) -> usize { value + 1 }\n".repeat(12);
+        let clean = ScanInput::new(&code, Gate::RagChunk);
+        let expected = det.scan(model, &clean, &|| Ok(()), false, None).unwrap();
+        MODEL_CALLS.set(0);
+        assert_eq!(det.detect(&clean).unwrap(), expected);
+        assert_eq!(MODEL_CALLS.get(), 0);
+        let cache = ScanNerCache::new();
+        for hint in [
+            ContentHint::Unknown,
+            ContentHint::Code,
+            ContentHint::Structured,
+        ] {
+            for data in [
+                "// Kontakt: Dr. Hannah Bergmann",
+                "const LABEL: &str = \"Hannah Bergmann\";",
+                "Firma: Musterwerk Software GmbH",
+                "Kontakt: Dr. Hannah Bergmann",
+                "/* Dr. Hannah Bergmann */",
+            ] {
+                let text = format!("{code}{data}\n{code}");
+                let input = ScanInput::new(&text, Gate::ToolResult).with_hint(hint);
+                let reference = det.scan(model, &input, &|| Ok(()), false, None).unwrap();
+                if data.starts_with("Kontakt:") {
+                    assert!(
+                        reference
+                            .iter()
+                            .any(|f| f.entity_type == EntityType::Person)
+                    );
+                }
+                assert_eq!(det.detect(&input).unwrap(), reference);
+                // Repeated proxy fields and CLI batches must agree on spans and order.
+                MODEL_CALLS.set(0);
+                assert_eq!(det.detect(&input).unwrap(), reference);
+                assert_eq!(MODEL_CALLS.get(), 0);
+                let batch = det
+                    .detect_batch_with_scan_cache(&[clean, input], &cache, 2)
+                    .unwrap();
+                assert_eq!(batch, [expected.clone(), reference]);
+            }
+        }
+        let plain =
+            Stage2NerDetector::new(NerConfig::default().with_code_awareness(false)).unwrap();
+        MODEL_CALLS.set(0);
+        plain.detect(&clean).unwrap();
+        assert!(MODEL_CALLS.get() > 0);
+    }
 
     #[test]
     fn repeated_windows_reuse_inference_but_keep_offsets_and_unique_tail() {

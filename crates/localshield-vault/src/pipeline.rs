@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -250,25 +251,26 @@ fn stage_internal_error(stage: PipelineStage, reason: &'static str) -> ShieldErr
 ///
 /// Returns non-overlapping winners sorted by `span.start()` ascending.
 pub fn resolve_overlaps(mut findings: Vec<Finding>) -> Vec<Finding> {
-    if findings.len() <= 1 {
+    if findings
+        .windows(2)
+        .all(|p| p[0].span.end() <= p[1].span.start())
+    {
         return findings;
     }
-
     findings.sort_by(compare_priority);
-
-    let mut accepted: Vec<Finding> = Vec::with_capacity(findings.len());
+    let mut accepted: BTreeMap<usize, Finding> = BTreeMap::new();
     for candidate in findings {
-        if accepted
-            .iter()
-            .any(|existing| existing.span.overlaps(&candidate.span))
+        // Winners are disjoint. Only the last start before the candidate's
+        // end can witness an overlap if any winner overlaps at all.
+        if !accepted
+            .range(..candidate.span.end())
+            .next_back()
+            .is_some_and(|(_, prev)| prev.span.overlaps(&candidate.span))
         {
-            continue;
+            accepted.insert(candidate.span.start(), candidate);
         }
-        accepted.push(candidate);
     }
-
-    accepted.sort_by_key(|f| (f.span.start(), f.span.end()));
-    accepted
+    accepted.into_values().collect()
 }
 
 fn compare_priority(a: &Finding, b: &Finding) -> Ordering {
@@ -639,7 +641,7 @@ impl FailClosedPipeline {
             let resolved_blocks = resolve_overlaps(blocking_candidates);
             let mut blocking_entities: Vec<EntityType> = Vec::new();
             let mut blocking_rules: Vec<RuleId> = Vec::new();
-            let mut blocking_audit: Vec<AuditFinding> = Vec::new();
+            let mut blocking_audit = AuditCounts::default();
             for finding in resolved_blocks {
                 if !blocking_entities.contains(&finding.entity_type) {
                     blocking_entities.push(finding.entity_type.clone());
@@ -647,15 +649,15 @@ impl FailClosedPipeline {
                 if !blocking_rules.contains(&finding.rule_id) {
                     blocking_rules.push(finding.rule_id.clone());
                 }
-                push_audit_finding(
-                    &mut blocking_audit,
-                    finding.entity_type,
-                    finding.stage,
-                    None,
-                );
+                blocking_audit.push(finding.entity_type, finding.stage, None);
             }
             let latency_us = elapsed_us_saturated(started);
-            self.record_audit(request, AuditAction::Blocked, blocking_audit, latency_us)?;
+            self.record_audit(
+                request,
+                AuditAction::Blocked,
+                blocking_audit.items,
+                latency_us,
+            )?;
             return Err(ShieldError::Blocked {
                 gate,
                 entity_types: blocking_entities,
@@ -666,44 +668,55 @@ impl FailClosedPipeline {
         // 4. Deterministic overlap resolution across actionable redaction findings.
         //    Partially covered secrets, dictionary values and NER spans fail closed
         //    (503), and strictest reversibility wins.
+        let disjoint = |items: &[(Finding, Action)]| {
+            items
+                .windows(2)
+                .all(|p| p[0].0.span.end() <= p[1].0.span.start())
+        };
+        if disjoint(&redact_candidates) {
+            return Ok(redact_candidates);
+        }
         let mut redact_candidates = coalesce_nested_pii(redact_candidates);
+        if disjoint(&redact_candidates) {
+            return Ok(redact_candidates);
+        }
         redact_candidates.sort_by(|(a_f, a_act), (b_f, b_act)| {
             compare_priority(a_f, b_f).then(b_act.cmp(a_act))
         });
-        let mut decided: Vec<(Finding, Action)> = Vec::with_capacity(redact_candidates.len());
+        let mut winners: BTreeMap<usize, (Finding, Action)> = BTreeMap::new();
         for (candidate, action) in redact_candidates {
-            let mut overlapped = false;
-            for (existing, existing_action) in &mut decided {
-                if existing.span.overlaps(&candidate.span) {
-                    overlapped = true;
-                    let requires_full_coverage = candidate.entity_type.category()
-                        == EntityCategory::Secret
-                        || matches!(
-                            candidate.stage,
-                            DetectorStage::Dictionary | DetectorStage::Ner
-                        )
-                        || action == Action::RedactOneWay;
-                    if requires_full_coverage && !existing.span.contains(&candidate.span) {
-                        return Err(DetectorError::Failed {
-                            detector: "pipeline".to_owned(),
-                            reason: Cow::Borrowed(
-                                "partially overlapping protected spans across detectors",
-                            ),
-                        }
-                        .into());
+            // A fully contained span overlaps exactly one disjoint winner.
+            // A crossing span cannot upgrade a single winner to cover it.
+            let overlap = winners
+                .range_mut(..candidate.span.end())
+                .next_back()
+                .map(|(_, item)| item)
+                .filter(|(existing, _)| existing.span.overlaps(&candidate.span));
+            if let Some((existing, existing_action)) = overlap {
+                let requires_full_coverage = candidate.entity_type.category()
+                    == EntityCategory::Secret
+                    || matches!(
+                        candidate.stage,
+                        DetectorStage::Dictionary | DetectorStage::Ner
+                    )
+                    || action == Action::RedactOneWay;
+                if requires_full_coverage && !existing.span.contains(&candidate.span) {
+                    return Err(DetectorError::Failed {
+                        detector: "pipeline".to_owned(),
+                        reason: Cow::Borrowed(
+                            "partially overlapping protected spans across detectors",
+                        ),
                     }
-                    if action == Action::RedactOneWay
-                        && *existing_action == Action::RedactReversible
-                    {
-                        *existing_action = Action::RedactOneWay;
-                    }
+                    .into());
                 }
-            }
-            if !overlapped {
-                decided.push((candidate, action));
+                if action == Action::RedactOneWay {
+                    *existing_action = Action::RedactOneWay;
+                }
+            } else {
+                winners.insert(candidate.span.start(), (candidate, action));
             }
         }
-        decided.sort_by_key(|(f, _)| (f.span.start(), f.span.end()));
+        let decided: Vec<_> = winners.into_values().collect();
         for pair in decided.windows(2) {
             if pair[0].0.span.end() > pair[1].0.span.start() {
                 return Err(ShieldError::Malformed {
@@ -760,7 +773,7 @@ impl FailClosedPipeline {
 
         let mut redacted_text = String::with_capacity(text.len());
         let mut cursor = 0usize;
-        let mut audit_findings = Vec::new();
+        let mut audit_findings = AuditCounts::default();
         let mut any_redacted = false;
 
         for (finding, action) in decided {
@@ -789,12 +802,7 @@ impl FailClosedPipeline {
             redacted_text.push_str(&placeholder.to_string());
             cursor = finding.span.end();
 
-            push_audit_finding(
-                &mut audit_findings,
-                finding.entity_type,
-                finding.stage,
-                Some(placeholder),
-            );
+            audit_findings.push(finding.entity_type, finding.stage, Some(placeholder));
         }
 
         if !any_redacted {
@@ -808,7 +816,12 @@ impl FailClosedPipeline {
         redacted_text.push_str(tail);
 
         let latency_us = elapsed_us_saturated(started);
-        self.record_audit(request, AuditAction::Redacted, audit_findings, latency_us)?;
+        self.record_audit(
+            request,
+            AuditAction::Redacted,
+            audit_findings.items,
+            latency_us,
+        )?;
         Ok(Some(SensitiveString::from(redacted_text)))
     }
 
@@ -838,7 +851,7 @@ impl FailClosedPipeline {
         let mut redacted_text = String::with_capacity(text.len());
         let mut cursor = 0usize;
         let mut redactions = Vec::new();
-        let mut audit_findings = Vec::new();
+        let mut audit_findings = AuditCounts::default();
 
         for (finding, action) in decided {
             let Some(reversibility) = action.reversibility() else {
@@ -865,8 +878,7 @@ impl FailClosedPipeline {
             redacted_text.push_str(&placeholder.to_string());
             cursor = finding.span.end();
 
-            push_audit_finding(
-                &mut audit_findings,
+            audit_findings.push(
                 finding.entity_type.clone(),
                 finding.stage,
                 Some(placeholder.clone()),
@@ -895,7 +907,13 @@ impl FailClosedPipeline {
         let latency_us = elapsed_us_saturated(started);
 
         // Record audit event (fail-closed if audit fails).
-        self.record_audit(request, action, audit_findings.clone(), latency_us)?;
+        let audit_findings = audit_findings.items;
+        let for_sink = if self.audit.is_some() {
+            audit_findings.clone()
+        } else {
+            Vec::new()
+        };
+        self.record_audit(request, action, for_sink, latency_us)?;
 
         Ok(PipelineOutcome {
             redacted_text,
@@ -1253,20 +1271,53 @@ impl fmt::Debug for FailClosedPipeline {
     }
 }
 
-fn push_audit_finding(
-    list: &mut Vec<AuditFinding>,
-    entity_type: EntityType,
-    detector_stage: DetectorStage,
-    placeholder_id: Option<Placeholder>,
-) {
-    if let Some(existing) = list.iter_mut().find(|item| {
-        item.entity_type == entity_type
-            && item.detector_stage == detector_stage
-            && item.placeholder_id == placeholder_id
-    }) {
-        existing.count = existing.count.saturating_add(1);
-    } else {
-        list.push(AuditFinding {
+// Keep first-occurrence order for the audit wire format. Small records need
+// no index. For large ones, switch to bounded-by-input hash lookups.
+#[derive(Default)]
+struct AuditCounts {
+    items: Vec<AuditFinding>,
+    index: HashMap<(EntityType, DetectorStage, Option<Placeholder>), usize>,
+}
+
+impl AuditCounts {
+    fn push(
+        &mut self,
+        entity_type: EntityType,
+        detector_stage: DetectorStage,
+        placeholder_id: Option<Placeholder>,
+    ) {
+        const THRESHOLD: usize = 8;
+        if self.items.len() < THRESHOLD {
+            if let Some(existing) = self.items.iter_mut().find(|item| {
+                item.entity_type == entity_type
+                    && item.detector_stage == detector_stage
+                    && item.placeholder_id == placeholder_id
+            }) {
+                existing.count = existing.count.saturating_add(1);
+                return;
+            }
+        } else {
+            if self.index.is_empty() {
+                self.index
+                    .extend(self.items.iter().enumerate().map(|(i, f)| {
+                        (
+                            (
+                                f.entity_type.clone(),
+                                f.detector_stage,
+                                f.placeholder_id.clone(),
+                            ),
+                            i,
+                        )
+                    }));
+            }
+            let key = (entity_type.clone(), detector_stage, placeholder_id.clone());
+            let i = *self.index.entry(key).or_insert(self.items.len());
+            if let Some(existing) = self.items.get_mut(i) {
+                existing.count = existing.count.saturating_add(1);
+                return;
+            }
+        }
+        self.items.push(AuditFinding {
             entity_type,
             detector_stage,
             count: 1,
@@ -1350,6 +1401,63 @@ mod tests {
             det_db_uri.clone(),
         ]);
         assert_eq!(resolved, vec![det_iban, det_db_uri]);
+    }
+
+    #[test]
+    fn mixed_overlaps_match_the_pairwise_reference() {
+        for seed in 0..32 {
+            let mut input: Vec<_> = (0..200)
+                .map(|i| {
+                    let start = (i * 193 + seed * 23) % 512;
+                    let end = start + 1 + (i * 7 + seed) % 15;
+                    let stage = [
+                        DetectorStage::Dictionary,
+                        DetectorStage::Ner,
+                        DetectorStage::Deterministic,
+                    ][(i + seed) % 3];
+                    let kind = if i % 4 == 0 {
+                        EntityType::ApiKey
+                    } else {
+                        EntityType::Email
+                    };
+                    mk_finding(kind, start, end, stage, 9000, "fixture", "synthetic")
+                })
+                .collect();
+            input.push(input[0].clone());
+            let actual = resolve_overlaps(input.clone());
+            input.sort_by(compare_priority);
+            let mut expected = Vec::<Finding>::new();
+            for f in input {
+                if !expected.iter().any(|other| other.span.overlaps(&f.span)) {
+                    expected.push(f);
+                }
+            }
+            expected.sort_by_key(|f| f.span.start());
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn audit_counts_keep_insertion_order_and_distinguish_stage_and_placeholder() {
+        let mut counts = AuditCounts::default();
+        for index in (1..=64).rev().chain(1..=64) {
+            let id = Placeholder::parse(&format!("<EMAIL_{index}>")).unwrap();
+            counts.push(EntityType::Email, DetectorStage::Deterministic, Some(id));
+        }
+        counts.push(
+            EntityType::Email,
+            DetectorStage::Ner,
+            Some(Placeholder::parse("<EMAIL_1>").unwrap()),
+        );
+        assert_eq!(counts.items.len(), 65);
+        for (i, item) in counts.items[..64].iter().enumerate() {
+            assert_eq!(item.count, 2);
+            assert_eq!(
+                item.placeholder_id.as_ref().unwrap().index().get() as usize,
+                64 - i
+            );
+        }
+        assert_eq!(counts.items[64].count, 1);
     }
 
     #[test]

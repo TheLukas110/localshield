@@ -266,15 +266,23 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
         while start > 0 && is_ip_byte(bytes[start - 1]) {
             start -= 1;
         }
-        let mut end = pos + 1;
-        while end < bytes.len() && is_ip_byte(bytes[end]) {
+        // The first separator is at pos. Count separators while finding the end.
+        let (mut dots, mut colons) = (0usize, 0usize);
+        let mut end = pos;
+        while let Some(&b) = bytes.get(end) {
+            match b {
+                b'.' => dots += 1,
+                b':' => colons += 1,
+                b if b.is_ascii_hexdigit() => {}
+                _ => break,
+            }
             end += 1;
         }
         last_end = end;
-        let token = &scan.text[start..end];
-        if token.len() < 2 {
+        if dots < 3 && colons < 2 {
             continue;
         }
+        let token = &scan.text[start..end];
         let raw = token.trim_end_matches('.');
         // A port is outside the IPv4 span. Brackets already delimit IPv6.
         let candidate = if let Some(skip) = paths::compact_label(scan.text, start, raw) {
@@ -541,4 +549,25 @@ pub(super) fn scan(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorErro
         addresses(scan, mode)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{IpMode, Stage1Detector};
+    use localshield_core::{Detector, EntityType, Gate, ScanInput};
+
+    #[test]
+    fn address_runs_preserve_byte_offsets_and_boundaries() {
+        let detector = Stage1Detector::default().with_ip_mode(IpMode::All);
+        let fixture = "ä🙂192.0.2.1:8080 [::] [2001:db8::1] 192.0.2.3ä 🙂::ffff:192.0.2.2";
+        let hits = detector
+            .detect(&ScanInput::new(fixture, Gate::ToolResult))
+            .unwrap();
+        let ips: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.entity_type == EntityType::IpAddress)
+            .map(|hit| hit.span.slice(fixture).unwrap())
+            .collect();
+        assert_eq!(ips, ["192.0.2.1", "::", "2001:db8::1", "::ffff:192.0.2.2"]);
+    }
 }

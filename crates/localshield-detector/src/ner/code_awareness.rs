@@ -91,6 +91,23 @@ impl CodeContext {
         Ok(())
     }
 
+    /// Every possible candidate in this interval would fail the CodeSyntax
+    /// filter. A single overlap (region_for) is insufficient to prove that.
+    pub(super) fn syntax_only(&self, start: usize, end: usize) -> bool {
+        let mut covered = start;
+        let first = self.regions.partition_point(|r| r.end <= start);
+        for region in &self.regions[first..] {
+            if region.start > covered || region.kind != RegionKind::CodeSyntax {
+                return false;
+            }
+            covered = region.end;
+            if covered >= end {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the strictest [`RegionKind`] overlapping `[start, end)`.
     pub fn region_for(&self, start: usize, end: usize) -> RegionKind {
         let mut strictest = RegionKind::Prose;

@@ -377,47 +377,26 @@ fn identifier(d: &[u8], raw: &str, before: &str) -> Option<(EntityType, &'static
 }
 
 fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<(), DetectorError> {
-    // Fast-reject short numeric runs that can neither form a `tax_number` (needs `/`)
-    // nor reach the minimum 10 digits required by any `identifier` (SVNR/TaxID/AHV/Card).
-    let bytes = scan.text.as_bytes();
-    let mut fast_digits = 0usize;
-    let mut k = start;
-    while k < bytes.len() && fast_digits < 10 {
-        let b = bytes[k];
-        if b.is_ascii_digit() {
-            fast_digits += 1;
-            k += 1;
-        } else if matches!(b, b' ' | b'-' | b'\t' | b'.') {
-            k += 1;
-            while k < bytes.len() && matches!(bytes[k], b' ' | b'-' | b'\t' | b'.') {
-                k += 1;
-            }
-            if k < bytes.len() {
-                let nb = bytes[k];
-                if nb.is_ascii_digit() {
-                    continue;
-                }
-                if nb == b'/' || nb >= 0x80 {
-                    fast_digits = 10;
+    let text = &scan.text[start..];
+    // Reject short literals, including grouped ones. Keep slash-separated
+    // tax numbers and let the full parser handle Unicode separators.
+    let mut digits_seen = 0;
+    for byte in text.bytes() {
+        match byte {
+            b'0'..=b'9' => {
+                digits_seen += 1;
+                if digits_seen == 10 {
                     break;
                 }
             }
-            break;
-        } else if b == b'/' || b >= 0x80 {
-            fast_digits = 10;
-            break;
-        } else {
-            break;
+            b' ' | b'-' | b'\t' | b'.' => continue,
+            b'/' | 0x80..=0xff => break,
+            _ => return Ok(()),
         }
     }
-    if fast_digits < 10 {
-        return Ok(());
-    }
-
     if numbers::in_date_run(scan.text, start) {
         return Ok(());
     }
-    let text = &scan.text[start..];
     if let Some((len, normalized)) = tax_number(text, &scan.text[..start]) {
         scan.push(
             EntityType::Steuernummer,

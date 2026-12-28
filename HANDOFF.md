@@ -211,8 +211,9 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
+| Integration auf main | DONE | Umfangs- und Speed-Optimierung gemeinsam offline geprüft |
 | Umfangs-optimierung | DONE | Mit NER 50-fache Dateimenge in allen vier Kapazitätstests gegen `4bc51f7` erreicht. Messwerte in [scan_capacity.md](docs/benchmarks/scan_capacity.md). |
-| Speed-optimierung | IN_PROGRESS | CPU-Messung, Detektoren und Pipeline gegen `f342280` |
+| Speed-optimierung | DONE | [CPU-Messungen](docs/benchmarks/Speed-optimierung.md) gegen `f342280`, 108,7× für 22 lokale HTTP-Anfragen inklusive Start |
 | CLI als einzige Bedienoberfläche | DONE | Desktop-App und Packaging entfernt |
 | CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
@@ -222,7 +223,11 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 ### 9.2 Handover-Log
 
+- 2026-12-28 · Codex · Auf `main` die Stände `929187d` (inklusive offener CLI-, NER- und Benchmark-Änderungen) und `d54eb0e` zusammengeführt. In `localshield-detector/src/{contacts,identifiers,ner/{code_awareness,mod}}.rs` IP- und Zahlenfilter, Syntaxprüfung, Cache für vollständige Scans und gebündelte Inferenz kombiniert. Die Trie- und Aho-Corasick-Suche in `ner/{tokenizer,values}.rs` deckt die Schnellprüfungen ab. Proxy- und Vault-Änderungen unverändert übernommen. Format, Clippy und Offline-Workspace bestanden (620 bestanden, 4 ignoriert). Den erweiterten NER-Vergleich zwischen Einzelanfrage, Cache und Batch sowie beide Durchsatztests separat im Testprofil bestanden. Die Release-Messwerte oben stammen von den Einzelzweigen.
+
 - 2026-12-28 · Codex · `Umfangs-optimierung` ab Gemini-Checkpoint `21a453c` fortgesetzt. `localshield-core/src/placeholder.rs` nutzt seit dem Checkpoint `memchr` für die Platzhaltersuche (ADR-003, API unverändert). CLI verteilt nach Dateigröße, verarbeitet Ergebnisse in Pfadreihenfolge und bricht bei unvollständigen Batches ab. NER bündelt die Inferenz, prüft Wortgrenzen im Scan-Cache und begrenzt Kontextfenster. Andere Texte können abweichend klassifiziert werden. Der ONNX-Graph behandelt eine Skala von null in gemischten Batches mit leeren Sequenzen. Regressionstest vor der Korrektur rot, danach grün. Gegen `4bc51f7` stimmten alle Berichte der vier Kapazitätstests. 50.000 Varianten von 1.000 Vorlagen mit je einer eigenen synthetischen Adresse in 14,40 s gegenüber 27,53 s für die Vorlagen. Bei gleicher Dateizahl 41,74–65,67× mit NER und 2,92–3,63× ohne NER. Der Timeout-Test nutzt synthetische Namen mit wechselnden Nummern. Das Testprofil optimiert nur die Abhängigkeiten `serde_json` und `aho-corasick` auf Stufe 2. Die Zeitlimits bleiben unverändert. Format, Clippy und Offline-Workspace-Tests bestanden.
+
+- 2026-12-28 · Codex · `Speed-optimierung` · In `localshield-detector/src/{cache,contacts,identifiers,lib,ner/{code_awareness,mod,tokenizer,values}}.rs` wiederkehrende Scans ohne Klartext im Cache, Syntaxprüfung vor ONNX und schnellere IP-, Zahlen- und Tokenprüfung umgesetzt. In `localshield-vault/src/pipeline.rs` Überschneidungen und Audit-Zähler indiziert. In `localshield-proxy/src/lib.rs` TCP_NODELAY aktiviert. `localshield-proxy/tests/throughput.rs` und [Messprotokoll](docs/benchmarks/Speed-optimierung.md) ergänzt. Format, Clippy, Workspace (613 bestanden, 4 standardmäßig ignoriert), Release-P1.6, 40 Detektor-Unit-Tests im Release-Profil (50 KiB in 3,80 ms) und beide Durchsatztests grün. Linux, CPU, drei Vergleichspaare mit lokalen Mock-Servern. 108,7× für die Sitzung, 35,5× für den ersten Request, 124,6× und 113,2× für P1.6-Streaming. Offen bleibt die Übertragbarkeit auf andere Hardware, Eingaben und externe Dienste.
 
 - 2026-12-28 · Codex · Desktop-App, Backend, Packaging und GUI-CI entfernt. CLI-Installation im README, Laufzeit-Audit aus Git entfernt. CI prüft Format, Clippy, Workspace-Tests und MSRV.
 
