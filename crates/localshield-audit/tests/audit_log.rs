@@ -395,7 +395,7 @@ fn export_formats_filtering_and_formula_safety() {
     let _ = fs::remove_dir_all(path.parent().unwrap());
 }
 
-// Synthetic fixtures. Each process owns an independent sink, as do the CLI and tray.
+// Synthetic fixtures. Each process owns an independent sink.
 #[test]
 fn independent_processes_share_the_verified_tail() {
     const CHILD_LOG: &str = "LOCALSHIELD_SYNTHETIC_CHILD_LOG";

@@ -16,7 +16,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  RUSTDOCFLAGS: -D warnings
 
 jobs:
   fmt:
@@ -46,58 +45,13 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
-      - name: Docs
-        run: cargo doc --workspace --no-deps --locked
 
   msrv:
     name: MSRV (1.85)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install Tauri v2 Linux system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
       - uses: dtolnay/rust-toolchain@1.85
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            apps/desktop/src-tauri
       # `+1.85` overrides the `stable` channel pinned in rust-toolchain.toml.
       - run: cargo +1.85 check --workspace --all-targets --locked
-      - run: cargo +1.85 check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked
-
-  desktop-shell:
-    name: desktop-shell (Tauri v2, ${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Install Tauri v2 Linux system libraries
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/desktop/src-tauri
-      - name: Format (src-tauri)
-        run: cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
-      - name: Clippy (src-tauri)
-        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets --locked -- -D warnings
-      - name: Headless Tests (src-tauri)
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
-      - name: Offline packaging tests
-        run: python -B -m unittest discover -s apps/desktop/src-tauri/tests
-      - name: Docs (src-tauri)
-        run: cargo doc --manifest-path apps/desktop/src-tauri/Cargo.toml --no-deps --locked

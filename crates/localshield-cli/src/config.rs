@@ -382,9 +382,7 @@ pub fn load_from_with_ner(
 
 /// Explicit global path variant with optional project directory discovery.
 ///
-/// When `project_dir` is `None` (e.g. desktop app launched without an explicitly chosen project
-/// workspace), ancestor `.localshield.toml` discovery is skipped so GUI launch CWDs like `/` or
-/// `$HOME` cannot accidentally load or conflict with unrelated project files.
+/// A missing project directory disables project policy discovery.
 pub fn load_from_optional_project(
     global: Option<&Path>,
     project_dir: Option<&Path>,

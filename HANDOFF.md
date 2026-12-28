@@ -4,7 +4,7 @@ Vor jeder Aufgabe diese Datei vollständig lesen und §9 aktualisieren. Einstieg
 
 ## 1. Zweck
 
-localshield schützt lokale Coding-Agenten mit einem HTTP- und MCP-Proxy. Der Rust-Workspace umfasst neun Crates. Das Desktop-Tray nutzt Tauri v2.
+localshield schützt lokale Coding-Agenten mit einem HTTP- und MCP-Proxy. Der Rust-Workspace umfasst acht Crates. Die Bedienung erfolgt über die CLI.
 
 ### 1.3 Rechtlicher Realismus (verbindlich für Code, Doku & UI-Texte)
 - **Kein falsches Compliance-Versprechen:** Ein lokaler Proxy **ersetzt keinen Auftragsverarbeitungsvertrag (AVV)**, weil statistische NER-Modelle Restfehler haben können und eine Kontext-Reidentifikation prinzipiell möglich bleibt.
@@ -143,10 +143,10 @@ Offene Protokolle haben strikt Vorrang vor fragilen CLI-Wrappern:
 | ADR | Thema | Entscheidung / Empfehlung | Begründung & Details | Status |
 |---|---|---|---|---|
 | **ADR-001** | **Produkt- & Binary-Name** | **`localshield`** | Kurzer, einprägsamer CLI-Befehl (`localshield`), konsistent für Cargo-Workspace, Config-Pfade (`~/.config/localshield/`, `.localshield.toml`) und DACH-/internationale Positionierung. | `ACCEPTED` |
-| **ADR-002** | **Core-Programmiersprache & Runtime** | **Rust** (Tokio + Hyper/Axum + `ort` für ONNX + **Tauri v2** für Desktop-Tray) | Einzelne kompakte Binary für Win/macOS/Linux; Memory Safety für Security-Proxy; Sub-Millisekunden-Latenz bei Regex/Streaming; nahtlose Tauri-v2-Integration ohne IPC-Sidecar; native CPU-ONNX-Runtime über `ort`. | `ACCEPTED` |
+| **ADR-002** | **Core-Programmiersprache & Runtime** | **Rust** (Tokio + Hyper/Axum + `ort` für ONNX) | Einzelne kompakte Binary für Win/macOS/Linux; Memory Safety für Security-Proxy; Sub-Millisekunden-Latenz bei Regex/Streaming; native CPU-ONNX-Runtime über `ort`. | `ACCEPTED` |
 | **ADR-003** | **Platzhalter-Format** | **`<TYPE_N>`** (z. B. `<IBAN_1>`, `<KUNDE_1>`, `<PERSON_1>`) | Entspricht exakt dem Bericht (Abschnitt 3.2), ist für LLMs sehr stabil und eindeutig; Rehydrierung erfolgt strikt gegen aktiv im Session-Vault registrierte Platzhalter (Kollisionsschutz gegen Code/Generics). | `ACCEPTED` |
 | **ADR-004** | **CPU-NER-Modell (Phase 2)** | P2.2 verwendet das gebündelte, synthetisch trainierte DE/EN-ONNX-Modell mit quantisierten 8-Bit-Gewichten (MIT, 189.395 Bytes) und WordPiece-Tokenizer. | CPU-Median 0,701 ms bei 291 Bytes, 18/18 NER-Annotationen im synthetischen DACH-Korpus. [Messung und Grenzen](docs/benchmarks/P2.2-cpu-ner.md). Breitere Validierung für die langfristige Modellwahl steht aus. | `PROPOSED` |
-| **ADR-005** | **Lizenzmodell (Open-Core)** | **MIT-Lizenz** für den Open-Core-CLI-Kern & Detektoren; kommerzielle/proprietäre Module separat für Desktop-Pro-UI & Team-Compliance | Maximales Vertrauen und einfache Adoption bei Entwicklern & Datenschutzbeauftragten (Auditierbarkeit des Kerns) bei klarer Open-Core-Trennung. | `ACCEPTED` |
+| **ADR-005** | **Lizenzmodell (Open-Core)** | **MIT-Lizenz** für den Open-Core-CLI-Kern & Detektoren; kommerzielle/proprietäre Module separat für Team-Compliance | Maximales Vertrauen und einfache Adoption bei Entwicklern & Datenschutzbeauftragten (Auditierbarkeit des Kerns) bei klarer Open-Core-Trennung. | `ACCEPTED` |
 | **ADR-006** | **Audit-Log-Speicher** | Append-only JSONL (Phase 1) mit SHA-256 Hash-Chain; optional SQLite-Index (Phase 2/3) | Extrem einfach inspizierbar, git-/SIEM-freundlich, zero external dependencies. | `PROPOSED` |
 
 ---
@@ -156,7 +156,6 @@ Offene Protokolle haben strikt Vorrang vor fragilen CLI-Wrappern:
 - P1.2 · Session-Vault und Policy-Engine in `localshield-vault`.
 - P2.3 · [Projektregeln, Presets und Wörterbücher](docs/policy.md).
 - [MCP](docs/mcp.md), [Keychain](docs/keychain.md), [Team-Policy](crates/localshield-cli/TEAM-POLICY.md).
-- [Desktop](apps/desktop/README.md) und [Packaging](apps/desktop/src-tauri/PACKAGING.md).
 - [Messung der Erkennung](docs/benchmarks/P1.6-empirical-benchmark.md) und [CPU-NER](docs/benchmarks/P2.2-cpu-ner.md).
 
 ## 7. Test-, Verifikations- & Qualitätsstrategie
@@ -189,7 +188,6 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | **Proxy & Streaming Agent** | HTTP-Server (`127.0.0.1`), Anthropic/OpenAI-Protokoll-Adapter, Session-Vault, SSE- & JSON-Streaming-Rehydrator | `crates/localshield-proxy/`, `crates/localshield-vault/`, `crates/localshield-streaming/` |
 | **MCP & CLI Agent** | MCP-`stdio`/HTTP-Proxy, CLI-Subcommands (`localshield`), Audit-Log & Export, Policy-Loader | `crates/localshield-mcp/`, `crates/localshield-cli/`, `crates/localshield-audit/` |
 | **QA & Security Agent** | Mock-Upstream-E2E-Tests, Fuzzing, Fail-Closed-Chaos-Tests, Performance-Benchmarks, Security-Audit | `tests/`, `benches/` |
-| **Desktop-UI Agent** *(ab Phase 3)* | Tauri-v2-Tray-App, Live-Feed-UI, Setup-Assistent, Packaging | `apps/desktop/` |
 
 ### 8.2 Arbeitsablauf für jeden Agenten (Pflichtprotokoll)
 1. **Orientieren:** Lies diese `HANDOFF.md` komplett, prüfe Abschnitt **5 (ADRs)** und Abschnitt **9 (Arbeitsprotokoll / Blocker)**.
@@ -213,13 +211,16 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
-| CLI, HTTP, MCP, Audit, Desktop und Team-Policy | DONE | Implementiert |
+| CLI als einzige Bedienoberfläche | DONE | Desktop-App und Packaging entfernt |
+| CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
 | Repository-Bereinigung | DONE | 12 interne Berichte und Prüfprotokolle entfernt |
 | Proxy-Praxistest | DONE | Synthetisches Passwort erneut in Tool-Ausgabe sichtbar |
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-28 · Codex · Desktop-App, Backend, Packaging und GUI-CI entfernt. CLI-Installation im README, Laufzeit-Audit aus Git entfernt. CI prüft Format, Clippy, Workspace-Tests und MSRV.
 
 - 2026-12-27 · Codex · `.env` auf Platzhalter geprüft: keiner gefunden; Klartextwerte nicht ausgegeben.
 

@@ -649,26 +649,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "localshield-desktop"
-version = "0.1.0"
-dependencies = [
- "axum",
- "localshield-audit",
- "localshield-cli",
- "localshield-core",
- "localshield-detector",
- "localshield-proxy",
- "localshield-vault",
- "reqwest",
- "ring",
- "serde",
- "serde_json",
- "tokio",
- "toml",
- "zeroize",
-]
-
-[[package]]
 name = "localshield-detector"
 version = "0.1.0"
 dependencies = [

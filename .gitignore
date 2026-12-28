@@ -27,6 +27,8 @@ __pycache__/
 .localshield/
 .localshield.toml
 *.audit.jsonl
+*localshield-audit.jsonl
+*localshield-audit.jsonl
 *.audit.sqlite
 *.audit.sqlite-wal
 *.audit.sqlite-shm
@@ -51,12 +53,6 @@ __pycache__/
 *.crt
 credentials.json
 secrets.local.*
-
-# Desktop app / Node (Phase 3: Tauri v2)
-node_modules/
-dist/
-apps/desktop/src-tauri/target/
-apps/desktop/src-tauri/gen/schemas/
 
 # OS & editor files
 .DS_Store

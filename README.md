@@ -51,14 +51,14 @@ Testing so far uses synthetic data and simulated upstreams. Independent field te
 **Build und lokaler Scan / Build and local scan** · Bash
 
 ```bash
-cargo build --locked -p localshield-cli
-printf '%s\n' 'IBAN DE89 3704 0044 0532 0130 00' | ./target/debug/localshield scan - --hint prose
+cargo install --locked --path crates/localshield-cli
+printf '%s\n' 'IBAN DE89 3704 0044 0532 0130 00' | localshield scan - --hint prose
 ```
 
 **Proxy starten / Start the proxy**
 
 ```bash
-./target/debug/localshield start --audit-log ./localshield-audit.jsonl
+localshield start --audit-log ./localshield-audit.jsonl
 ```
 
 ### Clients
@@ -75,8 +75,8 @@ Eine URL pro Client / One URL per client
 Hash-Kette prüfen und Aktionen anzeigen / Verify the hash chain and view actions
 
 ```bash
-./target/debug/localshield audit verify --log ./localshield-audit.jsonl
-./target/debug/localshield audit show --log ./localshield-audit.jsonl
+localshield audit verify --log ./localshield-audit.jsonl
+localshield audit show --log ./localshield-audit.jsonl
 ```
 
 ## Docs
@@ -84,7 +84,6 @@ Hash-Kette prüfen und Aktionen anzeigen / Verify the hash chain and view action
 - [Projektregeln und Wörterbücher / Project policies and dictionaries](docs/policy.md)
 - [MCP über stdio und Streamable HTTP / MCP over stdio and Streamable HTTP](docs/mcp.md)
 - [Systemschlüsselbund / OS keychain](docs/keychain.md) · [Team-Policies](crates/localshield-cli/TEAM-POLICY.md)
-- [Desktop-Tray / Desktop tray](apps/desktop/README.md) · [Packaging](apps/desktop/src-tauri/PACKAGING.md)
 - [Modell und Grenzen / Model and limitations](docs/benchmarks/P2.2-cpu-ner.md) · [Testdaten / Test fixtures](testdata/README.md)
 
 ## Entwicklung / Development
