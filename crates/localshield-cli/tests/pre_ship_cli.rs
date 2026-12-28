@@ -139,7 +139,10 @@ fn expired_audit_stage_cannot_append_after_another_writer_unlocks() {
     sink.flush().unwrap();
     assert_eq!(verify_file(&path).unwrap().record_count, 0);
     assert_eq!(counters.allowed.load(Ordering::Acquire), 0);
+    // The short deadline only forces cancellation while the writer holds the lock.
+    let pipeline = pipeline.with_budgets(StageBudgets::default());
     pipeline.record_allowed(&request, 0).unwrap();
+    assert_eq!(counters.allowed.load(Ordering::Acquire), 1);
     assert_eq!(verify_file(&path).unwrap().record_count, 1);
     drop((writer, pipeline, sink));
     fs::remove_dir_all(dir).unwrap();
@@ -835,7 +838,11 @@ fn bs_35_unsupported_loopback_addresses_are_explained_accurately() {
 #[test]
 fn bs_36_userprofile_resolves_audit_log_when_data_home_variables_are_blank() {
     let dir = temp_root("bs36-audit");
-    let log = dir.join(".local/share/localshield/audit.jsonl");
+    let log = dir
+        .join(".local")
+        .join("share")
+        .join("localshield")
+        .join("audit.jsonl");
     fs::create_dir_all(log.parent().unwrap()).unwrap();
     fs::write(&log, "").unwrap();
     let out = StdCommand::new(BIN)

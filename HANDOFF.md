@@ -220,9 +220,12 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
 | Repository-Bereinigung | DONE | 12 interne Berichte und Prüfprotokolle entfernt |
 | Proxy-Praxistest | DONE | Reale Coding-Agent-Blocker (Upstream-Pfadpräfix, Session-Header, `prompt_cache_key`, PEM-Doku-Platzhalter, Silent-Bypass) behoben; CLI vereinfacht (`run`/`env`/`--secrets`/`--provider`); Live-Nachweis mit OpenCode (`gpt-5.6-luna`, `deepseek-v4.1-flash`, `glm-5.3`) bestanden |
+| Windows pre_ship_cli | DONE | Native Pfadtrenner und separates Zeitbudget nach Freigabe |
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-28 · Codex · `crates/localshield-cli/tests/pre_ship_cli.rs` verwendet native Pfadtrenner und nach der Dateifreigabe das Standardbudget. Abbruch nach 100 ms bleibt geprüft. Format, Clippy und Linux-Workspace mit zwei Testthreads bestanden. Zuvor einmal Broken pipe in `code_safety.rs:39`. Windows-CI offen.
 
 - 2026-12-28 · Codex · `crates/localshield-cli/src/{args,lib,up,run_cmd,start}.rs`, `tests/shutdown.rs` und `README.md` aktualisiert. `up` erkennt Claude Code, Codex und OpenCode im Terminal, unterstützt `LOCALSHIELD_AGENT` sowie direkte Befehle und startet ohne Auswahl im nichtinteraktiven Betrieb nur den Proxy. Bei SIGINT/SIGTERM wartet der Wrapper bis zu 500 ms auf den direkten Kindprozess, beendet ihn bei Bedarf und schließt Vault und Audit. Neuer Shutdown-Test zunächst rot, danach grün. Linux, synthetische Agenten im Pseudoterminal und HTTP-Rundlauf mit lokaler Test-API inklusive Audit geprüft. Format, Clippy und Offline-Workspace bestanden (621 bestanden, 4 ignoriert). Beide Release-Durchsatztests separat bestanden. 21 lokale HTTP-Folgeanfragen mit 3,938 ms Median. Keine neuen Live-API-Tests, native Prüfung auf macOS und Windows offen.
 
