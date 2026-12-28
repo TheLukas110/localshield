@@ -351,6 +351,8 @@ pub enum Command {
     PolicyPull,
     /// Start the loopback HTTP privacy proxy.
     Start(StartOptions, NerCliOverrides),
+    /// Discover a coding agent or start a standalone proxy.
+    Up(RunOptions, NerCliOverrides),
     /// Run a coding agent wrapped in an ephemeral loopback proxy.
     Run(RunOptions, NerCliOverrides),
     /// Print shell export statements for an already-running proxy.
@@ -373,12 +375,13 @@ pub fn main_help() -> String {
         "localshield {}\n\
          Local, reversible PII & secret firewall proxy for coding agents.\n\n\
          QUICK START:\n\
-             localshield run -- claude\n\
-             localshield run --secrets redact -- opencode run -m opencode-go/gpt-5.6-luna \"...\"\n\
-             eval \"$(localshield env)\"\n\n\
+             localshield up\n\
+             localshield up claude\n\
+             localshield up --provider opencode-go opencode\n\n\
          USAGE:\n\
              localshield <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
+             up         Detect and launch an agent or start the proxy (Ctrl+C to stop)\n\
              run        Run a coding agent behind an ephemeral loopback proxy (alias: wrap)\n\
              start      Start a persistent loopback proxy (127.0.0.1)\n\
              env        Print shell exports (`eval \"$(localshield env)\"`)\n\
@@ -424,15 +427,28 @@ fn start_help() -> String {
     )
 }
 
-fn run_help() -> String {
+fn run_help(up: bool) -> String {
+    let (name, usage) = if up {
+        (
+            "up",
+            "localshield up [OPTIONS] [COMMAND] [ARGS...]\n\n\
+         Detect claude, codex or opencode in a terminal. Set LOCALSHIELD_AGENT to skip selection.\n\
+         Without an agent or interactive terminal, start only the proxy on a free port.\n\
+         Stop with Ctrl+C or exit the agent.",
+        )
+    } else {
+        (
+            "run",
+            "localshield run [OPTIONS] [--] <COMMAND> [ARGS...]\n\n\
+         Start a temporary loopback proxy and configure routing for the child process.",
+        )
+    };
     format!(
-        "USAGE:\n    localshield run [OPTIONS] [--] <COMMAND> [ARGS...]\n\n\
-         Starts an ephemeral loopback proxy on 127.0.0.1, auto-configures client routing\n\
-         (Claude Code, OpenCode, Codex, OpenAI-compatible), runs <COMMAND>, and shuts down.\n\n\
+        "USAGE:\n    {usage}\n\n\
          EXAMPLES:\n\
-             localshield run -- claude\n\
-             localshield run --secrets redact -- opencode run -m opencode-go/gpt-5.6-luna \"Check .env\"\n\
-             localshield run --provider openrouter -- codex\n\n\
+             localshield {name} -- claude\n\
+             localshield {name} --secrets redact -- opencode run -m opencode-go/gpt-5.6-luna \"Check .env\"\n\
+             localshield {name} --provider openrouter -- codex\n\n\
          OPTIONS:\n\
              --secrets <MODE>              block (HTTP 422) | redact (one-way <TYPE_N> placeholders)\n\
              --provider <NAME>             Preset upstream: openai | anthropic | opencode-go | opencode-zen | openrouter | codex-chatgpt\n\
@@ -556,7 +572,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Command, String> {
         }
         "policy" => Err("expected: localshield policy pull".into()),
         "start" => parse_start(rest),
-        "run" | "wrap" => parse_run(rest),
+        "up" | "run" | "wrap" => parse_run(rest, cmd == "up"),
         "env" => parse_env(rest),
         "scan" => parse_scan(rest),
         "audit" => parse_audit(rest),
@@ -749,7 +765,8 @@ fn parse_start(args: &[OsString]) -> Result<Command, String> {
     Ok(Command::Start(opts, ner))
 }
 
-fn parse_run(args: &[OsString]) -> Result<Command, String> {
+fn parse_run(args: &[OsString], up: bool) -> Result<Command, String> {
+    let name = if up { "up" } else { "run" };
     let mut opts = StartOptions {
         port: 0,
         ..StartOptions::default()
@@ -758,16 +775,17 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
     let mut provider = None;
     let mut explicit_upstream = false;
     let mut auto_config = true;
+    let command = if up { Command::Up } else { Command::Run };
     let mut i = 0;
     while i < args.len() {
         let raw = os_str(&args[i])?;
         if raw == "--" {
             let child = &args[i + 1..];
             if child.first().is_none_or(|p| p.is_empty()) {
-                return Err("`run` requires a non-empty command after `--`".into());
+                return Err(format!("`{name}` requires a non-empty command after `--`"));
             }
             validate_start_options(&opts, &ner)?;
-            return Ok(Command::Run(
+            return Ok(command(
                 RunOptions {
                     start: opts,
                     command: child.to_vec(),
@@ -797,7 +815,7 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
         match flag {
             "-h" | "--help" => {
                 reject_inline_value(tok.inline, flag)?;
-                return Ok(Command::Help(run_help()));
+                return Ok(Command::Help(run_help(up)));
             }
             "--no-auto-config" => {
                 reject_inline_value(tok.inline, flag)?;
@@ -806,17 +824,17 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
             }
             other if other.starts_with('-') => {
                 return Err(format!(
-                    "unknown option `{}` for `run` (try `localshield run --help`)",
+                    "unknown option `{}` for `{name}` (try `localshield {name} --help`)",
                     flag_label(other)
                 ));
             }
             _ => {
                 let child = &args[i..];
                 if child.first().is_none_or(|p| p.is_empty()) {
-                    return Err("`run` requires a non-empty command".into());
+                    return Err(format!("`{name}` requires a non-empty command"));
                 }
                 validate_start_options(&opts, &ner)?;
-                return Ok(Command::Run(
+                return Ok(command(
                     RunOptions {
                         start: opts,
                         command: child.to_vec(),
@@ -828,6 +846,19 @@ fn parse_run(args: &[OsString]) -> Result<Command, String> {
                 ));
             }
         }
+    }
+    if up {
+        validate_start_options(&opts, &ner)?;
+        return Ok(Command::Up(
+            RunOptions {
+                start: opts,
+                command: Vec::new(),
+                auto_config,
+                explicit_upstream,
+                provider,
+            },
+            ner,
+        ));
     }
     Err("`run` requires a <COMMAND> (try `localshield run --help`)".into())
 }

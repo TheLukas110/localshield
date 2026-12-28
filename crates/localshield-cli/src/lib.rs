@@ -18,6 +18,7 @@ pub mod scan;
 mod shutdown;
 pub mod start;
 mod team;
+mod up;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -49,6 +50,7 @@ where
         }
         Ok(Command::PolicyPull) => team::execute(),
         Ok(Command::Start(opts, ner)) => start::execute_with_ner(opts, ner),
+        Ok(Command::Up(opts, ner)) => up::execute(opts, ner),
         Ok(Command::Run(opts, ner)) => run_cmd::execute(opts, ner),
         Ok(Command::Env(opts)) => env_cmd::execute(opts),
         Ok(Command::Scan(opts)) => scan::execute(opts),

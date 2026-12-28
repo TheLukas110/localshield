@@ -364,6 +364,7 @@ pub fn execute_with_ner(opts: StartOptions, ner_cli: NerCliOverrides) -> ExitCod
             if let Some(ref summary) = bound.keychain_summary {
                 eprintln!("  keychain  : {summary}");
             }
+            eprintln!("  Proxy only · Ctrl+C to stop · In another terminal:");
             eprintln!("  Quick env : eval \"$(localshield env --port {port})\"");
             eprintln!("  Claude    : export ANTHROPIC_BASE_URL=http://127.0.0.1:{port}");
             eprintln!("  OpenAI    : export OPENAI_BASE_URL=http://127.0.0.1:{port}/v1");

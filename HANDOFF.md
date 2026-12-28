@@ -211,6 +211,7 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
+| Einfacher Start und README | DONE | `localshield up`, Agentenauswahl und Strg+C unter Linux offline geprüft. [Messwerte](README.md#messwerte) |
 | Integration auf main | DONE | Umfangs- und Speed-Optimierung gemeinsam offline geprüft |
 | Umfangs-optimierung | DONE | Mit NER 50-fache Dateimenge in allen vier Kapazitätstests gegen `4bc51f7` erreicht. Messwerte in [scan_capacity.md](docs/benchmarks/scan_capacity.md). |
 | Speed-optimierung | DONE | [CPU-Messungen](docs/benchmarks/Speed-optimierung.md) gegen `f342280`, 108,7× für 22 lokale HTTP-Anfragen inklusive Start |
@@ -222,6 +223,8 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-28 · Codex · `crates/localshield-cli/src/{args,lib,up,run_cmd,start}.rs`, `tests/shutdown.rs` und `README.md` aktualisiert. `up` erkennt Claude Code, Codex und OpenCode im Terminal, unterstützt `LOCALSHIELD_AGENT` sowie direkte Befehle und startet ohne Auswahl im nichtinteraktiven Betrieb nur den Proxy. Bei SIGINT/SIGTERM wartet der Wrapper bis zu 500 ms auf den direkten Kindprozess, beendet ihn bei Bedarf und schließt Vault und Audit. Neuer Shutdown-Test zunächst rot, danach grün. Linux, synthetische Agenten im Pseudoterminal und HTTP-Rundlauf mit lokaler Test-API inklusive Audit geprüft. Format, Clippy und Offline-Workspace bestanden (621 bestanden, 4 ignoriert). Beide Release-Durchsatztests separat bestanden. 21 lokale HTTP-Folgeanfragen mit 3,938 ms Median. Keine neuen Live-API-Tests, native Prüfung auf macOS und Windows offen.
 
 - 2026-12-28 · Codex · Auf `main` die Stände `929187d` (inklusive offener CLI-, NER- und Benchmark-Änderungen) und `d54eb0e` zusammengeführt. In `localshield-detector/src/{contacts,identifiers,ner/{code_awareness,mod}}.rs` IP- und Zahlenfilter, Syntaxprüfung, Cache für vollständige Scans und gebündelte Inferenz kombiniert. Die Trie- und Aho-Corasick-Suche in `ner/{tokenizer,values}.rs` deckt die Schnellprüfungen ab. Proxy- und Vault-Änderungen unverändert übernommen. Format, Clippy und Offline-Workspace bestanden (620 bestanden, 4 ignoriert). Den erweiterten NER-Vergleich zwischen Einzelanfrage, Cache und Batch sowie beide Durchsatztests separat im Testprofil bestanden. Die Release-Messwerte oben stammen von den Einzelzweigen.
 

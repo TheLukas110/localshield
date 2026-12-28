@@ -1,124 +1,164 @@
+<div align="center">
+
 # localshield
 
-**Lokaler HTTP- und MCP-Proxy für Coding-Agenten** · **Local HTTP and MCP proxy for coding agents**
+**Coding-Agenten nutzen, ohne erkannte Secrets und personenbezogene Daten im Klartext ans Modell zu schicken.**
 
-[Deutsch](#deutsch) · [English](#english) · [Befehle / Commands](#commands) · [Dokumentation / Docs](#docs) · [MIT](LICENSE)
+[![CI](https://github.com/TheLukas110/localshield/actions/workflows/ci.yml/badge.svg)](https://github.com/TheLukas110/localshield/actions/workflows/ci.yml)
+[![License MIT](https://img.shields.io/badge/license-MIT-2563eb)](LICENSE)
 
-## Deutsch
+[Installation](#installation) · [Bedienung](#bedienung) · [Messwerte](#messwerte) · [English](#english) · [Docs](#docs)
 
-Wenn ein Coding-Agent eine Rechnung liest, kann er deren Inhalt an ein Sprachmodell senden. **localshield** prüft die Anfrage auf deinem Rechner. Mit der Standardrichtlinie sieht das Modell für eine erkannte IBAN nur `<IBAN_1>`. Gibt das Modell den Platzhalter zurück, setzt der Proxy den Originalwert lokal wieder ein. Erkannte API-Schlüssel im Anfrageinhalt können die gesamte Anfrage blockieren.
+</div>
 
-### Schnellstart
+localshield sitzt als lokaler HTTP-Proxy zwischen **Claude Code, Codex oder OpenCode** und der Modell-API. Die Prüfung läuft auf deiner CPU. Wenn dein Agent eine Rechnung liest, kann das Modell mit einem Platzhalter arbeiten. Die Zuordnung bleibt während der Sitzung im RAM.
 
-1. Installiere Rust stable mit [rustup](https://rustup.rs/) und baue das CLI (`cargo install --locked --path crates/localshield-cli`). Der erste Build kann die native ONNX Runtime herunterladen.
-2. Starte deinen Coding-Agenten direkt über **`localshield run`** — der Proxy bindet automatisch auf einem freien `127.0.0.1`-Port, setzt die Client-Konfiguration (inkl. `NO_PROXY`, OpenCode `--standalone` + `OPENCODE_CONFIG_CONTENT` sowie Codex-Basis-URL) und meldet am Ende, wie viele Anfragen geprüft wurden:
-   ```bash
-   localshield run --secrets redact -- claude
-   localshield run --secrets redact -- codex
-   localshield run --secrets redact --provider opencode-go -- opencode run "Lies .beispiel.env"
-   ```
-   Ohne `--secrets redact` blockiert die Standardrichtlinie erkannte Secrets mit HTTP 422 (`--secrets block`). Mit `--secrets redact` sieht das Modell nur Platzhalter wie `<ENV_SECRET_1>`, die einseitig maskiert bleiben und nie zurück in Antworten eingesetzt werden.
-3. Alternativ kannst du den Proxy separat starten (`localshield start`) und in einem zweiten Terminal mit `eval "$(localshield env)"` die passenden Umgebungsvariablen setzen. Prüfe anschließend das [Audit-Log](#audit).
+| Im Projekt | Was die Modell-API unter der Standardrichtlinie erhält |
+| --- | --- |
+| `Prüfe DE89 3704 0044 0532 0130 00` | `Prüfe <IBAN_1>` |
+| Dieselbe IBAN im nächsten Tool-Ergebnis | Wieder `<IBAN_1>` |
+| Ein erkannter API-Schlüssel im Prompt | Keine Anfrage · lokal HTTP 422 |
 
-### Schutzumfang und Grenzen
+## Installation
 
-- Der Proxy prüft Nutzer- und Systemprompts, eingebettete Dateien und Suchtreffer, Tool-Argumente und Tool-Antworten. Er unterstützt JSON und SSE für Anthropic Messages sowie OpenAI Responses und Chat Completions.
-- Der HTTP-Proxy unterstützt ausschließlich `POST /v1/messages`, `POST /v1/chat/completions` und `POST /v1/responses`. Hilfsrouten wie `POST /v1/messages/count_tokens` und `GET /v1/models` liefern lokal HTTP 404.
-- Screenshots, Bilder, Base64-PDFs und externe Dateiverweise werden mit HTTP 422 blockiert. Übergib den zu prüfenden Inhalt als eingebetteten Text.
-- Regeln erkennen unter anderem Zugangsdaten, IBANs und DACH-Kennnummern. Ein lokales CPU-Modell ergänzt die Erkennung von Namen, Firmen und Adressen auf Deutsch und Englisch. Projektwörterbücher helfen bei internen Namen.
-- Die Zuordnung der Platzhalter bleibt pro Sitzung im RAM. Das lokale Audit-Log enthält Metadaten zu den Aktionen. Bei Prüfungsfehlern oder Zeitüberschreitungen blockiert der Proxy die Anfrage.
-- **Nur über den Proxy geleiteter Verkehr wird geprüft.** Lokale Tools können Klartext sehen. Die Erkennung kann Daten übersehen oder harmlose Inhalte markieren. Auch der Kontext kann Personen identifizierbar machen. Ein erforderlicher Auftragsverarbeitungsvertrag bleibt erforderlich.
-
-Die bisherigen Prüfungen nutzen synthetische Daten und simulierte Gegenstellen. Unabhängige Praxistests stehen aus. Bitte verwende in Issues und Pull Requests ausschließlich synthetische Beispiele.
-
-## English
-
-When a coding agent reads an invoice, it may send the contents to a language model. **localshield** checks the request on your machine. Under the default policy, the model sees `<IBAN_1>` in place of a detected IBAN. If the model returns the placeholder, the proxy restores the original value locally. A detected API key in the request body can block the entire request.
-
-### Quick start
-
-1. Install stable Rust with [rustup](https://rustup.rs/) and build the CLI (`cargo install --locked --path crates/localshield-cli`). The first build may download the native ONNX Runtime.
-2. Launch your coding agent directly through **`localshield run`** — it binds an ephemeral `127.0.0.1` port, configures the client automatically (including `NO_PROXY`, OpenCode `--standalone` + `OPENCODE_CONFIG_CONTENT`, and Codex base URL), and warns if zero LLM requests passed through the proxy:
-   ```bash
-   localshield run --secrets redact -- claude
-   localshield run --secrets redact -- codex
-   localshield run --secrets redact --provider opencode-go -- opencode run "Read .beispiel.env"
-   ```
-   Without `--secrets redact`, the default policy blocks detected secrets with HTTP 422 (`--secrets block`). With `--secrets redact`, the model only sees one-way placeholders such as `<ENV_SECRET_1>` that are never restored into model output.
-3. Alternatively, start the proxy separately (`localshield start`) and configure another shell with `eval "$(localshield env)"`. Then inspect the [audit log](#audit).
-
-### Scope and limitations
-
-- The proxy checks user and system prompts, embedded files and retrieved text, tool arguments and tool results. It supports JSON and SSE for Anthropic Messages, OpenAI Responses and Chat Completions.
-- The HTTP proxy supports only `POST /v1/messages`, `POST /v1/chat/completions` and `POST /v1/responses`. Helper routes such as `POST /v1/messages/count_tokens` and `GET /v1/models` return a local HTTP 404.
-- Screenshots, images, base64 PDFs and external file references are blocked with HTTP 422. Supply the content as inline text for inspection.
-- Rules detect credentials, IBANs and identifiers from Germany, Austria and Switzerland. A local CPU model detects names, companies and addresses in German and English. Project dictionaries help cover internal names.
-- Placeholder mappings stay in memory for each session. The local audit log records action metadata. Inspection failures and timeouts block the request.
-- **Only traffic routed through the proxy is inspected.** Local tools may see plaintext. Detection can miss sensitive data or flag harmless content. Context may still identify individuals. Any applicable data processing agreement remains necessary.
-
-Testing so far uses synthetic data and simulated upstreams. Independent field testing is pending. Please use only synthetic examples in issues and pull requests.
-
-## Commands
-
-**Agent direkt schützen (empfohlen) / Wrap an agent directly (recommended)** · Bash
+Du brauchst [Rust stable](https://rustup.rs/), Git und einen bereits eingerichteten Agenten im `PATH`. Der erste Build kann die native ONNX Runtime herunterladen.
 
 ```bash
+git clone https://github.com/TheLukas110/localshield.git
+cd localshield
 cargo install --locked --path crates/localshield-cli
-localshield run --secrets redact -- claude
-localshield run --secrets redact -- codex
-localshield run --secrets redact --provider opencode-go -- opencode
 ```
 
-**Lokaler Scan ohne API-Schlüssel / Local scan without an API key**
+## Bedienung
+
+Öffne ein Terminal **in deinem Projekt** und starte die Sitzung.
+
+```bash
+localshield up
+```
+
+1. **Starten.** Bei einem gefundenen Agenten geht es direkt los. Bei mehreren wählst du eine Nummer. Für OpenCode wählst du den Anbieter deines aktiven Modells.
+2. **Arbeiten.** localshield belegt einen freien Port auf `127.0.0.1` und richtet das Routing für den gestarteten Prozess ein. Deine Shell und Agentenprofile bleiben unverändert. Achte nach deiner ersten Anfrage auf `action=allowed`, `redacted` oder `blocked`.
+3. **Beenden.** Drücke **Strg+C** oder schließe den Agenten. Wenn der Agent Tastendrücke selbst verarbeitet, nutze seinen Beenden-Befehl. localshield schließt den Proxy, leert den Sitzungsspeicher und zeigt die Bilanz.
+
+> [!IMPORTANT]
+> Nur Anfragen über den Proxy werden geprüft. Bei **0 LLM requests** nach einem Prompt prüfe zuerst Anbieter und Basis-URL. Bereits laufende Agenten, Hintergrunddienste und eigene Endpunkte können den Proxy umgehen.
+
+**Auswahl überspringen** · Setze beispielsweise `export LOCALSHIELD_AGENT=claude` in deiner Shell oder wähle den Agenten direkt. Optionen für localshield stehen vor dem Agentennamen.
+
+```bash
+localshield up claude
+localshield up codex
+localshield up --provider opencode-go opencode
+```
+
+<details>
+<summary><strong>Kein Agent gefunden, anderer Anbieter oder eigener Client?</strong></summary>
+
+Ohne gefundenen Agenten oder ohne interaktives Terminal startet `up` ohne explizite Agentenwahl nur den Proxy. Verwende den angezeigten `localshield env --port …`-Befehl im zweiten Terminal, bevor du den Client dort startest. Für einen festen Port geht es so.
+
+```bash
+# Terminal 1
+localshield start
+# Terminal 2 (Bash / Zsh)
+eval "$(localshield env)"
+```
+
+| Client | Basis-URL bei `start` |
+| --- | --- |
+| Anthropic Messages | `http://127.0.0.1:8080` |
+| OpenAI Responses / Chat Completions | `http://127.0.0.1:8080/v1` |
+
+`--provider` unterstützt `openai`, `anthropic`, `opencode-go`, `opencode-zen`, `openrouter` und `codex-chatgpt`. Gib beim direkten OpenCode-Start den passenden Anbieter oder ein unterstütztes Modell mit `-m` an. Verwende pro Sitzung nur den gewählten Anbieter. Für eigene Endpunkte gibt es `--upstream`. Details unter `localshield up --help` und `localshield env --help`. Bestehende `run`- und `wrap`-Aufrufe funktionieren weiter.
+
+</details>
+
+<details>
+<summary><strong>Offline ausprobieren und Audit prüfen</strong></summary>
+
+Der folgende Scan braucht keinen API-Key. Die synthetische Test-IBAN ergibt einen Treffer mit `redact_reversible`.
 
 ```bash
 printf '%s\n' 'IBAN DE89 3704 0044 0532 0130 00' | localshield scan - --hint prose
 ```
 
-**Proxy separat starten & Shell konfigurieren / Start proxy separately & configure shell**
+Nach einer Proxy-Sitzung kannst du die Hash-Kette des lokalen Audit-Logs prüfen und die protokollierten Aktionen ansehen.
 
 ```bash
-localshield start --secrets redact --audit-log ./localshield-audit.jsonl
-# Im zweiten Terminal / In a second terminal:
-eval "$(localshield env)"
+localshield audit verify
+localshield audit show
 ```
 
-### Clients
+Mit `localshield up --secrets redact claude` ersetzt der Proxy erkannte Secrets durch einseitige Platzhalter, sofern die Richtlinie das zulässt. Er setzt sie in Antworten nie wieder ein.
 
-`localshield run` konfiguriert Claude Code, Codex und OpenCode automatisch. Für eine manuelle Shell-Sitzung gibt `localshield env --client <all|claude|openai|codex|opencode>` die passenden Exports aus:
+</details>
 
-| Client | Basis-Konfiguration / Base configuration | API |
-| --- | --- | --- |
-| Claude Code | `export ANTHROPIC_BASE_URL=http://127.0.0.1:8080` | `/v1/messages` |
-| OpenAI / Codex | `export OPENAI_BASE_URL=http://127.0.0.1:8080/v1` (Codex zusätzlich `-c model_providers.openai.base_url=...`) | `/v1/responses`, `/v1/chat/completions` |
-| OpenCode | `eval "$(localshield env --client opencode)"` und `opencode --standalone ...` | `/v1/responses`, `/v1/chat/completions`, `/v1/messages` |
+## Messwerte
 
-Weitere Provider-Presets für `run` und `start`: `--provider default|opencode-go|opencode-zen|openrouter|codex-chatgpt` oder `--upstream <https-url>` (unterstützt Basis-URLs mit Pfadpräfix wie `https://opencode.ai/zen/go/v1`).
+**Was kommt beim Modell an?** Im [OpenCode-Praxistest](HANDOFF.md#92-handover-log) mit drei Modellen (`gpt-5.6-luna`, `deepseek-v4.1-flash`, `glm-5.3`) kam der synthetische Secret-Wert im Modus `redact` als `<ENV_SECRET_1>` an. Im Modus `block` stoppte der Proxy die Anfrage mit HTTP 422. Dieser frühere Test nutzte `localshield run`.
 
-### Audit
+| Frage | Ergebnis | Testumfang |
+| --- | ---: | --- |
+| Wie viele markierte Funde erkannte Stufe 1? | **118 / 118** | [53 synthetische Fälle, 17 Kategorien](docs/benchmarks/P1.6-empirical-benchmark.md) |
+| Wie viele Fehlalarme gab es bei den Negativfällen? | **0 / 12 Fälle** | [Stufe 1, gleicher Testbericht](docs/benchmarks/P1.6-empirical-benchmark.md) |
+| Was ging bei Fehlern an die Gegenstelle? | **0 Bytes** | [7 Szenarien](docs/benchmarks/P1.6-empirical-benchmark.md), darunter Timeout, ungültiges JSON und Audit-Fehler |
+| Wie lange dauerte die erste lokale HTTP-Anfrage? | **9,35 ms** | [112.733 Bytes](crates/localshield-proxy/tests/throughput.rs), sechs synthetische Codeblöcke |
+| Wie schnell waren die Folgeanfragen? | **3,94 ms** Median | 21 Anfragen mit wiederverwendetem Kontext, p95 **8,52 ms** |
 
-Hash-Kette prüfen und Aktionen anzeigen / Verify the hash chain and view actions
+<details>
+<summary>HTTP-Benchmark reproduzieren / Reproduce the HTTP benchmark</summary>
+
+Linux · Intel Core i5-7300U · Release · 2026-12-28 · Proxy-Code / proxy code `789c140`
 
 ```bash
-localshield audit verify --log ./localshield-audit.jsonl
-localshield audit show --log ./localshield-audit.jsonl
+cargo test --release --offline --locked -p localshield-proxy --test throughput -- --ignored --nocapture --test-threads=1
 ```
+
+Ein Durchlauf über Loopback mit lokaler Test-API. Sie prüft bei jeder Anfrage, dass sie `<EMAIL_1>` erhält und die ursprüngliche E-Mail-Adresse fehlt. Gemessen wird vom Absenden bis zum Lesen der Antwort. Proxy-Start, Internet und Modellinferenz sind ausgeschlossen. Hardware, Cache und Eingaben beeinflussen die Zeiten.
+
+One loopback run with a local mock API that checks every request for the placeholder and absence of the original email. Timings cover sending the request through reading the response, excluding startup, internet latency and model inference.
+
+</details>
+
+Weitere Messungen mit eigenen Vergleichsständen · [Dateiscans mit NER](docs/benchmarks/scan_capacity.md) · [HTTP und Streaming](docs/benchmarks/Speed-optimierung.md)
+
+## Schutzumfang und Grenzen
+
+- **Fünf Eingänge** umfassen Nutzerprompts, Systemkontext wie `CLAUDE.md`, eingebettete Dateien, Tool-Argumente und Tool-Ergebnisse. Für direkte MCP-Verbindungen gibt es [separate Wrapper und Proxys](docs/mcp.md).
+- **Auf dem Rückweg** setzt localshield reversible Platzhalter auch in JSON und gestreamten SSE-Antworten wieder ein. Lokale Tools können Klartext sehen. Das Audit speichert Aktionsmetadaten.
+- **HTTP** unterstützt `POST /v1/messages`, `/v1/responses` und `/v1/chat/completions`. Hilfsrouten wie `/v1/models` und `/v1/messages/count_tokens` liefern 404. Bilder, Base64-PDFs und externe Dateiverweise werden mit 422 abgewiesen. Gib Inhalte als eingebetteten Text weiter.
+- **Erkennung** kombiniert Regeln und Prüfziffern mit einem lokalen DE/EN-Modell für Namen, Firmen und Adressen. Die Messwerte gelten für die getesteten Beispiele. Fehler und Reidentifikation aus dem Kontext bleiben möglich. localshield ersetzt keinen Auftragsverarbeitungsvertrag (AVV). Bei Prüfungsfehlern oder Timeouts blockiert der Proxy.
+
+## English
+
+**localshield** inspects coding-agent requests on your CPU. By default, detected secrets in request bodies block the request. Detected personal data such as an IBAN becomes a stable placeholder like `<IBAN_1>`. The session mapping stays in RAM and restores values locally in JSON and SSE responses.
+
+### Quick start
+
+Install [stable Rust](https://rustup.rs/) and follow the three [installation commands](#installation). The first build may download ONNX Runtime. Open a terminal in your own project with an authenticated agent on your PATH.
+
+```bash
+localshield up
+```
+
+With one installed agent, localshield launches it on a free loopback port. With several, choose a number. For OpenCode, select the active model’s provider. To skip selection, set `LOCALSHIELD_AGENT=claude` or run `localshield up codex` or `localshield up --provider opencode-go opencode`. Check for audit events after your first prompt. **Press Ctrl+C or quit the agent** to end the session. Some interactive clients handle Ctrl+C themselves.
+
+Without an agent or interactive terminal, automatic discovery falls back to proxy-only mode. Run the printed shell command in a second terminal before launching your client. Only routed traffic is inspected. A zero-request warning after a prompt can indicate bypass. Check your provider, custom URLs and background services. Use `localshield audit verify` and `localshield audit show` after a session.
+
+### Evidence and limits
+
+The [test report](docs/benchmarks/P1.6-empirical-benchmark.md) records 118/118 annotated rule-based findings and zero bytes forwarded in seven failure scenarios. Our [local HTTP benchmark](#messwerte) measured a **3.94 ms median** across 21 follow-ups. These synthetic tests cannot predict accuracy or latency on your workload.
+
+The proxy checks user and system prompts, embedded text, tool arguments and results. Direct MCP traffic needs [separate setup](docs/mcp.md). Supported HTTP routes are Anthropic Messages, OpenAI Responses and Chat Completions. Supply inline text. Images, base64 PDFs and external references are blocked. Local tools may see plaintext. Detection can miss data or flag harmless content. Context may still identify people. Any required data processing agreement remains necessary.
 
 ## Docs
 
-- [Projektregeln und Wörterbücher / Project policies and dictionaries](docs/policy.md)
-- [MCP über stdio und Streamable HTTP / MCP over stdio and Streamable HTTP](docs/mcp.md)
-- [Systemschlüsselbund / OS keychain](docs/keychain.md) · [Team-Policies](crates/localshield-cli/TEAM-POLICY.md)
-- [Modell und Grenzen / Model and limitations](docs/benchmarks/P2.2-cpu-ner.md) · [Testdaten / Test fixtures](testdata/README.md)
+[Projektregeln / Policies](docs/policy.md) · [MCP](docs/mcp.md) · [Keychain](docs/keychain.md) · [Team policies](crates/localshield-cli/TEAM-POLICY.md) · [CPU-NER](docs/benchmarks/P2.2-cpu-ner.md) · [Testdaten / Fixtures](testdata/README.md)
 
-## Entwicklung / Development
-
-[Projektkonventionen / Project conventions](AGENTS.md) · [CI](.github/workflows/ci.yml)
+Bitte nur synthetische Daten in Issues und PRs verwenden. Please use synthetic examples only. [Development](AGENTS.md) · [CI](.github/workflows/ci.yml) · [MIT](LICENSE)
 
 ```bash
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 ```
-
-CLI-Kern und Detektoren / CLI core and detectors · [MIT License](LICENSE)

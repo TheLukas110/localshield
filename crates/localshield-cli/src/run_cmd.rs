@@ -52,7 +52,10 @@ pub(crate) fn detect_client(program: &OsStr) -> DetectedClient {
     }
 }
 
-fn infer_provider_preset(client: DetectedClient, args: &[OsString]) -> Option<ProviderPreset> {
+pub(crate) fn infer_provider_preset(
+    client: DetectedClient,
+    args: &[OsString],
+) -> Option<ProviderPreset> {
     if client == DetectedClient::OcSubagent {
         return Some(ProviderPreset::OpenCodeGo);
     }
@@ -258,6 +261,10 @@ pub fn execute(opts: RunOptions, ner_cli: NerCliOverrides) -> ExitCode {
     };
 
     runtime.block_on(async move {
+        let Ok(shutdown) = crate::shutdown::signal() else {
+            eprintln!("localshield: shutdown signal registration failed");
+            return ExitCode::from(2);
+        };
         let start_opts = resolve_start_options(&opts);
         let bound = match start_bound_with_ner(&start_opts, &ner_cli).await {
             Ok(b) => b,
@@ -300,7 +307,7 @@ pub fn execute(opts: RunOptions, ner_cli: NerCliOverrides) -> ExitCode {
                 _ => "policy default",
             };
             eprintln!(
-                "[localshield] proxy active on http://127.0.0.1:{port} (secrets: {secret_mode})"
+                "[localshield] proxy active on http://127.0.0.1:{port} (secrets: {secret_mode}) · Ctrl+C to stop"
             );
         }
 
@@ -326,11 +333,20 @@ pub fn execute(opts: RunOptions, ner_cli: NerCliOverrides) -> ExitCode {
             cmd.env(k, v);
         }
 
-        let child_result = match cmd.spawn() {
-            Ok(mut child) => child
-                .wait()
-                .await
-                .map_err(|e| format!("failed to wait for child command: {}", e.kind())),
+        let child_result = match cmd.kill_on_drop(true).spawn() {
+            Ok(mut child) => tokio::select! {
+                biased;
+                _ = shutdown => {
+                    // A terminal interrupt also reaches the foreground child. Give it
+                    // time to restore the terminal before enforcing shutdown.
+                    match tokio::time::timeout(std::time::Duration::from_millis(500), child.wait()).await {
+                        Ok(status) => status.map(|_| None),
+                        Err(_) => child.kill().await.map(|()| None),
+                    }.map_err(|e| format!("failed to stop child command: {}", e.kind()))
+                },
+                status = child.wait() => status.map(Some)
+                    .map_err(|e| format!("failed to wait for child command: {}", e.kind())),
+            },
             Err(e) => Err(format!("failed to launch child command: {}", e.kind())),
         };
 
@@ -338,10 +354,15 @@ pub fn execute(opts: RunOptions, ner_cli: NerCliOverrides) -> ExitCode {
         let _ = stop_tx.send(());
         cancel.cancel();
         cancel_tx.send_replace(true);
-        let _ = server_task.await;
+        let server_result = server_task.await;
         tracker.wait_idle().await;
         if let Err(e) = resources.close() {
             eprintln!("localshield: audit shutdown error: {e}");
+            return ExitCode::from(2);
+        }
+        if !matches!(server_result, Ok(Ok(()))) {
+            eprintln!("localshield: proxy server stopped with error");
+            return ExitCode::from(2);
         }
 
         let allowed = counters.allowed.load(Ordering::Relaxed);
@@ -371,7 +392,8 @@ pub fn execute(opts: RunOptions, ner_cli: NerCliOverrides) -> ExitCode {
         }
 
         match child_result {
-            Ok(status) => {
+            Ok(None) => ExitCode::SUCCESS,
+            Ok(Some(status)) => {
                 if status.success() {
                     ExitCode::SUCCESS
                 } else {

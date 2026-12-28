@@ -38,7 +38,22 @@ impl Fixture {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .args([mode, "--no-ner", "--audit-log", "audit.jsonl"]);
-        if mode == "mcp-wrap" {
+        if mode == "up" {
+            use std::os::unix::fs::PermissionsExt;
+            let agent = dir.join("claude");
+            fs::write(
+                &agent,
+                r#"#!/bin/sh
+[ "$ANTHROPIC_BASE_URL" = "$LOCALSHIELD_PROXY_URL" ] || exit 1
+case "$ANTHROPIC_BASE_URL" in http://127.0.0.1:[1-9]*) ;; *) exit 1 ;; esac
+echo $$ > child.pid
+exec /bin/sleep 45
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(agent, fs::Permissions::from_mode(0o700)).unwrap();
+            cmd.env("PATH", &dir).env("LOCALSHIELD_AGENT", "claude");
+        } else if mode == "mcp-wrap" {
             cmd.args(["--", "/bin/sh", "-c", "echo $$ > child.pid; exec sleep 45"]);
         } else {
             cmd.args(["--port", "0"]);
@@ -132,8 +147,17 @@ fn mcp_proxy_stops_on_term_and_interrupt_including_partial_bodies() {
 
 #[test]
 fn mcp_wrap_kills_and_reaps_the_child_even_with_idle_stdin() {
+    check_child_shutdown("mcp-wrap");
+}
+
+#[test]
+fn up_routes_and_reaps_agent_on_interrupt_or_term() {
+    check_child_shutdown("up");
+}
+
+fn check_child_shutdown(mode: &str) {
     for sig in [Signal::TERM, Signal::INT] {
-        let mut fixture = Fixture::launch("mcp-wrap");
+        let mut fixture = Fixture::launch(mode);
         let start = Instant::now();
         loop {
             if let Some(pid) = fs::read_to_string(fixture.dir.join("child.pid"))
@@ -144,6 +168,10 @@ fn mcp_wrap_kills_and_reaps_the_child_even_with_idle_stdin() {
                 fixture.wrapped = Some(pid);
                 break;
             }
+            assert!(
+                fixture.child.try_wait().unwrap().is_none(),
+                "premature exit"
+            );
             assert!(start.elapsed() < LIMIT);
             std::thread::sleep(Duration::from_millis(10));
         }
