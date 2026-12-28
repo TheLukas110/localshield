@@ -10,21 +10,21 @@ pub const MAX_TENSOR_ELEMENTS: usize = 64 * 1024 * 1024;
 /// Upper bound on nodes in a graph.
 const MAX_GRAPH_NODES: usize = 65_536;
 
-struct WireReader<'a> {
+pub(super) struct WireReader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> WireReader<'a> {
-    const fn new(buf: &'a [u8]) -> Self {
+    pub(super) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    const fn is_eof(&self) -> bool {
+    pub(super) const fn is_eof(&self) -> bool {
         self.pos >= self.buf.len()
     }
 
-    fn read_varint(&mut self) -> Result<u64, &'static str> {
+    pub(super) fn read_varint(&mut self) -> Result<u64, &'static str> {
         let mut result = 0u64;
         let mut shift = 0u32;
         for idx in 0..10 {
@@ -44,7 +44,7 @@ impl<'a> WireReader<'a> {
         Err("malformed protobuf varint")
     }
 
-    fn read_tag(&mut self) -> Result<(u32, u8), &'static str> {
+    pub(super) fn read_tag(&mut self) -> Result<(u32, u8), &'static str> {
         let raw = self.read_varint()?;
         let wire_type = (raw & 0x07) as u8;
         let field_num = u32::try_from(raw >> 3).map_err(|_| "protobuf field number overflow")?;
@@ -54,7 +54,7 @@ impl<'a> WireReader<'a> {
         Ok((field_num, wire_type))
     }
 
-    fn read_fixed32(&mut self) -> Result<[u8; 4], &'static str> {
+    pub(super) fn read_fixed32(&mut self) -> Result<[u8; 4], &'static str> {
         let end = self
             .pos
             .checked_add(4)
@@ -67,7 +67,7 @@ impl<'a> WireReader<'a> {
         Ok([slice[0], slice[1], slice[2], slice[3]])
     }
 
-    fn read_fixed64(&mut self) -> Result<[u8; 8], &'static str> {
+    pub(super) fn read_fixed64(&mut self) -> Result<[u8; 8], &'static str> {
         let end = self
             .pos
             .checked_add(8)
@@ -82,7 +82,7 @@ impl<'a> WireReader<'a> {
         ])
     }
 
-    fn read_bytes(&mut self) -> Result<&'a [u8], &'static str> {
+    pub(super) fn read_bytes(&mut self) -> Result<&'a [u8], &'static str> {
         let len_u64 = self.read_varint()?;
         let len = usize::try_from(len_u64).map_err(|_| "protobuf length overflow")?;
         let end = self
@@ -97,12 +97,12 @@ impl<'a> WireReader<'a> {
         Ok(slice)
     }
 
-    fn read_string(&mut self) -> Result<&'a str, &'static str> {
+    pub(super) fn read_string(&mut self) -> Result<&'a str, &'static str> {
         let bytes = self.read_bytes()?;
         std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8 string in ONNX protobuf")
     }
 
-    fn skip_field(&mut self, wire_type: u8) -> Result<(), &'static str> {
+    pub(super) fn skip_field(&mut self, wire_type: u8) -> Result<(), &'static str> {
         match wire_type {
             0 => {
                 let _ = self.read_varint()?;

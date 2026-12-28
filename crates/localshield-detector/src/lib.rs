@@ -7,7 +7,7 @@ pub mod ner;
 
 pub use dictionary::DictionaryDetector;
 pub use ner::{
-    BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, Stage2NerDetector, is_address_key,
+    BUNDLED_NER_MODEL_SHA256, NerConfig, NerMode, ScanNerCache, Stage2NerDetector, is_address_key,
     is_contact_key, is_ui_kind, is_ui_label,
 };
 mod identifiers;
@@ -80,7 +80,9 @@ impl Detector for Stage1Detector {
         secrets::scan(&mut scan)?;
         identifiers::scan(&mut scan)?;
         contacts::scan(&mut scan, self.ip_mode)?;
-        numbers::filter_source_literals(&mut scan);
+        if !scan.findings.is_empty() {
+            numbers::filter_source_literals(&mut scan);
+        }
         if let Some(context) = input.scalar {
             scan.findings.retain(|f| {
                 f.span.start() != 0

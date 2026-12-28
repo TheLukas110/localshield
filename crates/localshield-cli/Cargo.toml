@@ -21,6 +21,7 @@ localshield-detector = { path = "../localshield-detector" }
 localshield-mcp = { path = "../localshield-mcp" }
 localshield-proxy = { path = "../localshield-proxy" }
 localshield-vault = { path = "../localshield-vault" }
+memchr = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 ring = "0.17.14"
 serde.workspace = true

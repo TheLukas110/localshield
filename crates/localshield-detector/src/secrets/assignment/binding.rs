@@ -38,56 +38,89 @@ fn keyword_suffix(key: &str, suffix: &str, extended: bool) -> bool {
                 && word.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase)))
 }
 
+fn classify_credential_by_last(key: &str, last: u8) -> Option<Key> {
+    let suffixes: &[&str] = match last {
+        b't' => &["secret", "passwort"],
+        b'n' => &["token"],
+        b'd' => &["password", "passwd", "pgpassword"],
+        b's' => &[
+            "passwords",
+            "passphrases",
+            "api_keys",
+            "api-keys",
+            "apikeys",
+            "private_keys",
+            "private-keys",
+            "privatekeys",
+        ],
+        b'e' => &["passphrase"],
+        b'h' => &["rediscli_auth"],
+        b'y' => &[
+            "api_key",
+            "api-key",
+            "apikey",
+            "private_key",
+            "private-key",
+            "privatekey",
+        ],
+        b'l' => &["database_url", "database-url", "databaseurl"],
+        _ => return None,
+    };
+    suffixes
+        .iter()
+        .any(|suffix| keyword_suffix(key, suffix, true))
+        .then_some(Key::Credential)
+}
+
 pub(super) fn classify(key: &str) -> Option<Key> {
-    if [
-        "aws_secret_access_key",
-        "secret_access_key",
-        "awsSecretAccessKey",
-        "secretAccessKey",
-        "aws-secret-access-key",
-        "secret-access-key",
-    ]
-    .iter()
-    .any(|label| key.eq_ignore_ascii_case(label))
-    {
-        Some(Key::Aws)
-    } else if [
-        "secret",
-        "token",
-        "password",
-        "passwords",
-        "passwort",
-        "passphrase",
-        "passphrases",
-        "passwd",
-        "pgpassword",
-        "rediscli_auth",
-        "api_key",
-        "api_keys",
-        "api-key",
-        "api-keys",
-        "apikey",
-        "apikeys",
-        "private_key",
-        "private_keys",
-        "private-key",
-        "private-keys",
-        "privatekey",
-        "privatekeys",
-        "database_url",
-        "database-url",
-        "databaseurl",
-    ]
-    .iter()
-    .any(|suffix| keyword_suffix(key, suffix, true))
-    {
-        Some(Key::Credential)
-    } else if keyword_suffix(key, "authorization", false) {
-        Some(Key::Authorization)
-    } else if keyword_suffix(key, "key", false) || keyword_suffix(key, "credential", false) {
-        Some(Key::Generic)
-    } else {
-        None
+    let last = key.as_bytes().last()?.to_ascii_lowercase();
+    if last.is_ascii_digit() {
+        // Only `Key::Credential` (`extended = true`) strips a trailing ASCII digit.
+        let stripped = key
+            .strip_suffix(|c: char| c.is_ascii_digit())
+            .map(|rest| rest.strip_suffix(['_', '-']).unwrap_or(rest))
+            .unwrap_or(key);
+        let stripped_last = stripped.as_bytes().last()?.to_ascii_lowercase();
+        return classify_credential_by_last(key, stripped_last);
+    }
+    match last {
+        b'y' => {
+            if key.len() >= 15
+                && [
+                    "aws_secret_access_key",
+                    "secret_access_key",
+                    "awsSecretAccessKey",
+                    "secretAccessKey",
+                    "aws-secret-access-key",
+                    "secret-access-key",
+                ]
+                .iter()
+                .any(|label| key.eq_ignore_ascii_case(label))
+            {
+                return Some(Key::Aws);
+            }
+            if let Some(found) = classify_credential_by_last(key, b'y') {
+                return Some(found);
+            }
+            keyword_suffix(key, "key", false).then_some(Key::Generic)
+        }
+        b'n' => {
+            if keyword_suffix(key, "token", true) {
+                Some(Key::Credential)
+            } else if keyword_suffix(key, "authorization", false) {
+                Some(Key::Authorization)
+            } else {
+                None
+            }
+        }
+        b'l' => {
+            if let Some(found) = classify_credential_by_last(key, b'l') {
+                return Some(found);
+            }
+            keyword_suffix(key, "credential", false).then_some(Key::Generic)
+        }
+        b't' | b'd' | b's' | b'e' | b'h' => classify_credential_by_last(key, last),
+        _ => None,
     }
 }
 

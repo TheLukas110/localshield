@@ -170,23 +170,46 @@ pub(super) fn scan(
     sql::scan(scan, known)?;
     exports::scan(scan, known)?;
     markup::scan(scan, known)?;
-    for (i, op) in text.match_indices(['=', ':', '(', '[', '{']) {
-        if matches!(op, "(" | "[" | "{") {
-            calls::inspect(scan, i, known, &mut budget)?;
-            continue;
-        }
-        if targets::assignment(scan, i, known, &mut budget)? {
-            continue;
-        }
-        if let Some((key, rhs)) = targets::hash_entry(text, i) {
-            calls::protect(scan, key, rhs, known, &mut budget)?;
-            continue;
-        }
-        if op == ":" {
-            pairs::inspect(scan, i, known, &mut budget)?;
-        }
-        if let Some(binding) = Binding::parse(text, i, &mut comments) {
-            inspect(scan, binding, known, &mut budget, &mut anchors)?;
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' | b'[' | b'{' => {
+                calls::inspect(scan, i, known, &mut budget)?;
+            }
+            b'=' => {
+                let next = bytes.get(i + 1).copied();
+                if !matches!(next, Some(b'=' | b'>'))
+                    && (i == 0 || bytes[i - 1] != b':')
+                    && targets::assignment(scan, i, known, &mut budget)?
+                {
+                    continue;
+                }
+                if next == Some(b'>') {
+                    if let Some((key, rhs)) = targets::hash_entry(text, i) {
+                        calls::protect(scan, key, rhs, known, &mut budget)?;
+                        continue;
+                    }
+                }
+                if let Some(binding) = Binding::parse(text, i, &mut comments) {
+                    inspect(scan, binding, known, &mut budget, &mut anchors)?;
+                }
+            }
+            b':' => {
+                let next = bytes.get(i + 1).copied();
+                if next == Some(b'=')
+                    && (i == 0 || bytes[i - 1] != b':')
+                    && targets::assignment(scan, i, known, &mut budget)?
+                {
+                    continue;
+                }
+                pairs::inspect(scan, i, known, &mut budget)?;
+                if next != Some(b':') && (i == 0 || bytes[i - 1] != b':') {
+                    if let Some(binding) = Binding::parse(text, i, &mut comments) {
+                        inspect(scan, binding, known, &mut budget, &mut anchors)?;
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(())

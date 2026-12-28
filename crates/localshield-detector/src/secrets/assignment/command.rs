@@ -5,8 +5,10 @@
 use super::{
     Binding, Key, SPACE, Scan, Value, classify, lookup, record, record_at, scalar, syntax,
 };
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use localshield_core::DetectorError;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 pub(super) fn continuation(input: &str) -> &str {
     let Some(next) = input
@@ -315,8 +317,9 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
+    let bytes = text.as_bytes();
     let commented_flags = config(scan, known)?;
-    for (at, _) in text.match_indices("--") {
+    for at in memchr::memmem::find_iter(bytes, b"--") {
         if commented_flags.contains(&at) {
             continue;
         }
@@ -326,13 +329,25 @@ pub(super) fn scan(
             array_flag(scan, at, known)?;
         }
     }
-    if text.contains("ENV") || text.contains(['B', 'b']) {
+    static BEARER_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let has_bearer = BEARER_AC
+        .get_or_init(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(["bearer"])
+                .ok()
+        })
+        .as_ref()
+        .map_or(true, |ac| ac.is_match(text));
+    if has_bearer || memchr::memmem::find(bytes, b"ENV").is_some() {
         let mut start = 0;
         for line in text.split_inclusive('\n') {
-            if let Some(raw) = bearer(line) {
-                let at = start + line.trim_end().len() - raw.len();
-                let value = Value::span(text, &text[at..], raw.len());
-                record_at(scan, Key::Authorization, at, false, value, true, known)?;
+            if has_bearer {
+                if let Some(raw) = bearer(line) {
+                    let at = start + line.trim_end().len() - raw.len();
+                    let value = Value::span(text, &text[at..], raw.len());
+                    record_at(scan, Key::Authorization, at, false, value, true, known)?;
+                }
             }
             if let Some(rest) = line
                 .trim_start_matches(SPACE)
@@ -755,16 +770,83 @@ fn config(
     scan: &mut Scan<'_>,
     known: &HashSet<(usize, usize)>,
 ) -> Result<HashSet<usize>, DetectorError> {
+    static CONFIG_LINE_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let has_config_cue = CONFIG_LINE_AC
+        .get_or_init(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build([
+                    "curl",
+                    "redis-cli",
+                    "mysql",
+                    "mariadb",
+                    "docker",
+                    "podman",
+                    "nerdctl",
+                    "machine",
+                    "default",
+                    "variable",
+                    "credentials",
+                    "\\set",
+                    "proxy_set_header",
+                    "add_header",
+                    "args",
+                    "command",
+                    "secret",
+                    "passwort",
+                    "token",
+                    "password",
+                    "passwd",
+                    "passphrase",
+                    "rediscli_auth",
+                    "api_key",
+                    "api-key",
+                    "apikey",
+                    "private_key",
+                    "private-key",
+                    "privatekey",
+                    "database_url",
+                    "database-url",
+                    "databaseurl",
+                    "authorization",
+                ])
+                .ok()
+        })
+        .as_ref()
+        .map_or(true, |ac| ac.is_match(scan.text));
+    if !has_config_cue {
+        return Ok(HashSet::new());
+    }
     let mut machine = false;
     let mut variable = None;
     let mut credentials = false;
     let mut continued_curl = false;
     let mut list = ArgumentList::default();
     for line in scan.text.lines() {
-        if let Some((key, raw)) = list.item(scan.text, line)? {
-            literal(scan, key, raw, known)?;
+        if list.indent.is_some()
+            || memchr::memchr(b':', line.as_bytes()).is_some()
+        {
+            if let Some((key, raw)) = list.item(scan.text, line)? {
+                literal(scan, key, raw, known)?;
+            }
         }
-        let line = command_line(line.trim());
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !continued_curl && !machine && variable.is_none() && !credentials {
+                continue;
+            }
+        }
+        let line = if memchr::memchr(b':', trimmed.as_bytes()).is_some()
+            || trimmed.starts_with("docker")
+            || trimmed.starts_with("podman")
+            || trimmed.starts_with("nerdctl")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with("- ")
+        {
+            command_line(trimmed)
+        } else {
+            trimmed
+        };
         let mut words = line.split_ascii_whitespace();
         let Some(first) = words.next() else { continue };
         if continued_curl || first == "curl" || first.ends_with("/curl") {

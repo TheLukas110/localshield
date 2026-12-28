@@ -250,14 +250,29 @@ fn excluded(ip: IpAddr) -> bool {
 mod paths;
 pub(crate) use paths::{across_oid_arcs, typed_oid};
 
+#[inline]
+fn is_ip_byte(b: u8) -> bool {
+    b.is_ascii_hexdigit() || matches!(b, b':' | b'.')
+}
+
 fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
-    let mut offset = 0;
-    let delimiter = |c: char| !c.is_ascii_hexdigit() && !matches!(c, ':' | '.');
-    for piece in scan.text.split_inclusive(delimiter) {
-        let token = piece.trim_end_matches(delimiter);
-        let start = offset;
-        offset += piece.len();
-        if token.len() < 2 || !token.contains(['.', ':']) {
+    let bytes = scan.text.as_bytes();
+    let mut last_end = 0usize;
+    for pos in memchr::memchr2_iter(b'.', b':', bytes) {
+        if pos < last_end {
+            continue;
+        }
+        let mut start = pos;
+        while start > 0 && is_ip_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < bytes.len() && is_ip_byte(bytes[end]) {
+            end += 1;
+        }
+        last_end = end;
+        let token = &scan.text[start..end];
+        if token.len() < 2 {
             continue;
         }
         let raw = token.trim_end_matches('.');
@@ -274,6 +289,19 @@ fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
             (0, raw)
         };
         let (skip, raw) = candidate;
+        // Quick structural filter before `IpAddr::from_str`: IPv6 needs >= 2 colons,
+        // IPv4 needs >= 7 bytes and exactly 3 dots.
+        let rb = raw.as_bytes();
+        let plausible_ip = if rb.len() < 2 {
+            false
+        } else if memchr::memchr(b':', rb).is_some() {
+            rb.iter().filter(|&&b| b == b':').count() >= 2
+        } else {
+            rb.len() >= 7 && rb.iter().filter(|&&b| b == b'.').count() == 3
+        };
+        if !plausible_ip {
+            continue;
+        }
         let left = &scan.text[..start + skip];
         let right = &scan.text[start + skip + raw.len()..];
         if left.ends_with(char::is_alphanumeric) || right.starts_with(char::is_alphanumeric) {
@@ -311,17 +339,42 @@ fn dd_mm_yyyy(raw: &str) -> bool {
 }
 
 fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
+    let text = &scan.text[start..];
+    let bytes = text.as_bytes();
+    let international = bytes.first() == Some(&b'+') || bytes.starts_with(b"00");
+    if international {
+        let cc_off = if bytes[0] == b'+' { 1 } else { 2 };
+        if !matches!(bytes.get(cc_off..cc_off + 2), Some(b"49" | b"43" | b"41")) {
+            return Ok(());
+        }
+    } else if bytes.first() == Some(&b'0') {
+        // Fast-reject standalone `0` or short numbers (< 8 digits) before `in_date_run`.
+        let mut fast_digits = 0usize;
+        let mut k = 0usize;
+        while k < bytes.len() && fast_digits < 8 {
+            let b = bytes[k];
+            if b.is_ascii_digit() {
+                fast_digits += 1;
+                k += 1;
+            } else if matches!(b, b' ' | b'\t' | b'/' | b'-' | b'(' | b')' | b'.') {
+                k += 1;
+            } else if b >= 0x80 {
+                fast_digits = 8;
+                break;
+            } else {
+                break;
+            }
+        }
+        if fast_digits < 8 {
+            return Ok(());
+        }
+    }
     if numbers::in_date_run(scan.text, start) {
         return Ok(());
     }
-    let text = &scan.text[start..];
-    let international = text.starts_with('+') || text.starts_with("00");
     let mut tail = text;
     if international {
         tail = &text[if text.starts_with('+') { 1 } else { 2 }..];
-        if !matches!(tail.get(..2), Some("49" | "43" | "41")) {
-            return Ok(());
-        }
     } else if let Some(inner) = text.strip_prefix('(') {
         // Parenthesized national area code like `(030) 5550184`, never `call(0305550184)`.
         let area_digits = inner.bytes().take_while(u8::is_ascii_digit).count();
@@ -459,14 +512,27 @@ fn phone(scan: &mut Scan<'_>, start: usize) -> Result<(), DetectorError> {
 
 pub(super) fn scan(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
     let bytes = scan.text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
+    for i in memchr::memchr3_iter(b'@', b'+', b'0', bytes) {
+        match bytes[i] {
             b'@' => email(scan, i)?,
-            b'+' | b'0' if i == 0 || !bytes[i - 1].is_ascii_digit() => phone(scan, i)?,
-            b'(' if bytes.get(i + 1) == Some(&b'0')
-                && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) =>
-            {
-                phone(scan, i)?
+            b'+' => {
+                if (i == 0 || !bytes[i - 1].is_ascii_digit())
+                    && bytes.get(i + 1) == Some(&b'4')
+                    && matches!(bytes.get(i + 2), Some(b'1' | b'3' | b'9'))
+                {
+                    phone(scan, i)?;
+                }
+            }
+            b'0' => {
+                if i > 0
+                    && bytes[i - 1] == b'('
+                    && (i == 1 || !bytes[i - 2].is_ascii_alphanumeric())
+                {
+                    phone(scan, i - 1)?;
+                }
+                if i == 0 || !bytes[i - 1].is_ascii_digit() {
+                    phone(scan, i)?;
+                }
             }
             _ => {}
         }

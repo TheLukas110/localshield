@@ -4,25 +4,72 @@
 use crate::{Scan, numbers};
 use localshield_core::{DetectorError, EntityType, SensitiveString};
 
-// SWIFT IBAN Registry, SEPA countries and territories.
+// SWIFT IBAN Registry, SEPA countries and territories (26x26 uppercase LUT).
+const IBAN_LEN_LUT: [u8; 676] = {
+    let mut table = [0u8; 676];
+    let entries: &[(&[u8; 2], u8)] = &[
+        (b"NO", 15),
+        (b"BE", 16),
+        (b"DK", 18),
+        (b"FI", 18),
+        (b"FO", 18),
+        (b"GL", 18),
+        (b"NL", 18),
+        (b"MK", 19),
+        (b"SI", 19),
+        (b"AT", 20),
+        (b"EE", 20),
+        (b"LT", 20),
+        (b"LU", 20),
+        (b"CH", 21),
+        (b"HR", 21),
+        (b"LI", 21),
+        (b"LV", 21),
+        (b"BG", 22),
+        (b"DE", 22),
+        (b"GB", 22),
+        (b"IE", 22),
+        (b"ME", 22),
+        (b"RS", 22),
+        (b"VA", 22),
+        (b"GI", 23),
+        (b"AD", 24),
+        (b"CZ", 24),
+        (b"ES", 24),
+        (b"MD", 24),
+        (b"RO", 24),
+        (b"SE", 24),
+        (b"SK", 24),
+        (b"PT", 25),
+        (b"IS", 26),
+        (b"FR", 27),
+        (b"GR", 27),
+        (b"IT", 27),
+        (b"MC", 27),
+        (b"SM", 27),
+        (b"AL", 28),
+        (b"CY", 28),
+        (b"HU", 28),
+        (b"PL", 28),
+        (b"MT", 31),
+    ];
+    let mut idx = 0;
+    while idx < entries.len() {
+        let (code, len) = entries[idx];
+        let slot = (code[0] - b'A') as usize * 26 + (code[1] - b'A') as usize;
+        table[slot] = len;
+        idx += 1;
+    }
+    table
+};
+
+#[inline]
 fn iban_len(code: &[u8]) -> Option<usize> {
-    Some(match code {
-        b"NO" => 15,
-        b"BE" => 16,
-        b"DK" | b"FI" | b"FO" | b"GL" | b"NL" => 18,
-        b"MK" | b"SI" => 19,
-        b"AT" | b"EE" | b"LT" | b"LU" => 20,
-        b"CH" | b"HR" | b"LI" | b"LV" => 21,
-        b"BG" | b"DE" | b"GB" | b"IE" | b"ME" | b"RS" | b"VA" => 22,
-        b"GI" => 23,
-        b"AD" | b"CZ" | b"ES" | b"MD" | b"RO" | b"SE" | b"SK" => 24,
-        b"PT" => 25,
-        b"IS" => 26,
-        b"FR" | b"GR" | b"IT" | b"MC" | b"SM" => 27,
-        b"AL" | b"CY" | b"HU" | b"PL" => 28,
-        b"MT" => 31,
-        _ => return None,
-    })
+    if code.len() != 2 || !code[0].is_ascii_uppercase() || !code[1].is_ascii_uppercase() {
+        return None;
+    }
+    let len = IBAN_LEN_LUT[(code[0] - b'A') as usize * 26 + (code[1] - b'A') as usize];
+    (len != 0).then_some(usize::from(len))
 }
 
 fn separator(c: char) -> bool {
@@ -330,6 +377,43 @@ fn identifier(d: &[u8], raw: &str, before: &str) -> Option<(EntityType, &'static
 }
 
 fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<(), DetectorError> {
+    // Fast-reject short numeric runs that can neither form a `tax_number` (needs `/`)
+    // nor reach the minimum 10 digits required by any `identifier` (SVNR/TaxID/AHV/Card).
+    let bytes = scan.text.as_bytes();
+    let mut fast_digits = 0usize;
+    let mut k = start;
+    while k < bytes.len() && fast_digits < 10 {
+        let b = bytes[k];
+        if b.is_ascii_digit() {
+            fast_digits += 1;
+            k += 1;
+        } else if matches!(b, b' ' | b'-' | b'\t' | b'.') {
+            k += 1;
+            while k < bytes.len() && matches!(bytes[k], b' ' | b'-' | b'\t' | b'.') {
+                k += 1;
+            }
+            if k < bytes.len() {
+                let nb = bytes[k];
+                if nb.is_ascii_digit() {
+                    continue;
+                }
+                if nb == b'/' || nb >= 0x80 {
+                    fast_digits = 10;
+                    break;
+                }
+            }
+            break;
+        } else if b == b'/' || b >= 0x80 {
+            fast_digits = 10;
+            break;
+        } else {
+            break;
+        }
+    }
+    if fast_digits < 10 {
+        return Ok(());
+    }
+
     if numbers::in_date_run(scan.text, start) {
         return Ok(());
     }
@@ -400,20 +484,30 @@ fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<
 
 pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
     let bytes = scan.text.as_bytes();
+    let len = bytes.len();
     let mut column_end = 0;
     for (i, &b) in bytes.iter().enumerate() {
-        if b.is_ascii_digit() && (i == 0 || !bytes[i - 1].is_ascii_digit()) {
-            numeric(scan, i, &mut column_end)?;
+        if b.is_ascii_digit() {
+            if i == 0 || !bytes[i - 1].is_ascii_digit() {
+                numeric(scan, i, &mut column_end)?;
+            }
+            continue;
         }
-        if !b.is_ascii_alphabetic() || i + 2 >= bytes.len() || !bytes[i + 1].is_ascii_alphabetic() {
+        if !b.is_ascii_alphabetic() || i + 2 >= len || !bytes[i + 1].is_ascii_alphabetic() {
             continue;
         }
         let code = [b.to_ascii_uppercase(), bytes[i + 1].to_ascii_uppercase()];
-        let text = &scan.text[i..];
-        // Most letter pairs in prose cannot be followed by check digits.
-        if !bytes[i + 2].is_ascii_alphabetic() {
-            if let Some((len, value)) = iban(text, &code) {
-                scan.push(EntityType::Iban, "eu.iban", i, i + len, value)?;
+        let slot = (code[0] - b'A') as usize * 26 + (code[1] - b'A') as usize;
+        // IBAN check digits (positions 2..4) must be ASCII digits after optional separators.
+        if IBAN_LEN_LUT[slot] != 0 && !bytes[i + 2].is_ascii_alphabetic() {
+            let mut k = i + 2;
+            while k < len && matches!(bytes[k], b' ' | b'-' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            if k < len && (bytes[k].is_ascii_digit() || bytes[k] >= 0x80) {
+                if let Some((span_len, value)) = iban(&scan.text[i..], &code) {
+                    scan.push(EntityType::Iban, "eu.iban", i, i + span_len, value)?;
+                }
             }
         }
         let prefix = match &code {
@@ -422,8 +516,14 @@ pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
             b"CH" if bytes[i + 2].eq_ignore_ascii_case(&b'E') => "CHE",
             _ => continue,
         };
-        if let Some((len, value)) = vat(text, prefix) {
-            scan.push(EntityType::VatId, "dach.vat", i, i + len, value)?;
+        let mut k = i + prefix.len();
+        while k < len && matches!(bytes[k], b' ' | b'-' | b'\t' | b'.') {
+            k += 1;
+        }
+        if k < len && (bytes[k].is_ascii_digit() || bytes[k] >= 0x80) {
+            if let Some((span_len, value)) = vat(&scan.text[i..], prefix) {
+                scan.push(EntityType::VatId, "dach.vat", i, i + span_len, value)?;
+            }
         }
     }
     Ok(())

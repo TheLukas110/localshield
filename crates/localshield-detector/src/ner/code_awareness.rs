@@ -81,14 +81,10 @@ impl CodeContext {
             }
             // Documentation often contains another quoted value (for
             // example a JSON field inside a Rust documentation comment).
-            if raw.contains(['"', '\'', '`']) {
+            if memchr::memchr3(b'"', b'\'', b'`', raw.as_bytes()).is_some() {
                 let body = raw.trim_start_matches(['/', '*', '#', '!']);
                 let base = region.end - body.len();
-                for inner in analyze_raw_code(text, base, region.end) {
-                    if inner.kind == RegionKind::CodeStringOrComment {
-                        visit(inner.start, &text[inner.start..inner.end])?;
-                    }
-                }
+                visit_quoted_and_comment_inner(text, base, region.end, &mut visit)?;
             }
             visit(region.start, raw)?;
         }
@@ -109,6 +105,124 @@ impl CodeContext {
             }
         }
         strictest
+    }
+
+    /// Returns `true` if any non-`CodeSyntax` byte span overlapping `[start, end)` can
+    /// possibly produce a valid Stage 2 NER finding under `is_valid_ner_candidate` (when
+    /// `code_awareness == true`). A `false` return is a mathematically sound proof that
+    /// every prediction in `[start, end)` would be rejected by post-filtering.
+    pub(super) fn window_has_ner_candidate(&self, text: &str, start: usize, end: usize) -> bool {
+        let idx = self.regions.partition_point(|r| r.end <= start);
+        let mut span_start: Option<usize> = None;
+        let mut span_end = 0usize;
+        for r in &self.regions[idx..] {
+            if r.start >= end {
+                break;
+            }
+            if r.kind == RegionKind::CodeSyntax {
+                if let Some(s) = span_start.take() {
+                    if non_syntax_span_has_candidate(text, s, span_end) {
+                        return true;
+                    }
+                }
+                continue;
+            }
+            let rs = r.start.max(start);
+            let re = r.end.min(end);
+            if rs >= re {
+                continue;
+            }
+            match span_start {
+                Some(_) if rs <= span_end => span_end = span_end.max(re),
+                Some(s) => {
+                    if non_syntax_span_has_candidate(text, s, span_end) {
+                        return true;
+                    }
+                    span_start = Some(rs);
+                    span_end = re;
+                }
+                None => {
+                    span_start = Some(rs);
+                    span_end = re;
+                }
+            }
+        }
+        span_start.is_some_and(|s| non_syntax_span_has_candidate(text, s, span_end))
+    }
+
+    /// Collects compact, non-`CodeSyntax` byte slices centered on every structurally
+    /// eligible NER candidate anchor (plus generous neural context on each side).
+    ///
+    /// Guarantees that `CodeSyntax` regions and candidate-free prose spans are skipped
+    /// before tokenization and neural inference while preserving full Conv1D (`±7` subwords)
+    /// and label-prefix context around every potential `Person`, `Organization`, or `Location`.
+    pub(super) fn candidate_slices(
+        &self,
+        text: &str,
+        tech_allowlist_lower: &BTreeSet<String>,
+    ) -> Vec<(usize, usize)> {
+        let mut raw_slices: Vec<(usize, usize)> = Vec::new();
+        let mut span_start: Option<usize> = None;
+        let mut span_end = 0usize;
+        for r in &self.regions {
+            if r.kind == RegionKind::CodeSyntax {
+                if let Some(s) = span_start.take() {
+                    collect_span_candidate_slices(
+                        text,
+                        s,
+                        span_end,
+                        tech_allowlist_lower,
+                        &mut raw_slices,
+                    );
+                }
+                continue;
+            }
+            if r.start >= r.end {
+                continue;
+            }
+            match span_start {
+                Some(_) if r.start <= span_end => span_end = span_end.max(r.end),
+                Some(s) => {
+                    collect_span_candidate_slices(
+                        text,
+                        s,
+                        span_end,
+                        tech_allowlist_lower,
+                        &mut raw_slices,
+                    );
+                    span_start = Some(r.start);
+                    span_end = r.end;
+                }
+                None => {
+                    span_start = Some(r.start);
+                    span_end = r.end;
+                }
+            }
+        }
+        if let Some(s) = span_start {
+            collect_span_candidate_slices(
+                text,
+                s,
+                span_end,
+                tech_allowlist_lower,
+                &mut raw_slices,
+            );
+        }
+        if raw_slices.len() <= 1 {
+            return raw_slices;
+        }
+        raw_slices.sort_unstable_by_key(|&(s, e)| (s, e));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_slices.len());
+        for (s, e) in raw_slices {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1.saturating_add(6) {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
     }
 
     /// Returns `true` if `[start, end)` overlaps any ADR-003 `<TYPE_N>` placeholder.
@@ -139,6 +253,138 @@ const fn stricter_region(a: RegionKind, b: RegionKind) -> RegionKind {
     }
 }
 
+/// Lightweight inner-string/comment visitor for `CodeContext::visit_values`.
+/// Visits the exact same quoted literals and comments as `analyze_raw_code` without
+/// paying per-line `CodeSyntax` promotion work (the outer region is visited right after).
+fn visit_quoted_and_comment_inner<'a, E>(
+    full_text: &'a str,
+    base: usize,
+    end: usize,
+    visit: &mut impl FnMut(usize, &'a str) -> Result<(), E>,
+) -> Result<(), E> {
+    let bytes = &full_text.as_bytes()[base..end];
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let c_start = i;
+            i += 2;
+            if let Some(rel) = memchr::memchr(b'\n', &bytes[i..]) {
+                i += rel;
+            } else {
+                i = len;
+            }
+            visit(base + c_start, &full_text[base + c_start..base + i])?;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let c_start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            visit(base + c_start, &full_text[base + c_start..base + i])?;
+            continue;
+        }
+        let delimiter = if matches!(b, b'\'' | b'"') && bytes[i..].starts_with(&[b; 3]) {
+            Some((3, &bytes[i..i + 3]))
+        } else if b == b'`' {
+            Some((1, &bytes[i..i + 1]))
+        } else if b == b'r' {
+            let hashes = bytes[i + 1..]
+                .iter()
+                .take(255)
+                .take_while(|&&ch| ch == b'#')
+                .count();
+            let open = i + hashes + 1;
+            if bytes.get(open) == Some(&b'"') {
+                let mut close = open + 1;
+                while close < len
+                    && (bytes[close] != b'"'
+                        || !bytes[close + 1..].starts_with(&bytes[i + 1..open]))
+                {
+                    close += 1;
+                }
+                if close > open + 1 {
+                    visit(base + open + 1, &full_text[base + open + 1..base + close])?;
+                }
+                i = (close + 1 + hashes).min(len);
+                continue;
+            }
+            None
+        } else {
+            None
+        };
+        if let Some((width, close)) = delimiter {
+            i += width;
+            let content = i;
+            while i < len && !bytes[i..].starts_with(close) {
+                i = (i + if bytes[i] == b'\\' { 2 } else { 1 }).min(len);
+            }
+            if i > content {
+                visit(base + content, &full_text[base + content..base + i])?;
+            }
+            i = (i + width).min(len);
+            continue;
+        }
+        if b == b'#'
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+            && !matches!(bytes.get(i + 1), Some(b'[' | b'!'))
+        {
+            let start = i;
+            if let Some(rel) = memchr::memchr(b'\n', &bytes[i..]) {
+                i += rel;
+            } else {
+                i = len;
+            }
+            visit(base + start, &full_text[base + start..base + i])?;
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            let s_start = i;
+            while i < len && bytes[i] != b'"' && bytes[i] != b'\n' {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i > s_start {
+                visit(base + s_start, &full_text[base + s_start..base + i])?;
+            }
+            if i < len && bytes[i] == b'"' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'\'' {
+            let mut close = i + 1;
+            let mut found_close = false;
+            while close < len && bytes[close] != b'\n' {
+                if bytes[close] == b'\\' && close + 1 < len {
+                    close += 2;
+                    continue;
+                }
+                if bytes[close] == b'\'' {
+                    found_close = close > i + 2;
+                    break;
+                }
+                close += 1;
+            }
+            if found_close {
+                visit(base + i + 1, &full_text[base + i + 1..base + close])?;
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
 /// Lexes raw source code `[base..end)` into `CodeSyntax` vs `CodeStringOrComment`.
 fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> {
     let bytes = &full_text.as_bytes()[base..end];
@@ -154,31 +400,44 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
         if kind == RegionKind::CodeSyntax {
             let mut at = s;
             let mut csv_delim: Option<char> = None;
+            let mut prev_was_signoff = false;
+            let mut prev_was_addr_key = false;
             for line in full_text[base + s..base + e].split_inclusive('\n') {
-                // A quoted fragment in the middle of a line is not a new
-                // line. Re-reading its entire prefix for every quote made
-                // long Markdown lines quadratic during value recovery.
-                let before = &full_text[..base + at];
-                let previous = before.strip_suffix('\n').map(|s| {
-                    s.rsplit('\n')
+                // Only lines that start at a real line boundary have a previous line.
+                let line_start = base + at;
+                let has_prev = line_start > 0 && full_text.as_bytes()[line_start - 1] == b'\n';
+                if at == s && has_prev {
+                    let prev = full_text[..line_start - 1]
+                        .rsplit('\n')
                         .next()
                         .unwrap_or_default()
-                        .trim_end_matches('\r')
-                });
+                        .trim_end_matches('\r');
+                    prev_was_signoff = super::phrases::is_closing_signoff(prev);
+                    prev_was_addr_key = memchr::memchr(b':', prev.as_bytes()).is_some()
+                        && prev
+                            .split_once(':')
+                            .is_some_and(|(key, _)| super::values::is_address_key(key.trim()));
+                }
+                let lb = line.as_bytes();
+                let has_colon = memchr::memchr(b':', lb).is_some();
                 let is_csv_row =
                     csv_delim.is_some_and(|d| !line.trim().is_empty() && line.contains(d));
+                let cur_is_signoff = super::phrases::is_closing_signoff(line);
                 let promoted = is_csv_row
-                    || super::values::data_line(line)
-                    || super::values::xml_contact_line(line)
+                    || ((has_colon || lb.len() >= 10) && super::values::data_line(line))
+                    || (memchr::memchr(b'<', lb).is_some() && super::values::xml_contact_line(line))
                     || super::values::prose_cue_line(line)
-                    || super::phrases::is_closing_signoff(line)
-                    || previous.is_some_and(super::phrases::is_closing_signoff)
-                    || super::values::locality(line)
-                        && previous
-                            .and_then(|s| s.split_once(':'))
-                            .is_some_and(|(key, _)| super::values::is_address_key(key.trim()));
+                    || cur_is_signoff
+                    || (has_prev && prev_was_signoff)
+                    || (has_prev && prev_was_addr_key && super::values::locality(line));
                 if !is_csv_row {
-                    csv_delim = super::values::csv_contact_header(line).map(|(d, _)| d);
+                    csv_delim = if memchr::memchr3(b',', b';', b'\t', lb).is_some()
+                        && memchr::memchr3(b'{', b'}', b'(', lb).is_none()
+                    {
+                        super::values::csv_contact_header(line).map(|(d, _)| d)
+                    } else {
+                        None
+                    };
                 }
                 if promoted {
                     if s < at {
@@ -195,6 +454,11 @@ fn analyze_raw_code(full_text: &str, base: usize, end: usize) -> Vec<ByteRange> 
                         kind: RegionKind::CodeStringOrComment,
                     });
                 }
+                prev_was_signoff = cur_is_signoff;
+                prev_was_addr_key = has_colon
+                    && line
+                        .split_once(':')
+                        .is_some_and(|(key, _)| super::values::is_address_key(key.trim()));
                 at += line.len();
             }
         }
@@ -524,6 +788,16 @@ fn looks_like_unfenced_code_line(line: &str) -> bool {
 fn scan_inline_backticks(text: &str, start: usize, end: usize, out: &mut Vec<ByteRange>) {
     let bytes = &text.as_bytes()[start..end];
     let len = bytes.len();
+    if memchr::memchr(b'`', bytes).is_none() {
+        if len > 0 {
+            out.push(ByteRange {
+                start,
+                end,
+                kind: RegionKind::Prose,
+            });
+        }
+        return;
+    }
     // Index the final run for each width. Only matched openers perform
     // lookahead, and a match advances past its closer, so scans are disjoint.
     let mut last_run = std::collections::HashMap::new();
@@ -1091,6 +1365,793 @@ pub(super) fn is_non_entity_german_label(first_word: &str) -> bool {
             | "Abrechnungskonto"
             | "Projektkontext"
     )
+}
+
+fn is_nobiliary_particle_word(word: &str) -> bool {
+    matches!(
+        word,
+        "van"
+            | "der"
+            | "von"
+            | "vom"
+            | "zu"
+            | "zur"
+            | "den"
+            | "de"
+            | "di"
+            | "du"
+            | "del"
+            | "da"
+            | "dos"
+            | "das"
+            | "la"
+            | "le"
+            | "al"
+            | "bin"
+    )
+}
+
+fn is_legal_suffix_token(word: &str) -> bool {
+    word == "Unternehmergesellschaft" || has_legal_company_suffix(&[word])
+}
+
+fn is_postcode_token(word: &str) -> bool {
+    let postcode = ["D-", "DE-", "A-", "AT-", "CH-", "FL-", "LI-", "L-", "LU-"]
+        .iter()
+        .find_map(|prefix| word.strip_prefix(prefix))
+        .unwrap_or(word);
+    (4..=5).contains(&postcode.len()) && postcode.bytes().all(|b| b.is_ascii_digit())
+}
+
+#[inline]
+fn is_outer_trim_punct(c: char) -> bool {
+    matches!(
+        c,
+        '\'' | '`'
+            | ','
+            | '!'
+            | '?'
+            | '*'
+            | '~'
+            | '–'
+            | '—'
+            | '„'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '«'
+            | '»'
+            | '•'
+            | '·'
+            | '…'
+            | '#'
+    )
+}
+
+fn snap_left_word_boundary(text: &str, floor: usize, target: usize, max_walk: usize) -> usize {
+    debug_assert!(text.is_char_boundary(floor));
+    let mut pos = target.max(floor);
+    while pos > floor && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    let mut walked = 0usize;
+    while pos > floor && walked < max_walk {
+        let Some(prev_ch) = text[floor..pos].chars().next_back() else {
+            break;
+        };
+        if prev_ch.is_whitespace() || prev_ch.is_ascii_punctuation() {
+            break;
+        }
+        let len = prev_ch.len_utf8();
+        pos -= len;
+        walked += len;
+    }
+    pos
+}
+
+fn snap_right_word_boundary(
+    text: &str,
+    a_end: usize,
+    ceil: usize,
+    target: usize,
+    max_walk: usize,
+) -> usize {
+    debug_assert!(text.is_char_boundary(ceil));
+    let mut pos = target.min(ceil);
+    while pos < ceil && !text.is_char_boundary(pos) {
+        pos += 1;
+    }
+    // If `pos` landed inside a word, extend right only for short words (<= max_walk);
+    // otherwise retreat cleanly to the preceding word boundary (never past `a_end`) so
+    // long unrelated trailing prose words are not pulled into the slice.
+    let mut probe = pos;
+    let mut walked = 0usize;
+    while probe < ceil && walked <= max_walk {
+        let Some(next_ch) = text[probe..ceil].chars().next() else {
+            break;
+        };
+        if next_ch.is_whitespace() || next_ch.is_ascii_punctuation() {
+            return probe;
+        }
+        let len = next_ch.len_utf8();
+        probe += len;
+        walked += len;
+    }
+    if walked <= max_walk {
+        return probe;
+    }
+    let mut back = pos;
+    while back > a_end {
+        let Some(prev_ch) = text[a_end..back].chars().next_back() else {
+            break;
+        };
+        if prev_ch.is_whitespace() || prev_ch.is_ascii_punctuation() {
+            return back;
+        }
+        back -= prev_ch.len_utf8();
+    }
+    pos
+}
+
+fn expand_anchor(
+    full_text: &str,
+    span_start: usize,
+    span_end: usize,
+    a_start: usize,
+    a_end: usize,
+) -> (usize, usize) {
+    const LEFT_LABEL_CTX_BYTES: usize = 32;
+    const LEFT_PROSE_CTX_BYTES: usize = 20;
+    const RIGHT_CTX_BYTES: usize = 24;
+
+    let bytes = full_text.as_bytes();
+    let label_probe_start = a_start.saturating_sub(36).max(span_start);
+    let raw_colon = memchr::memrchr(b':', &bytes[label_probe_start..a_start])
+        .map(|rel| label_probe_start + rel);
+    let mut colon_pos = None;
+    let mut numeric_colon_floor = None;
+    if let Some(cpos) = raw_colon {
+        let is_double_or_uri = bytes.get(cpos + 1) == Some(&b':')
+            || (cpos > span_start && bytes[cpos - 1] == b':')
+            || bytes.get(cpos + 1..cpos + 3) == Some(b"//");
+        if !is_double_or_uri {
+            let mut k = cpos;
+            while k > span_start && matches!(bytes[k - 1], b' ' | b'\t' | b'"' | b'\'') {
+                k -= 1;
+            }
+            if k > span_start && bytes[k - 1].is_ascii_digit() {
+                // Numeric/section/timestamp colon (e.g. `Abschnitt 1.2:`, `12:30:`,
+                // `src/foo.rs:42:`): treat as a clause boundary rather than a field label.
+                let mut after = cpos + 1;
+                while after < a_start && matches!(bytes[after], b' ' | b'\t') {
+                    after += 1;
+                }
+                numeric_colon_floor = Some(after);
+            } else {
+                colon_pos = Some(cpos);
+            }
+        }
+    }
+    let has_sal_or_addr = preceded_by_personal_salutation(full_text, a_start)
+        || super::values::address_field(&full_text[..a_start]);
+
+    let left_limit = if let Some(cpos) = colon_pos {
+        // Include the alphabetic field label directly preceding `:` (bounded to LEFT_LABEL_CTX_BYTES).
+        let floor = a_start.saturating_sub(LEFT_LABEL_CTX_BYTES).max(span_start);
+        let mut key_start = cpos;
+        while key_start > floor && matches!(bytes[key_start - 1], b' ' | b'\t' | b'"' | b'\'') {
+            key_start -= 1;
+        }
+        while key_start > floor {
+            let b = bytes[key_start - 1];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') || b >= 0x80 {
+                key_start -= 1;
+            } else {
+                break;
+            }
+        }
+        while key_start > span_start && !full_text.is_char_boundary(key_start) {
+            key_start -= 1;
+        }
+        key_start.min(a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start))
+    } else if has_sal_or_addr {
+        a_start.saturating_sub(LEFT_LABEL_CTX_BYTES).max(span_start)
+    } else if let Some(nc_floor) = numeric_colon_floor {
+        nc_floor.max(a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start))
+    } else {
+        a_start.saturating_sub(LEFT_PROSE_CTX_BYTES).max(span_start)
+    };
+
+    let mut left_floor: Option<usize> = numeric_colon_floor.filter(|_| !has_sal_or_addr);
+    // Stop left expansion at the preceding newline unless the prior line ends
+    // with a field colon (`Kontakt:\n`), personal salutation, or address label.
+    if let Some(rel_nl) = memchr::memrchr(b'\n', &bytes[left_limit..a_start]) {
+        let nl = left_limit + rel_nl;
+        let line_before = full_text[span_start..nl].trim_end();
+        let keep_prev_line = line_before.ends_with(':') || has_sal_or_addr;
+        if keep_prev_line {
+            if let Some(prev_nl) = memchr::memrchr(b'\n', &bytes[left_limit..nl]) {
+                let candidate = left_limit + prev_nl + 1;
+                left_floor = Some(left_floor.map_or(candidate, |f| f.max(candidate)));
+            }
+        } else {
+            let candidate = nl + 1;
+            left_floor = Some(left_floor.map_or(candidate, |f| f.max(candidate)));
+        }
+    }
+    let s_start = if let Some(floor) = left_floor {
+        floor
+    } else {
+        let line_floor = memchr::memrchr(b'\n', &bytes[span_start..left_limit])
+            .map_or(span_start, |r| span_start + r + 1);
+        let walk = if colon_pos.is_some() || has_sal_or_addr {
+            16
+        } else {
+            8
+        };
+        snap_left_word_boundary(full_text, line_floor, left_limit, walk)
+    };
+
+    let right_limit = a_end.saturating_add(RIGHT_CTX_BYTES).min(span_end);
+    let s_end = if let Some(rel_nl) = memchr::memchr(b'\n', &bytes[a_end..right_limit]) {
+        a_end + rel_nl
+    } else {
+        let line_ceil = memchr::memchr(b'\n', &bytes[right_limit..span_end])
+            .map_or(span_end, |r| right_limit + r);
+        snap_right_word_boundary(full_text, a_end, line_ceil, right_limit, 8)
+    };
+
+    (s_start.min(a_start), s_end.max(a_end))
+}
+
+#[inline]
+fn is_hard_run_sep(c: char) -> bool {
+    matches!(
+        c,
+        ',' | '!' | '?' | '—' | '–' | '…' | '*' | '`' | '“' | '”' | '„' | '«' | '»' | '•' | '·'
+    )
+}
+
+fn is_name_word_clean(word: &str) -> bool {
+    let mut letter = false;
+    starts_with_uppercase(word)
+        && word.chars().all(|c| {
+            if matches!(c, '\u{300}'..='\u{36f}') {
+                return letter;
+            }
+            letter = c.is_alphabetic();
+            letter || matches!(c, '-' | '\'' | '’')
+        })
+}
+
+fn is_in_allowlist_fast(word: &str, allowlist_lower: &BTreeSet<String>) -> bool {
+    if allowlist_lower.is_empty() {
+        return false;
+    }
+    let clean = word.trim_matches('.');
+    if clean.is_empty() {
+        return false;
+    }
+    if clean.is_ascii() && clean.len() <= 48 {
+        let mut buf = [0u8; 48];
+        for (dst, &b) in buf.iter_mut().zip(clean.as_bytes()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..clean.len()]) {
+            return allowlist_lower.contains(s);
+        }
+    }
+    let lower = localshield_core::SensitiveString::new(clean.to_lowercase());
+    allowlist_lower.contains(lower.expose())
+}
+
+struct AnchorWord<'a> {
+    start: usize,
+    end: usize,
+    line: u32,
+    para: u32,
+    clean: &'a str,
+    is_upper: bool,
+    is_upper_loc: bool,
+    is_cap_name: bool,
+    has_lower: bool,
+    lead_sep: bool,
+    trail_sep: bool,
+    is_particle: bool,
+    is_sal: bool,
+    is_legal: bool,
+    is_postcode: bool,
+    is_house_or_plz: bool,
+}
+
+fn collect_span_candidate_slices(
+    full_text: &str,
+    span_start: usize,
+    span_end: usize,
+    tech_allowlist_lower: &BTreeSet<String>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    let slice = &full_text[span_start..span_end];
+    if slice.len() < 3 {
+        return;
+    }
+    let short_span = slice.len() <= 128;
+    let mut words: Vec<AnchorWord<'_>> = Vec::with_capacity(32);
+
+    let emit = |a_start: usize, a_end: usize, out: &mut Vec<(usize, usize)>| {
+        if short_span {
+            out.push((span_start, span_end));
+        } else {
+            out.push(expand_anchor(full_text, span_start, span_end, a_start, a_end));
+        }
+    };
+
+    let mut part_off = span_start;
+    for part in slice.split(['(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '='])
+    {
+        let p_start = part_off;
+        let p_end = p_start + part.len();
+        part_off = p_end + 1;
+        let trimmed_start = part.trim_start();
+        if trimmed_start.len() < 3 {
+            continue;
+        }
+        let first_non_ws = p_start + (part.len() - trimmed_start.len());
+        let prefix = &full_text[..first_non_ws];
+        let pbytes = prefix.as_bytes();
+        // Fast check whether `prefix` can end with a field delimiter (`:` / `=`) or salutation.
+        let mut last_nb = pbytes.len();
+        while last_nb > 0 && matches!(pbytes[last_nb - 1], b' ' | b'\t' | b'"' | b'\'' | b'`') {
+            last_nb -= 1;
+        }
+        let has_field_delim = last_nb > 0 && matches!(pbytes[last_nb - 1], b':' | b'=');
+        if has_field_delim
+            && super::values::has_explicit_contact_prefix(prefix)
+            && trimmed_start
+                .bytes()
+                .any(|b| b.is_ascii_alphabetic() || b >= 0x80)
+        {
+            let line_end = first_non_ws
+                + memchr::memchr(b'\n', full_text[first_non_ws..p_end].as_bytes())
+                    .unwrap_or(p_end - first_non_ws);
+            if line_end > first_non_ws {
+                emit(first_non_ws, line_end, out);
+                if short_span {
+                    return;
+                }
+            }
+        }
+        let prefix_addr = has_field_delim && super::values::address_field(prefix);
+        // Every remaining anchor requires at least one uppercase/non-ASCII byte in `part`
+        // unless `prefix_addr` allows bare address fields.
+        if !prefix_addr
+            && !trimmed_start
+                .bytes()
+                .any(|b| b.is_ascii_uppercase() || b >= 0x80)
+        {
+            continue;
+        }
+        let prefix_sal = last_nb > 0
+            && matches!(pbytes[last_nb - 1], b'r' | b'n' | b'u' | b's' | b'.')
+            && preceded_by_personal_salutation(full_text, first_non_ws);
+
+        words.clear();
+        let mut line = 0u32;
+        let mut para = 0u32;
+        let mut pos = 0usize;
+        let p_bytes = part.as_bytes();
+        let p_len = p_bytes.len();
+        let mut prev_end = 0usize;
+        while pos < p_len {
+            let mut nl_count = 0u32;
+            while pos < p_len {
+                let b = p_bytes[pos];
+                if b <= b' ' {
+                    if b == b'\n' {
+                        nl_count += 1;
+                    }
+                    pos += 1;
+                } else if b < 0x80 {
+                    break;
+                } else {
+                    let Some(ch) = part[pos..].chars().next() else {
+                        break;
+                    };
+                    if ch.is_whitespace() {
+                        pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            if pos >= p_len {
+                break;
+            }
+            if !words.is_empty() && nl_count > 0 {
+                line += nl_count;
+                if nl_count >= 2 {
+                    para += 1;
+                }
+            }
+            let w_rel_start = pos;
+            while pos < p_len {
+                let b = p_bytes[pos];
+                if b <= b' ' {
+                    break;
+                } else if b < 0x80 {
+                    pos += 1;
+                } else {
+                    let Some(ch) = part[pos..].chars().next() else {
+                        break;
+                    };
+                    if ch.is_whitespace() {
+                        break;
+                    }
+                    pos += ch.len_utf8();
+                }
+            }
+            let w_rel_end = pos;
+            let _ = prev_end;
+            prev_end = w_rel_end;
+            let raw = &part[w_rel_start..w_rel_end];
+            let rbytes = raw.as_bytes();
+            let first_b = rbytes[0];
+            let last_b = rbytes[rbytes.len() - 1];
+
+            // Fast path for plain ASCII lowercase words (majority of prose tokens).
+            if first_b.is_ascii_lowercase() && last_b.is_ascii_lowercase() {
+                let is_particle = raw.len() <= 3 && is_nobiliary_particle_word(raw);
+                let is_legal = raw.len() <= 4 && is_legal_suffix_token(raw);
+                words.push(AnchorWord {
+                    start: p_start + w_rel_start,
+                    end: p_start + w_rel_end,
+                    line,
+                    para,
+                    clean: raw,
+                    is_upper: false,
+                    is_upper_loc: false,
+                    is_cap_name: false,
+                    has_lower: false,
+                    lead_sep: false,
+                    trail_sep: false,
+                    is_particle,
+                    is_sal: false,
+                    is_legal,
+                    is_postcode: false,
+                    is_house_or_plz: false,
+                });
+                continue;
+            }
+
+            let lead_sep = if first_b < 0x80 {
+                matches!(first_b, b',' | b'!' | b'?' | b'*' | b'`')
+            } else {
+                raw.chars().next().is_some_and(is_hard_run_sep)
+            };
+            let trail_sep = if last_b < 0x80 {
+                matches!(last_b, b',' | b'!' | b'?' | b'*' | b'`')
+            } else {
+                raw.chars().next_back().is_some_and(is_hard_run_sep)
+            };
+            let w = if first_b.is_ascii_alphanumeric() && last_b.is_ascii_alphanumeric() {
+                raw
+            } else {
+                raw.trim_matches(is_outer_trim_punct)
+            };
+            let w_no_dot = w.trim_end_matches('.');
+            let wb = w_no_dot.as_bytes();
+            let starts_upper = if wb.is_empty() {
+                false
+            } else if wb[0] < 0x80 {
+                wb[0].is_ascii_uppercase()
+            } else {
+                starts_with_uppercase(w_no_dot)
+            };
+            let is_upper = starts_upper
+                && !wb
+                    .iter()
+                    .any(|&b| matches!(b, b'_' | b'\\' | b'$' | b'@'));
+            let is_upper_loc = is_upper
+                && (w_no_dot.len() >= 3
+                    && w_no_dot.chars().filter(|c| c.is_alphabetic()).count() >= 3
+                    || matches!(w_no_dot, "St" | "Rd" | "Ave" | "Am" | "Im" | "An"));
+            let is_cap_name = is_upper && is_name_word_clean(w_no_dot);
+            let has_lower = is_cap_name
+                && (if w_no_dot.is_ascii() {
+                    wb.iter().any(u8::is_ascii_lowercase)
+                } else {
+                    w_no_dot.chars().any(char::is_lowercase)
+                });
+            let is_particle = !is_upper && wb.len() <= 3 && is_nobiliary_particle_word(w_no_dot);
+            let is_sal = is_upper && w.len() <= 6 && salutation(w);
+            let is_legal = !w.is_empty()
+                && (is_legal_suffix_token(w)
+                    || (!w_no_dot.is_empty() && is_legal_suffix_token(w_no_dot)));
+            let maybe_digit = !wb.is_empty() && (wb[0].is_ascii_digit() || wb.len() >= 6 && wb[1] == b'-' || wb.len() >= 7 && wb[2] == b'-');
+            let is_postcode = maybe_digit && is_postcode_token(w_no_dot);
+            let is_house_or_plz = is_postcode
+                || (maybe_digit
+                    && wb[0].is_ascii_digit()
+                    && (house_number(w_no_dot) || house_designator(w_no_dot)));
+
+            words.push(AnchorWord {
+                start: p_start + w_rel_start,
+                end: p_start + w_rel_end,
+                line,
+                para,
+                clean: w_no_dot,
+                is_upper,
+                is_upper_loc,
+                is_cap_name,
+                has_lower,
+                lead_sep,
+                trail_sep,
+                is_particle,
+                is_sal,
+                is_legal,
+                is_postcode,
+                is_house_or_plz,
+            });
+        }
+
+        if words.is_empty() {
+            continue;
+        }
+
+        // Prefix personal salutation applies to the first word of the part.
+        if prefix_sal && words[0].is_upper {
+            emit(words[0].start, words[0].end, out);
+            if short_span {
+                return;
+            }
+        }
+
+        // Track runs of capitalized name words (with up to 2 nobiliary particles).
+        // Defer allowlist BTreeSet lookups until a 2-word run actually forms!
+        let mut run_start_idx: Option<usize> = None;
+        let mut run_para = 0u32;
+        let mut run_has_lower = false;
+        let mut run_has_non_tech: Option<bool> = None;
+        let mut particle_run = 0u8;
+
+        for i in 0..words.len() {
+            let wi = &words[i];
+            if wi.para != run_para || wi.lead_sep {
+                run_start_idx = None;
+                run_has_lower = false;
+                run_has_non_tech = None;
+                particle_run = 0;
+            }
+            if wi.is_cap_name {
+                if let Some(rs_idx) = run_start_idx {
+                    run_has_lower |= wi.has_lower;
+                    let non_tech = match run_has_non_tech {
+                        Some(true) => true,
+                        Some(false) => !is_in_allowlist_fast(wi.clean, tech_allowlist_lower),
+                        None => {
+                            !is_in_allowlist_fast(words[rs_idx].clean, tech_allowlist_lower)
+                                || !is_in_allowlist_fast(wi.clean, tech_allowlist_lower)
+                        }
+                    };
+                    run_has_non_tech = Some(non_tech);
+                    if run_has_lower && non_tech {
+                        emit(words[rs_idx].start, wi.end, out);
+                        if short_span {
+                            return;
+                        }
+                    }
+                    particle_run = 0;
+                } else {
+                    run_start_idx = Some(i);
+                    run_para = wi.para;
+                    run_has_lower = wi.has_lower;
+                    run_has_non_tech = None;
+                    particle_run = 0;
+                }
+                if wi.trail_sep {
+                    run_start_idx = None;
+                    run_has_lower = false;
+                    run_has_non_tech = None;
+                    particle_run = 0;
+                }
+            } else if run_start_idx.is_some() && !wi.trail_sep && wi.is_particle && particle_run < 2 {
+                run_has_lower = true;
+                run_has_non_tech = Some(true);
+                particle_run += 1;
+            } else {
+                run_start_idx = None;
+                run_has_lower = false;
+                run_has_non_tech = None;
+                particle_run = 0;
+            }
+
+            // Salutation followed by an uppercase word within +1..=+4 words in same paragraph.
+            if wi.is_sal {
+                let mut end_sal = None;
+                for wj in &words[i + 1..(i + 5).min(words.len())] {
+                    if wj.para != wi.para {
+                        break;
+                    }
+                    if wj.is_upper {
+                        end_sal = Some(wj.end);
+                    }
+                }
+                if let Some(e) = end_sal {
+                    emit(wi.start, e, out);
+                    if short_span {
+                        return;
+                    }
+                }
+            }
+
+            // Legal company suffix preceded by an uppercase word within 7 words.
+            if wi.is_legal {
+                let mut org_start = None;
+                for wj in &words[i.saturating_sub(7)..i] {
+                    if wj.para == wi.para && wj.is_upper {
+                        org_start = Some(wj.start);
+                        break;
+                    }
+                }
+                if let Some(os) = org_start {
+                    let mut oe = wi.end;
+                    if full_text[oe..span_end].starts_with(" (haftungsbeschränkt)") {
+                        oe += " (haftungsbeschränkt)".len();
+                    }
+                    emit(os, oe, out);
+                    if short_span {
+                        return;
+                    }
+                }
+            }
+
+            // House number / house designator / postcode within ±6 words of an uppercase word
+            // (same line for bare house numbers, same paragraph for postcodes or address fields).
+            if wi.is_house_or_plz {
+                if prefix_addr && wi.para == 0 {
+                    let end_idx = (i + 3).min(words.len() - 1);
+                    emit(words[0].start, words[end_idx].end, out);
+                    if short_span {
+                        return;
+                    }
+                } else {
+                    let lo = i.saturating_sub(6);
+                    let hi = (i + 6).min(words.len() - 1);
+                    let mut loc_start = wi.start;
+                    let mut loc_end = wi.end;
+                    let mut found_upper = false;
+                    for (j, wj) in words[lo..=hi].iter().enumerate() {
+                        if lo + j == i {
+                            continue;
+                        }
+                        let scope_ok = if wi.is_postcode {
+                            wj.para == wi.para
+                        } else {
+                            wj.line == wi.line
+                        };
+                        if !scope_ok {
+                            continue;
+                        }
+                        if wj.is_upper_loc || (wj.is_upper && wj.clean == "Ring") {
+                            found_upper = true;
+                            loc_start = loc_start.min(wj.start);
+                            loc_end = loc_end.max(wj.end);
+                        }
+                    }
+                    if found_upper {
+                        emit(loc_start, loc_end, out);
+                        if short_span {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Sound necessary-condition check for whether `&full_text[start..end]` (which is
+/// non-`CodeSyntax`) can contain any span accepted by `is_valid_ner_candidate`.
+fn non_syntax_span_has_candidate(full_text: &str, start: usize, end: usize) -> bool {
+    let slice = &full_text[start..end];
+    let mut line_off = start;
+    for line in slice.split_inclusive('\n') {
+        let seg_start = line_off;
+        line_off += line.len();
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.len() < 3 {
+            continue;
+        }
+        // Split on hard delimiters that `decode_chunk_entities` and `is_valid_ner_candidate`
+        // never allow inside an entity span.
+        let mut part_off = seg_start;
+        for part in line.split(['(', ')', '|', ';', ':', '"', '\\', '{', '}', '[', ']', '<', '>', '=']) {
+            let p_start = part_off;
+            part_off += part.len() + 1;
+            let trimmed_start = part.trim_start();
+            if trimmed_start.len() < 3 {
+                continue;
+            }
+            let first_non_ws = p_start + (part.len() - trimmed_start.len());
+            let prefix = &full_text[..first_non_ws];
+            if super::values::has_explicit_contact_prefix(prefix)
+                && trimmed_start.bytes().any(|b| b.is_ascii_alphabetic() || b >= 0x80)
+            {
+                return true;
+            }
+            let prefix_sal = preceded_by_personal_salutation(full_text, first_non_ws);
+            let prefix_addr = super::values::address_field(prefix);
+
+            let mut prev_cap_name = false;
+            let mut prev_particle_after_cap = false;
+            let mut any_upper = false;
+            let mut any_house = false;
+            let mut any_legal = false;
+            let mut any_sal = prefix_sal;
+            let mut word_count = 0usize;
+
+            for raw in trimmed_start.split_whitespace() {
+                word_count += 1;
+                // Strip outer standalone punctuation that `finalize_candidate` trims.
+                let w = raw.trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        '\'' | '`' | ',' | '!' | '?' | '*' | '~' | '–' | '—' | '„' | '“' | '”'
+                            | '‘' | '’' | '«' | '»' | '•' | '·' | '…' | '#'
+                    )
+                });
+                let w_no_dot = w.trim_end_matches('.');
+                if w_no_dot.is_empty() {
+                    prev_cap_name = false;
+                    prev_particle_after_cap = false;
+                    continue;
+                }
+                if is_legal_suffix_token(w) || is_legal_suffix_token(w_no_dot) {
+                    any_legal = true;
+                    if word_count >= 2 && any_upper {
+                        return true;
+                    }
+                }
+                if salutation(w) {
+                    any_sal = true;
+                }
+                if house_number(w_no_dot) || house_designator(w_no_dot) {
+                    any_house = true;
+                    if any_upper || prefix_addr {
+                        return true;
+                    }
+                }
+                // Check for uppercase-starting word (excluding forbidden code punctuation).
+                let has_forbidden = w_no_dot
+                    .bytes()
+                    .any(|b| matches!(b, b'_' | b'\\' | b'$' | b'@'));
+                if !has_forbidden && starts_with_uppercase(w_no_dot) {
+                    any_upper = true;
+                    if any_sal || any_house || (any_legal && word_count >= 2) {
+                        return true;
+                    }
+                    // Candidate name word (for Person/Org 2+ word spans).
+                    let is_cap_name = !w_no_dot.contains('/');
+                    if is_cap_name {
+                        if prev_cap_name || prev_particle_after_cap {
+                            return true;
+                        }
+                        prev_cap_name = true;
+                        prev_particle_after_cap = false;
+                        continue;
+                    }
+                } else if prev_cap_name && is_nobiliary_particle_word(w_no_dot) {
+                    prev_cap_name = false;
+                    prev_particle_after_cap = true;
+                    continue;
+                }
+                prev_cap_name = false;
+                prev_particle_after_cap = false;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

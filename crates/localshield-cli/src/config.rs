@@ -94,6 +94,9 @@ impl LoadedPolicy {
     /// Masks configured dictionary values in paths displayed in local scan reports and logs.
     pub(crate) fn path_label(&self, path: &Path) -> Result<String, String> {
         let raw = path.to_string_lossy();
+        if self.dictionary.is_empty() {
+            return Ok(raw.into_owned());
+        }
         let mut findings = self
             .dictionary
             .detect(&ScanInput::new(&raw, Gate::RagChunk))
@@ -128,6 +131,22 @@ impl LoadedPolicy {
 
     /// Builds the unified multi-stage detector chain (`Stage 1 -> Dictionary -> Stage 2 NER`).
     pub fn detectors(self) -> (Vec<Arc<dyn Detector>>, RulePolicyEngine) {
+        let (mut detectors, ner, policy) = self.detectors_for_scan();
+        if let Some(ner) = ner {
+            detectors.push(Arc::new(ner));
+        }
+        (detectors, policy)
+    }
+
+    /// Splits Stage 1 / expiry / dictionary detectors from the optional Stage 2 NER
+    /// detector so `localshield scan` can attach an ephemeral, scan-scoped RAM cache.
+    pub fn detectors_for_scan(
+        self,
+    ) -> (
+        Vec<Arc<dyn Detector>>,
+        Option<Stage2NerDetector>,
+        RulePolicyEngine,
+    ) {
         let stage1 = if self.policy.config().allowlist_private_ips {
             Stage1Detector::default()
         } else {
@@ -140,10 +159,8 @@ impl LoadedPolicy {
         if !self.dictionary.is_empty() {
             detectors.push(Arc::new(self.dictionary));
         }
-        if self.ner.is_enabled() {
-            detectors.push(Arc::new(self.ner));
-        }
-        (detectors, self.policy)
+        let ner = self.ner.is_enabled().then_some(self.ner);
+        (detectors, ner, self.policy)
     }
 }
 

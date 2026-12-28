@@ -62,9 +62,14 @@ fn initialize() -> Result<(), &'static str> {
     Ok(())
 }
 
-pub(super) fn load(bytes: &[u8]) -> Result<Session, DetectorError> {
+pub(super) fn ensure_initialized() -> Result<(), DetectorError> {
     static INITIALIZED: OnceLock<Result<(), &'static str>> = OnceLock::new();
     INITIALIZED.get_or_init(initialize).map_err(unavailable)?;
+    Ok(())
+}
+
+pub(super) fn load(bytes: &[u8]) -> Result<Session, DetectorError> {
+    ensure_initialized()?;
     let session = Session::builder()
         .and_then(|b| b.with_intra_threads(1))
         .and_then(|b| b.with_inter_threads(1))

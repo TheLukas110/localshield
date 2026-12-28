@@ -137,28 +137,53 @@ fn pair_list(head: &str, tuple: bool) -> bool {
 }
 
 fn argument(text: &str, at: usize) -> Option<(Key, &str)> {
+    let bytes = text.as_bytes();
+    let open = bytes[at];
     let args = text[at + 1..].trim_start();
-    let start = (at.saturating_sub(256)..=at).find(|&n| text.is_char_boundary(n))?;
-    let head = text[start..at].trim_end();
-    let path = head
-        .rsplit(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | ':' | '.'))
-        .next()?;
-    let call = text.as_bytes()[at] == b'(';
-    if text.as_bytes()[at] == b'{' {
-        let (atom, _) = args.split_once(|c: char| !c.is_ascii_alphanumeric() && c != '_')?;
-        let key = field_name(atom)?;
-        let rhs = args[atom.len()..]
-            .trim_start()
-            .strip_prefix(',')?
-            .trim_start();
-        return value::starts_literal(rhs).then_some((key, rhs));
-    }
-    if call {
-        if let Some(key) = path.rsplit('.').next().and_then(setter) {
-            return Some((key, args));
+    let first_b = *args.as_bytes().first()?;
+    if open == b'{' {
+        if !(first_b.is_ascii_alphanumeric() || first_b == b'_') {
+            return None;
         }
-        if let Some(rhs) = login_password(path, args) {
-            return Some((Key::Credential, rhs));
+        let mut atom_len = 0usize;
+        for &b in args.as_bytes() {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                atom_len += 1;
+            } else {
+                break;
+            }
+        }
+        let rhs = args[atom_len..].trim_start().strip_prefix(',')?.trim_start();
+        if !value::starts_literal(rhs) {
+            return None;
+        }
+        let key = field_name(&args[..atom_len])?;
+        return Some((key, rhs));
+    }
+    // Extract the trailing ASCII identifier/path before `at` without scanning 256 bytes backward.
+    let mut head_end = at;
+    while head_end > 0 && bytes[head_end - 1].is_ascii_whitespace() {
+        head_end -= 1;
+    }
+    let mut path_start = head_end;
+    while path_start > 0 {
+        let b = bytes[path_start - 1];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.') {
+            path_start -= 1;
+        } else {
+            break;
+        }
+    }
+    let path = &text[path_start..head_end];
+    let call = open == b'(';
+    if call {
+        if !path.is_empty() {
+            if let Some(key) = path.rsplit('.').next().and_then(setter) {
+                return Some((key, args));
+            }
+            if let Some(rhs) = login_password(path, args) {
+                return Some((Key::Credential, rhs));
+            }
         }
     } else if matches!(path, "let" | "const" | "var") {
         // A single destructured variable receives the first array item.
@@ -176,17 +201,26 @@ fn argument(text: &str, at: usize) -> Option<(Key, &str)> {
             .strip_prefix('[')?;
         return Some((key, rhs.trim_start()));
     }
-    let first = args.chars().next()?;
-    let (label, rest) = if matches!(first, '"' | '\'') {
-        args[1..].split_once(first)?
+    let (label, rest) = if matches!(first_b, b'"' | b'\'') {
+        let quote = char::from(first_b);
+        args[1..].split_once(quote)?
     } else {
-        let rest =
-            args.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'));
-        let constant = args[..args.len() - rest.len()].rsplit("::").next()?;
+        if !(first_b.is_ascii_alphanumeric() || matches!(first_b, b'_' | b':')) {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in args.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b':') {
+                len += 1;
+            } else {
+                break;
+            }
+        }
+        let constant = args[..len].rsplit("::").next()?;
         if !matches!(constant, "AUTHORIZATION" | "PROXY_AUTHORIZATION") {
             return None;
         }
-        (constant, rest)
+        (constant, &args[len..])
     };
     let rhs = rest.trim_start().strip_prefix(',')?.trim_start();
     if label.len() > 128
@@ -197,7 +231,12 @@ fn argument(text: &str, at: usize) -> Option<(Key, &str)> {
         return None;
     }
     let key = field_name(label)?;
-    (call && paired_call(path) || pair_list(head, call)).then_some((key, rhs))
+    if call && paired_call(path) {
+        return Some((key, rhs));
+    }
+    let start = (at.saturating_sub(256)..=at).find(|&n| text.is_char_boundary(n))?;
+    let head = text[start..at].trim_end();
+    pair_list(head, call).then_some((key, rhs))
 }
 
 // Only an entire symbolic template qualifies. An added literal, fallback

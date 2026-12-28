@@ -167,18 +167,36 @@ fn object(
 }
 
 fn object_key(left: &str, tail: &str) -> Result<Option<(usize, Key, bool)>, DetectorError> {
-    let (before, field, source) = if let Some(quote) = left
-        .chars()
-        .next_back()
-        .filter(|&q| matches!(q, '\'' | '"'))
-    {
+    let lb = left.as_bytes();
+    let Some(&last_b) = lb.last() else {
+        return Ok(None);
+    };
+    // `structured::selector` only matches `name`, `key`, or `header` (case-insensitive)
+    // unless a JSON string key uses `\uXXXX` escapes (ending in a hex digit).
+    let (before, field, source) = if matches!(last_b, b'\'' | b'"') {
+        if lb.len() < 4 {
+            return Ok(None);
+        }
+        let prev = lb[lb.len() - 2];
+        if !matches!(prev.to_ascii_lowercase(), b'e' | b'y' | b'r')
+            && !(last_b == b'"' && prev.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let quote = char::from(last_b);
         let Some((before, field)) = left[..left.len() - 1].rsplit_once(quote) else {
             return Ok(None);
         };
-        (before, field, quote == '\'')
+        (before, field, last_b == b'\'')
     } else {
-        let before = left.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        (before, &left[before.len()..], true)
+        if !matches!(last_b.to_ascii_lowercase(), b'e' | b'y' | b'r') {
+            return Ok(None);
+        }
+        let mut s = lb.len();
+        while s > 0 && lb[s - 1].is_ascii_alphabetic() {
+            s -= 1;
+        }
+        (&left[..s], &left[s..], true)
     };
     if field.is_empty() || field.len() > 24 || !before.trim_end().ends_with(['{', ',']) {
         return Ok(None);

@@ -1,8 +1,10 @@
 //! Distinguish SQL parameter references from quoted passwords in account statements.
 
 use super::{Key, Scan, Value, failure, record_at, syntax::ident};
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use localshield_core::DetectorError;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 // SQL bind markers and qualified column references have meaning only
 // in the corresponding statement. Quoted parameters are literal data.
@@ -116,16 +118,26 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
-    for (pos, quote) in text.match_indices(['"', '\'']) {
+    static SQL_CRED_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let has_clause = SQL_CRED_AC
+        .get_or_init(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(["identified", "password"])
+                .ok()
+        })
+        .as_ref()
+        .map_or(true, |ac| ac.is_match(text));
+    if !has_clause {
+        return Ok(());
+    }
+    let bytes = text.as_bytes();
+    for pos in memchr::memchr2_iter(b'"', b'\'', bytes) {
         if !account_clause(&text[..pos]) {
             continue;
         }
         let rhs = &text[pos + 1..];
-        let value = Value::span(
-            text,
-            rhs,
-            literal_len(rhs, char::from(quote.as_bytes()[0]))?,
-        );
+        let value = Value::span(text, rhs, literal_len(rhs, char::from(bytes[pos]))?);
         record_at(
             scan,
             Key::Credential,

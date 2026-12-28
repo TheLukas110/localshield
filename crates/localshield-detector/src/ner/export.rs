@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataType {
     Float, // 1
+    #[cfg(test)]
     Uint8, // 2
-    Int8,  // 3
+    #[cfg(test)]
+    Int8, // 3
     Int64, // 7
 }
 
@@ -15,7 +17,9 @@ impl DataType {
     pub(crate) const fn to_i32(self) -> i32 {
         match self {
             Self::Float => 1,
+            #[cfg(test)]
             Self::Uint8 => 2,
+            #[cfg(test)]
             Self::Int8 => 3,
             Self::Int64 => 7,
         }

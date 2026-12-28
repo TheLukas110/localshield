@@ -5,8 +5,10 @@ pub use assignment::{
     is_login_key, is_pair_collection, is_tokenizer_sentinel, is_value_key, names_credential,
 };
 
+use aho_corasick::AhoCorasick;
 use localshield_core::{DetectorError, EntityType, SensitiveString};
 use serde::Deserialize;
+use std::sync::OnceLock;
 
 use crate::{Scan, failure};
 
@@ -416,45 +418,136 @@ fn high_entropy(value: &str) -> bool {
     entropy >= 4.0
 }
 
+fn secret_prefix_matcher() -> Option<&'static AhoCorasick> {
+    static MATCHER: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    MATCHER
+        .get_or_init(|| {
+            AhoCorasick::new([
+                "sk-",
+                "AKIA",
+                "ASIA",
+                "AIza",
+                "sk_live_",
+                "rk_live_",
+                "ghp_",
+                "github_pat_",
+                "glpat-",
+                "xoxb-",
+                "xoxp-",
+                "hf_",
+                "eyJ",
+                "://",
+                "-----BEGIN ",
+            ])
+            .ok()
+        })
+        .as_ref()
+}
+
 pub(super) fn scan(scan: &mut Scan<'_>) -> Result<(), DetectorError> {
     let text = scan.text;
-    let mut token_end = 0;
-    for (i, &b) in text.as_bytes().iter().enumerate() {
-        if i < token_end {
-            continue;
+    let bytes = text.as_bytes();
+    if let Some(ac) = secret_prefix_matcher() {
+        let mut token_end = 0usize;
+        for m in ac.find_iter(text) {
+            let i = m.start();
+            if i < token_end {
+                continue;
+            }
+            let pid = m.pattern().as_usize();
+            match pid {
+                0..=11 => {
+                    let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                    if boundary {
+                        if let Some((rule, len)) = api_key(&text[i..]) {
+                            token_end = i + len;
+                            scan.push(EntityType::ApiKey, rule, i, i + len, &text[i..i + len])?;
+                            continue;
+                        }
+                    }
+                    // Handle an overlapping trailing `-` that begins `-----BEGIN ` (e.g. `sk-----BEGIN `).
+                    if matches!(pid, 0 | 8 | 9 | 10) {
+                        let dash = m.end() - 1;
+                        if text[dash..].starts_with("-----BEGIN ") {
+                            if let Some(len) = private_key(&text[dash..])? {
+                                scan.push(
+                                    EntityType::PrivateKey,
+                                    "secret.private_key",
+                                    dash,
+                                    dash + len,
+                                    &text[dash..dash + len],
+                                )?;
+                            }
+                        }
+                    }
+                }
+                12 => {
+                    let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                    if boundary {
+                        if let Some(len) = jwt(&text[i..]) {
+                            scan.push(EntityType::Jwt, "secret.jwt", i, i + len, &text[i..i + len])?;
+                        }
+                    }
+                }
+                13 => {
+                    uri(scan, i)?;
+                }
+                14 => {
+                    if let Some(len) = private_key(&text[i..])? {
+                        scan.push(
+                            EntityType::PrivateKey,
+                            "secret.private_key",
+                            i,
+                            i + len,
+                            &text[i..i + len],
+                        )?;
+                    }
+                }
+                _ => {}
+            }
         }
-        let boundary = i == 0 || !text.as_bytes()[i - 1].is_ascii_alphanumeric();
-        let (kind, rule, len) = match b {
-            b's' | b'A' | b'r' | b'g' | b'x' | b'h' if boundary => {
-                let Some((rule, len)) = api_key(&text[i..]) else {
-                    continue;
-                };
-                token_end = i + len;
-                (EntityType::ApiKey, rule, len)
-            }
-            b'e' if boundary && text[i..].starts_with("eyJ") => {
-                let Some(len) = jwt(&text[i..]) else {
-                    continue;
-                };
-                (EntityType::Jwt, "secret.jwt", len)
-            }
-            b'-' => {
-                let Some(len) = private_key(&text[i..])? else {
-                    continue;
-                };
-                (EntityType::PrivateKey, "secret.private_key", len)
-            }
-            b':' if text[i..].starts_with("://") => {
-                uri(scan, i)?;
+        for i in memchr::memchr_iter(b'@', bytes) {
+            go_mysql_dsn(scan, i)?;
+        }
+    } else {
+        let mut token_end = 0;
+        for (i, &b) in bytes.iter().enumerate() {
+            if i < token_end {
                 continue;
             }
-            b'@' => {
-                go_mysql_dsn(scan, i)?;
-                continue;
-            }
-            _ => continue,
-        };
-        scan.push(kind, rule, i, i + len, &text[i..i + len])?;
+            let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let (kind, rule, len) = match b {
+                b's' | b'A' | b'r' | b'g' | b'x' | b'h' if boundary => {
+                    let Some((rule, len)) = api_key(&text[i..]) else {
+                        continue;
+                    };
+                    token_end = i + len;
+                    (EntityType::ApiKey, rule, len)
+                }
+                b'e' if boundary && text[i..].starts_with("eyJ") => {
+                    let Some(len) = jwt(&text[i..]) else {
+                        continue;
+                    };
+                    (EntityType::Jwt, "secret.jwt", len)
+                }
+                b'-' => {
+                    let Some(len) = private_key(&text[i..])? else {
+                        continue;
+                    };
+                    (EntityType::PrivateKey, "secret.private_key", len)
+                }
+                b':' if text[i..].starts_with("://") => {
+                    uri(scan, i)?;
+                    continue;
+                }
+                b'@' => {
+                    go_mysql_dsn(scan, i)?;
+                    continue;
+                }
+                _ => continue,
+            };
+            scan.push(kind, rule, i, i + len, &text[i..i + len])?;
+        }
     }
     let known = scan
         .findings

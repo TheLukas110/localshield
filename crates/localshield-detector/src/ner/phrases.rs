@@ -219,12 +219,32 @@ pub(super) const BUILTIN_TECH_ALLOWLIST: &[&str] = &[
 
 pub(super) fn is_closing_signoff(line: &str) -> bool {
     let trimmed = line.trim().trim_end_matches([',', '!', '.']);
-    if trimmed.is_empty() || trimmed.len() > 48 {
+    if trimmed.len() < 7 || trimmed.len() > 48 {
         return false;
     }
-    let lower = localshield_core::SensitiveString::new(trimmed.to_lowercase());
+    // Fast-reject by first byte (ASCII case-insensitive) before lowering.
+    let first = trimmed.as_bytes()[0].to_ascii_lowercase();
+    if !matches!(first, b'v' | b'm' | b'f' | b'b' | b'l' | b'h' | b's' | b'k' | b'w' | b'y' | b'r') {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let mut len = 0usize;
+    for ch in trimmed.chars() {
+        for lc in ch.to_lowercase() {
+            let mut tmp = [0u8; 4];
+            let encoded = lc.encode_utf8(&mut tmp).as_bytes();
+            if len + encoded.len() > buf.len() {
+                return false;
+            }
+            buf[len..len + encoded.len()].copy_from_slice(encoded);
+            len += encoded.len();
+        }
+    }
+    let Ok(lower) = std::str::from_utf8(&buf[..len]) else {
+        return false;
+    };
     matches!(
-        lower.expose(),
+        lower,
         "viele grüße"
             | "viele gruesse"
             | "mit freundlichen grüßen"

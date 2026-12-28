@@ -2,7 +2,9 @@
 //! borrowed from the input. No execution, schema inference or value copying.
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::OnceLock;
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use localshield_core::DetectorError;
 
 use super::{Key, Scan, Value, failure, record_at, structured, syntax};
@@ -213,45 +215,58 @@ fn csv_header_cell(raw: &str) -> Option<&str> {
     if inner.is_empty() || inner.len() > 64 {
         return None;
     }
-    let words: Vec<&str> = inner.split(' ').collect();
-    if words.len() > 3
-        || !words.iter().all(|w| {
-            !w.is_empty()
-                && w.split(['.', ':', '-']).all(|part| {
-                    part.starts_with(|c: char| c == '_' || c.is_alphabetic())
-                        && part.chars().all(|c| {
-                            c == '_' || c.is_alphanumeric() || matches!(c, '\u{0300}'..='\u{036f}')
-                        })
+    let mut word_count = 0usize;
+    for w in inner.split(' ') {
+        word_count += 1;
+        if word_count > 3 || w.is_empty() {
+            return None;
+        }
+        if !w.split(['.', ':', '-']).all(|part| {
+            part.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                && part.chars().all(|c| {
+                    c == '_' || c.is_alphanumeric() || matches!(c, '\u{0300}'..='\u{036f}')
                 })
-        })
-    {
-        return None;
+        }) {
+            return None;
+        }
     }
     Some(inner)
 }
 
 fn csv_header(line: &str) -> Option<(u8, Vec<Option<Key>>)> {
     let line = line.trim_end_matches('\r');
-    if line.starts_with([' ', '\t']) {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b' ' | b'\t') {
+        return None;
+    }
+    if memchr::memchr3(b',', b';', b'\t', bytes).is_none() {
         return None;
     }
     for delim in *b",;\t" {
-        let ch = char::from(delim);
-        if !line.contains(ch) {
+        if memchr::memchr(delim, bytes).is_none() {
             continue;
         }
-        let mut columns = Vec::new();
+        let ch = char::from(delim);
+        let mut count = 0usize;
+        let mut has_key = false;
         let mut valid = true;
         for part in line.split(ch) {
             let Some(name) = csv_header_cell(part) else {
                 valid = false;
                 break;
             };
-            columns.push(structured::named_key(name));
+            count += 1;
+            if structured::named_key(name).is_some() {
+                has_key = true;
+            }
         }
-        if !valid || columns.len() < 2 || !columns.iter().any(Option::is_some) {
+        if !valid || count < 2 || !has_key {
             continue;
         }
+        let columns = line
+            .split(ch)
+            .map(|part| csv_header_cell(part).and_then(structured::named_key))
+            .collect();
         return Some((delim, columns));
     }
     None
@@ -314,10 +329,54 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
-    if text.contains([',', ';', '\t']) && text.contains('\n') {
+    let bytes = text.as_bytes();
+    static CSV_KEY_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let may_have_csv_key = memchr::memchr(b'\n', bytes).is_some()
+        && memchr::memchr3(b',', b';', b'\t', bytes).is_some()
+        && CSV_KEY_AC
+            .get_or_init(|| {
+                AhoCorasickBuilder::new()
+                    .ascii_case_insensitive(true)
+                    .build([
+                        "secret",
+                        "passwort",
+                        "token",
+                        "password",
+                        "passwd",
+                        "passphrase",
+                        "rediscli_auth",
+                        "api_key",
+                        "api-key",
+                        "apikey",
+                        "private_key",
+                        "private-key",
+                        "privatekey",
+                        "database_url",
+                        "database-url",
+                        "databaseurl",
+                        "authorization",
+                    ])
+                    .ok()
+            })
+            .as_ref()
+            .map_or(true, |ac| ac.is_match(text));
+    if may_have_csv_key {
         csv(scan, known)?;
     }
-    for (pos, _) in text.match_indices('(') {
+    static EXPORT_SQL_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let has_sql_export = EXPORT_SQL_AC
+        .get_or_init(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(["insert", "create", "copy"])
+                .ok()
+        })
+        .as_ref()
+        .map_or(true, |ac| ac.is_match(text));
+    if !has_sql_export {
+        return Ok(());
+    }
+    for pos in memchr::memchr_iter(b'(', bytes) {
         let start = (pos.saturating_sub(256)..=pos)
             .find(|&at| text.is_char_boundary(at))
             .unwrap_or(pos);

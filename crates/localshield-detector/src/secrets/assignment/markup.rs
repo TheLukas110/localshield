@@ -35,7 +35,7 @@ pub(super) fn scan(
     known: &HashSet<(usize, usize)>,
 ) -> Result<(), DetectorError> {
     let text = scan.text;
-    for (pos, _) in text.match_indices('<') {
+    for pos in memchr::memchr_iter(b'<', text.as_bytes()) {
         let (tag, mut tail) = identifier(&text[pos + 1..]);
         if tag.is_empty() || !tail.starts_with(|c: char| c.is_whitespace() || c == '>') {
             continue;

@@ -22,16 +22,25 @@ pub(super) fn assignment(
         return Ok(false);
     }
     let left = left.trim_end_matches(super::SPACE);
-    if !left.ends_with(|c: char| {
-        c == ')' || c == '}' || c == ']' || c.is_ascii_alphanumeric() || c == '_'
-    }) {
+    let Some(&last_b) = left.as_bytes().last() else {
+        return Ok(false);
+    };
+    if !(matches!(last_b, b')' | b'}' | b']' | b'_') || last_b.is_ascii_alphanumeric()) {
         return Ok(false);
     }
     // A long generated line must not be rescanned at every '='.
-    let start = (left.len().saturating_sub(512)..=left.len())
-        .find(|&at| left.is_char_boundary(at))
-        .unwrap_or(left.len());
-    let line = left[start..].rsplit('\n').next().unwrap_or_default();
+    let probe_start = left.len().saturating_sub(512);
+    let line_start = memchr::memrchr(b'\n', &left.as_bytes()[probe_start..])
+        .map(|rel| probe_start + rel + 1)
+        .unwrap_or_else(|| {
+            (probe_start..=left.len())
+                .find(|&at| left.is_char_boundary(at))
+                .unwrap_or(left.len())
+        });
+    let line = &left[line_start..];
+    if last_b != b'}' && memchr::memchr(b',', line.as_bytes()).is_none() {
+        return Ok(false);
+    }
     if let Some(head) = line.strip_suffix('}') {
         if let Some((decl, props)) = head.rsplit_once('{') {
             let mut props = props.split(';').map(str::trim).filter(|s| !s.is_empty());

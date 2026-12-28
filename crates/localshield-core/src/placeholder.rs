@@ -311,15 +311,11 @@ pub fn find_placeholders(text: &str) -> Vec<(Span, Placeholder)> {
     let bytes = text.as_bytes();
     let mut found = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'<' {
-            i += 1;
-            continue;
-        }
+    while let Some(rel_open) = memchr::memchr(b'<', &bytes[i..]) {
+        i += rel_open;
         let limit = (i + MAX_PLACEHOLDER_LEN).min(bytes.len());
-        let close = bytes[i + 1..limit].iter().position(|&b| b == b'>');
-        if let Some(rel) = close {
-            let end = i + 1 + rel + 1;
+        if let Some(rel_close) = memchr::memchr(b'>', &bytes[i + 1..limit]) {
+            let end = i + 1 + rel_close + 1;
             if let (Some(candidate), Ok(span)) = (text.get(i..end), Span::new(i, end)) {
                 if let Ok(placeholder) = Placeholder::parse(candidate) {
                     found.push((span, placeholder));

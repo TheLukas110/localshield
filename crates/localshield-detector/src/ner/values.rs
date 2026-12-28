@@ -3,8 +3,10 @@
 //! Unlabelled names require a complete neural prediction of the isolated
 //! value. Both paths use the original source offsets and Stage 2 controls.
 
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use localshield_core::{Confidence, DetectorError, EntityType, Finding, Span};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::sync::OnceLock;
 
 use super::code_awareness::{
     CodeContext, has_legal_company_suffix, name_words, salutation, street,
@@ -86,6 +88,17 @@ fn company_label(key: &str) -> bool {
 }
 
 pub(super) fn data_line(line: &str) -> bool {
+    if !line.contains(':') {
+        // Without ':', only lines starting with a company label (`Mandant Example AG`) match.
+        let mut words = line.split_whitespace();
+        return words.next().is_some_and(company_label)
+            && words.next().is_some()
+            && words.next().is_some()
+            && matches!(
+                fragment(line, 0, line),
+                Some((_, _, Form::Field(EntityType::Organization)))
+            );
+    }
     if line.split_once(':').is_some_and(|(key, value)| {
         let key = key.trim();
         (is_contact_key(key) || is_address_key(key) || company_label(key))
@@ -123,6 +136,10 @@ fn field_key(prefix: &str) -> Option<&str> {
 
 fn explicit_contact(prefix: &str) -> bool {
     field_key(prefix).is_some_and(explicit_contact_key)
+}
+
+pub(super) fn has_explicit_contact_prefix(prefix: &str) -> bool {
+    explicit_contact(prefix)
 }
 
 // Explicit contact fields may format a name as `Last, First` (single surname +
@@ -361,10 +378,19 @@ pub(super) fn postal_address(value: &str) -> bool {
 }
 
 fn form(value: &str, contact: bool, explicit: bool, address: bool) -> Option<Form> {
-    let words: Vec<_> = value.split_whitespace().take(11).collect();
-    if !(2..=10).contains(&words.len()) {
+    let mut words_buf = [""; 11];
+    let mut word_len = 0usize;
+    for w in value.split_whitespace() {
+        if word_len == 11 {
+            return None;
+        }
+        words_buf[word_len] = w;
+        word_len += 1;
+    }
+    if !(2..=10).contains(&word_len) {
         return None;
     }
+    let words = &words_buf[..word_len];
     if has_legal_company_suffix(&words) {
         let suffix_len = if words.len() >= 3
             && matches!(
@@ -467,9 +493,15 @@ fn fragment<'a>(text: &str, at: usize, line: &'a str) -> Option<(usize, &'a str,
 // Keep commas in street addresses and whitespace inside names. A new
 // label after a delimiter starts a separate field on the same line.
 fn fields(mut line: &str) -> impl Iterator<Item = &str> {
+    let has_colon = memchr::memchr(b':', line.as_bytes()).is_some();
     std::iter::from_fn(move || {
         if line.is_empty() {
             return None;
+        }
+        if !has_colon {
+            let all = line;
+            line = "";
+            return Some(all);
         }
         let mut end = line.len();
         for (i, _) in line.match_indices([',', ';', '|', '\t']) {
@@ -499,6 +531,8 @@ fn predict_name(
     detector: &Stage2NerDetector,
     model: &LoadedModel,
     value: &str,
+    scratch: &mut super::native::Scratch,
+    scan_cache: Option<&super::ScanNerCache>,
 ) -> Result<Option<Vec<super::WordPred>>, DetectorError> {
     let canonical =
         localshield_core::SensitiveString::new(super::code_awareness::collapse_whitespace(value));
@@ -516,7 +550,7 @@ fn predict_name(
     if pieces.len() > max || pieces.is_empty() {
         return Ok(None);
     }
-    let words = model.predict_words(&pieces, None)?;
+    let words = model.predict_words(&pieces, None, scratch, scan_cache)?;
     let Some((first, rest)) = words.split_first() else {
         return Err(failed("empty structured name prediction"));
     };
@@ -530,12 +564,15 @@ fn predict_name(
     Ok(Some(words))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn recover(
     detector: &Stage2NerDetector,
     model: &LoadedModel,
     text: &str,
     ctx: &CodeContext,
     findings: &mut Vec<Finding>,
+    scratch: &mut super::native::Scratch,
+    scan_cache: Option<&super::ScanNerCache>,
     check: &dyn Fn() -> Result<(), DetectorError>,
 ) -> Result<(), DetectorError> {
     check()?;
@@ -596,7 +633,9 @@ pub(super) fn recover(
                 continue;
             }
             let prediction = match names.entry(value) {
-                Entry::Vacant(slot) => slot.insert(predict_name(detector, model, value)?),
+                Entry::Vacant(slot) => {
+                    slot.insert(predict_name(detector, model, value, scratch, scan_cache)?)
+                }
                 Entry::Occupied(slot) => slot.into_mut(),
             };
             let Some(mut words) = prediction.clone() else {
@@ -859,10 +898,19 @@ fn contacts(text: &str, base: usize, line: &str) -> Option<Vec<Span>> {
     if line.len() > 256 {
         return None;
     }
-    let value = line
-        .rsplit_once(':')
-        .map_or(line, |(_, rest)| rest)
-        .trim_start_matches([' ', '\t', '"', '\'']);
+    let has_colon = memchr::memchr(b':', line.as_bytes()).is_some();
+    if !has_colon {
+        let before = text[..base].trim_end_matches([' ', '\t', '"', '\'', '`']);
+        if !before.ends_with([':', '=']) {
+            return None;
+        }
+    }
+    let value = if has_colon {
+        line.rsplit_once(':').map_or(line, |(_, rest)| rest)
+    } else {
+        line
+    }
+    .trim_start_matches([' ', '\t', '"', '\'']);
     let mut pos = base + line.len() - value.len();
     if !field_key(&text[..pos]).is_some_and(is_contact_key) {
         return None;
@@ -960,7 +1008,7 @@ fn push_person_span(
 // Lightweight line classifiers used by `code_awareness::analyze_raw_code` so
 // explicit contact XML/CSV/prose snippets remain protected under ContentHint::Code.
 pub(super) fn xml_contact_line(line: &str) -> bool {
-    if !line.contains('<') || !line.contains("</") {
+    if memchr::memmem::find(line.as_bytes(), b"</").is_none() {
         return false;
     }
     let mut rest = line;
@@ -998,14 +1046,20 @@ pub(super) fn xml_contact_line(line: &str) -> bool {
 
 pub(super) fn csv_contact_header(line: &str) -> Option<(char, Vec<bool>)> {
     let line = line.trim_end_matches(['\r', '\n']);
-    if line.is_empty() || line.starts_with([' ', '\t']) {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || matches!(bytes[0], b' ' | b'\t') {
+        return None;
+    }
+    if memchr::memchr3(b',', b';', b'\t', bytes).is_none() {
         return None;
     }
     for delim in [',', ';', '\t'] {
-        if !line.contains(delim) {
+        if memchr::memchr(delim as u8, bytes).is_none() {
             continue;
         }
-        let mut flags = Vec::new();
+        // Pre-validate every column before allocating `Vec<bool>`.
+        let mut count = 0usize;
+        let mut has_contact = false;
         let mut valid = true;
         for part in line.split(delim) {
             let col = part.trim().trim_start_matches('\u{feff}').trim_matches('"');
@@ -1018,10 +1072,19 @@ pub(super) fn csv_contact_header(line: &str) -> Option<(char, Vec<bool>)> {
                 valid = false;
                 break;
             }
+            count += 1;
             let leaf = col.rsplit('.').next().unwrap_or(col);
-            flags.push(explicit_contact_key(leaf));
+            has_contact |= explicit_contact_key(leaf);
         }
-        if valid && flags.len() >= 2 && flags.iter().any(|&b| b) {
+        if valid && count >= 2 && has_contact {
+            let flags = line
+                .split(delim)
+                .map(|part| {
+                    let col = part.trim().trim_start_matches('\u{feff}').trim_matches('"');
+                    let leaf = col.rsplit('.').next().unwrap_or(col);
+                    explicit_contact_key(leaf)
+                })
+                .collect();
             return Some((delim, flags));
         }
     }
@@ -1050,8 +1113,8 @@ fn recover_structured_contacts(
     findings: &mut Vec<Finding>,
 ) -> Result<(), DetectorError> {
     // 1. XML tags with explicit contact names (`<fullName>Liora Fiktiva</fullName>`).
-    if text.contains('<') && text.contains("</") {
-        for (lt, _) in text.match_indices('<') {
+    if memchr::memmem::find(text.as_bytes(), b"</").is_some() {
+        for lt in memchr::memchr_iter(b'<', text.as_bytes()) {
             let after = &text[lt + 1..];
             let tag_len = after
                 .bytes()
@@ -1107,8 +1170,18 @@ fn recover_structured_contacts(
     }
 
     // 2. SQL `INSERT INTO <table> (<cols>) VALUES (<vals>)` with explicit contact columns.
-    if text.contains('(') {
-        for (pos, _) in text.match_indices('(') {
+    static INSERT_AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    let has_insert = INSERT_AC
+        .get_or_init(|| {
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(true)
+                .build(["insert"])
+                .ok()
+        })
+        .as_ref()
+        .map_or(true, |ac| ac.is_match(text));
+    if has_insert && memchr::memchr(b'(', text.as_bytes()).is_some() {
+        for pos in memchr::memchr_iter(b'(', text.as_bytes()) {
             let start = (pos.saturating_sub(256)..=pos)
                 .find(|&at| text.is_char_boundary(at))
                 .unwrap_or(pos);
@@ -1201,7 +1274,9 @@ fn recover_structured_contacts(
     }
 
     // 3. CSV / TSV exports with explicit contact header columns (`id,contact\n7,Liora Fiktiva`).
-    if text.contains('\n') && text.contains([',', ';', '\t']) {
+    if memchr::memchr(b'\n', text.as_bytes()).is_some()
+        && memchr::memchr3(b',', b';', b'\t', text.as_bytes()).is_some()
+    {
         let mut offset = 0usize;
         let mut active_csv: Option<(char, Vec<bool>)> = None;
         for raw_line in text.split_inclusive('\n') {
@@ -1323,25 +1398,6 @@ fn split_csv_cells(line: &str, delim: char) -> Vec<(usize, usize)> {
     }
     cells.push((start, line.len()));
     cells
-}
-
-fn strip_phrase_ci<'a>(s: &'a str, phrase: &str) -> Option<&'a str> {
-    let mut s_chars = s.char_indices();
-    for p in phrase.chars() {
-        let (_, sc) = s_chars.next()?;
-        let matches = if p == 'ß' {
-            matches!(sc, 'ß' | 'ẞ')
-        } else if p.is_ascii() {
-            sc.is_ascii() && sc.eq_ignore_ascii_case(&p)
-        } else {
-            sc == p
-        };
-        if !matches {
-            return None;
-        }
-    }
-    let consumed = s_chars.next().map_or(s.len(), |(idx, _)| idx);
-    Some(&s[consumed..])
 }
 
 fn is_nobiliary_particle(word: &str) -> bool {
@@ -1480,66 +1536,85 @@ fn extract_prose_name_span(text: &str, cue_end: usize) -> Option<(usize, usize)>
     Some((body_start_offset, body_start_offset + end_rel))
 }
 
-fn find_prose_cue_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
-    const CI_PHRASES: &[&str] = &[
-        "ich heiße",
-        "ich heisse",
-        "mein name ist",
-        "der name lautet",
-        "ihr name lautet",
-        "sein name lautet",
-        "my name is",
-        "the name is",
-        "please contact",
-        "signed by",
-        "authored by",
-    ];
-    const CASE_SALUTATIONS: &[&str] = &[
-        "Herrn", "Herr", "Frau", "Mrs.", "Mrs", "Mr.", "Mr", "Ms.", "Ms",
-    ];
+const CI_PROSE_CUES: &[&str] = &[
+    "ich heiße",
+    "ich heisse",
+    "mein name ist",
+    "der name lautet",
+    "ihr name lautet",
+    "sein name lautet",
+    "my name is",
+    "the name is",
+    "please contact",
+    "signed by",
+    "authored by",
+];
 
-    text.char_indices().filter_map(|(i, c)| {
-        let boundary = i == 0
-            || text[..i]
-                .chars()
-                .next_back()
-                .is_some_and(|prev| !prev.is_alphanumeric() && prev != '_');
-        if !boundary {
-            return None;
-        }
-        let rest = &text[i..];
-        let cue_end = match c {
-            'i' | 'I' | 'm' | 'M' | 'd' | 'D' | 's' | 'S' | 't' | 'T' | 'p' | 'P' | 'a' | 'A' => {
-                CI_PHRASES
-                    .iter()
-                    .find_map(|phrase| {
-                        strip_phrase_ci(rest, phrase).map(|tail| text.len() - tail.len())
-                    })
-                    .or_else(|| {
-                        if c == 'M' {
-                            CASE_SALUTATIONS.iter().find_map(|sal| {
-                                rest.strip_prefix(sal).map(|tail| text.len() - tail.len())
-                            })
-                        } else {
-                            None
-                        }
-                    })
-            }
-            'H' | 'F' => CASE_SALUTATIONS
-                .iter()
-                .find_map(|sal| rest.strip_prefix(sal).map(|tail| text.len() - tail.len())),
-            _ => None,
-        }?;
-        let (start, end) = extract_prose_name_span(text, cue_end)?;
-        if text[..cue_end]
-            .get(cue_end.saturating_sub("please contact".len())..)
-            .is_some_and(|s| s.eq_ignore_ascii_case("please contact"))
-            && text[start..end].eq_ignore_ascii_case("Customer Support")
-        {
-            return None;
-        }
-        Some((start, end))
+const CASE_PROSE_SALUTATIONS: &[&str] = &[
+    "Herrn", "Herr", "Frau", "Mrs.", "Mrs", "Mr.", "Mr", "Ms.", "Ms",
+];
+
+fn prose_cue_matcher() -> Option<&'static AhoCorasick> {
+    static AC: OnceLock<Option<AhoCorasick>> = OnceLock::new();
+    AC.get_or_init(|| {
+        // Include both `ß` and `ẞ` variants for German case-insensitivity alongside ASCII CI.
+        let mut patterns: Vec<&str> = Vec::with_capacity(CI_PROSE_CUES.len() + CASE_PROSE_SALUTATIONS.len() + 1);
+        patterns.extend_from_slice(CI_PROSE_CUES);
+        patterns.push("ich heiẞe");
+        patterns.extend_from_slice(CASE_PROSE_SALUTATIONS);
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::Standard)
+            .build(patterns)
+            .ok()
     })
+    .as_ref()
+}
+
+fn find_prose_cue_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    if let Some(ac) = prose_cue_matcher() {
+        let mut seen_start: Option<usize> = None;
+        for m in ac.find_overlapping_iter(text) {
+            let i = m.start();
+            let boundary = i == 0
+                || text[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| !prev.is_alphanumeric() && prev != '_');
+            if !boundary {
+                continue;
+            }
+            let pid = m.pattern().as_usize();
+            let cue_end = if pid <= CI_PROSE_CUES.len() {
+                m.end()
+            } else {
+                // Exact case required for salutations (`Herr`, `Frau`, `Mr.`, ...).
+                let sal = CASE_PROSE_SALUTATIONS[pid - CI_PROSE_CUES.len() - 1];
+                if &text[i..m.end()] != sal {
+                    continue;
+                }
+                // Match original precedence: longer `Herrn`/`Mrs.`/`Mr.`/`Ms.` over prefix.
+                if seen_start == Some(i) {
+                    continue;
+                }
+                m.end()
+            };
+            let Some((start, end)) = extract_prose_name_span(text, cue_end) else {
+                continue;
+            };
+            if text[..cue_end]
+                .get(cue_end.saturating_sub("please contact".len())..)
+                .is_some_and(|s| s.eq_ignore_ascii_case("please contact"))
+                && text[start..end].eq_ignore_ascii_case("Customer Support")
+            {
+                continue;
+            }
+            seen_start = Some(i);
+            matches.push((start, end));
+        }
+    }
+    matches.into_iter()
 }
 
 fn recover_prose_cues(
@@ -1573,7 +1648,18 @@ mod tests {
         for _ in 0..2 {
             super::super::MODEL_CALLS.set(0);
             let mut found = Vec::new();
-            recover(&detector, model, &text, &ctx, &mut found, &|| Ok(())).unwrap();
+            let mut scratch = super::super::native::Scratch::default();
+            recover(
+                &detector,
+                model,
+                &text,
+                &ctx,
+                &mut found,
+                &mut scratch,
+                None,
+                &|| Ok(()),
+            )
+            .unwrap();
             let calls = super::super::MODEL_CALLS.get();
             assert!(
                 (1..=2).contains(&calls),
