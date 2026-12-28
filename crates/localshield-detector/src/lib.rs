@@ -1,6 +1,7 @@
 //! Offline deterministic detection for every data gate. Callers must propagate
 //! errors and enforce timeouts at the task boundary (see [`Detector`]).
 
+mod cache;
 mod contacts;
 mod dictionary;
 pub mod ner;
@@ -41,12 +42,14 @@ pub enum IpMode {
 /// Immutable during scans. Exact allowlist entries are scoped to one entity type.
 #[derive(Debug, Default)]
 pub struct Stage1Detector {
+    cache: cache::ScanCache,
     ip_mode: IpMode,
     allowed: HashMap<EntityType, HashSet<SensitiveString>>,
 }
 
 impl Stage1Detector {
     pub fn with_ip_mode(mut self, mode: IpMode) -> Self {
+        self.cache = cache::ScanCache::default();
         self.ip_mode = mode;
         self
     }
@@ -55,6 +58,7 @@ impl Stage1Detector {
     /// This removes that exact finding before policy evaluation. Only add
     /// trusted exceptions here. Use policy rules for auditable decisions.
     pub fn allow(&mut self, kind: EntityType, normalized: SensitiveString) {
+        self.cache = cache::ScanCache::default();
         self.allowed.entry(kind).or_default().insert(normalized);
     }
 }
@@ -69,6 +73,20 @@ impl Detector for Stage1Detector {
     }
 
     fn detect(&self, input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
+        self.detect_guarded(input, &|| Ok(()))
+    }
+
+    fn detect_guarded(
+        &self,
+        input: &ScanInput<'_>,
+        check: &dyn Fn() -> Result<(), DetectorError>,
+    ) -> Result<Vec<Finding>, DetectorError> {
+        self.cache.detect(self, input, check, || self.scan(input))
+    }
+}
+
+impl Stage1Detector {
+    fn scan(&self, input: &ScanInput<'_>) -> Result<Vec<Finding>, DetectorError> {
         let mut scan = Scan {
             text: input.text,
             findings: Vec::new(),
@@ -147,6 +165,12 @@ impl Scan<'_> {
 /// Secrets must never be downgraded to reversible PII or only partly covered.
 /// The result is sorted by byte offset, regardless of detector execution order.
 pub fn resolve_overlaps(mut findings: Vec<Finding>) -> Result<Vec<Finding>, DetectorError> {
+    if findings
+        .windows(2)
+        .all(|p| p[0].span.end() <= p[1].span.start())
+    {
+        return Ok(findings);
+    }
     findings.sort_unstable_by(|a, b| {
         let rank = |f: &Finding| {
             (

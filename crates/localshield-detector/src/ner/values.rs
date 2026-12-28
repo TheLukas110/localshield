@@ -1499,6 +1499,13 @@ fn find_prose_cue_spans(text: &str) -> impl Iterator<Item = (usize, usize)> + '_
     ];
 
     text.char_indices().filter_map(|(i, c)| {
+        // Only ASCII cue initials need the Unicode word boundary check.
+        if !matches!(
+            c.to_ascii_lowercase(),
+            'i' | 'm' | 'd' | 's' | 't' | 'p' | 'a' | 'h' | 'f'
+        ) {
+            return None;
+        }
         let boundary = i == 0
             || text[..i]
                 .chars()

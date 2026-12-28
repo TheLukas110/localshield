@@ -211,6 +211,7 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 
 | Bereich | Status | Stand |
 |---|---|---|
+| Speed-optimierung | DONE | [CPU-Messungen](docs/benchmarks/Speed-optimierung.md) gegen `f342280`, 108,7× für 22 lokale HTTP-Anfragen inklusive Start |
 | CLI als einzige Bedienoberfläche | DONE | Desktop-App und Packaging entfernt |
 | CLI, HTTP, MCP, Audit und Team-Policy | DONE | Implementiert |
 | Vorabprüfung | DONE | 30 Befunde bearbeitet |
@@ -219,6 +220,8 @@ Wenn mehrere KI-Agenten parallel arbeiten, sollten Zuständigkeiten entlang klar
 | Abnahme | OPEN | Native Tests auf macOS und Windows, produktive Signaturen und externe Praxistests |
 
 ### 9.2 Handover-Log
+
+- 2026-12-28 · Codex · `Speed-optimierung` · In `localshield-detector/src/{cache,contacts,identifiers,lib,ner/{code_awareness,mod,tokenizer,values}}.rs` wiederkehrende Scans ohne Klartext im Cache, Syntaxprüfung vor ONNX und schnellere IP-, Zahlen- und Tokenprüfung umgesetzt. In `localshield-vault/src/pipeline.rs` Überschneidungen und Audit-Zähler indiziert. In `localshield-proxy/src/lib.rs` TCP_NODELAY aktiviert. `localshield-proxy/tests/throughput.rs` und [Messprotokoll](docs/benchmarks/Speed-optimierung.md) ergänzt. Format, Clippy, Workspace (613 bestanden, 4 standardmäßig ignoriert), Release-P1.6, 40 Detektor-Unit-Tests im Release-Profil (50 KiB in 3,80 ms) und beide Durchsatztests grün. Linux, CPU, drei Vergleichspaare mit lokalen Mock-Servern. 108,7× für die Sitzung, 35,5× für den ersten Request, 124,6× und 113,2× für P1.6-Streaming. Offen bleibt die Übertragbarkeit auf andere Hardware, Eingaben und externe Dienste.
 
 - 2026-12-28 · Codex · Desktop-App, Backend, Packaging und GUI-CI entfernt. CLI-Installation im README, Laufzeit-Audit aus Git entfernt. CI prüft Format, Clippy, Workspace-Tests und MSRV.
 

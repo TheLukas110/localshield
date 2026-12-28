@@ -210,6 +210,7 @@ enum BioLabel {
 }
 
 struct LoadedModel {
+    cache: crate::cache::ScanCache,
     session: Session,
     tokenizer: WordPieceTokenizer,
     labels: Vec<BioLabel>,
@@ -332,6 +333,7 @@ impl Stage2NerDetector {
 
         // Dry-run a 2-token `[CLS], [SEP]` probe at load time to verify graph/shape health fail-closed.
         let loaded = LoadedModel {
+            cache: crate::cache::ScanCache::default(),
             session,
             tokenizer,
             labels,
@@ -394,12 +396,39 @@ impl Detector for Stage2NerDetector {
         if input.text.trim().is_empty() {
             return Ok(Vec::new());
         }
+        let bundled = loaded.verified_sha256 == BUNDLED_NER_MODEL_SHA256
+            && self.config.mode == NerMode::Bundled;
+        if bundled && self.config.code_awareness {
+            loaded
+                .cache
+                .detect(self, input, check, || self.scan(loaded, input, check, true))
+        } else {
+            self.scan(loaded, input, check, false)
+        }
+    }
+}
+
+impl Stage2NerDetector {
+    fn scan(
+        &self,
+        loaded: &LoadedModel,
+        input: &ScanInput<'_>,
+        check: &dyn Fn() -> Result<(), DetectorError>,
+        prune_syntax: bool,
+    ) -> Result<Vec<Finding>, DetectorError> {
         let code_ctx = CodeContext::analyze(input.text, input.hint);
+        // Both model output and structured recovery pass through
+        // checked_finding, which rejects any overlap with CodeSyntax.
+        // Mixed fields retain the original tokenization and windows.
+        if prune_syntax && code_ctx.syntax_only(0, input.text.len()) {
+            check()?;
+            return Ok(Vec::new());
+        }
+        let mut raw_findings = Vec::new();
         let max_subwords = self.config.max_seq_len - 2;
         let mut tokens = loaded.tokenizer.pieces(input.text, max_subwords);
         let mut window = Vec::with_capacity(max_subwords + 1);
         let mut recent = (self.config.mode == NerMode::Bundled).then(VecDeque::new);
-        let mut raw_findings = Vec::new();
         loop {
             check()?;
             let remaining = max_subwords + 1 - window.len();
@@ -412,8 +441,10 @@ impl Detector for Stage2NerDetector {
             // finalize_candidate trims standalone punctuation at both ends.
             // Preserve the usual overlap into the next window, but avoid an
             // inference when no span in this window can survive that trim.
-            if !input.text[chunk_sw[0].byte_start..chunk_sw[end - 1].byte_end]
-                .contains(char::is_alphanumeric)
+            let start_byte = chunk_sw[0].byte_start;
+            let end_byte = chunk_sw[end - 1].byte_end;
+            if (prune_syntax && code_ctx.syntax_only(start_byte, end_byte))
+                || !input.text[start_byte..end_byte].contains(char::is_alphanumeric)
             {
                 window.drain(..advance);
                 continue;
@@ -773,6 +804,7 @@ impl LoadedModel {
         let labels = &self.labels;
         let num_labels = labels.len();
         let mut probs_buf = vec![0.0f32; num_labels];
+        let mut avg_probs = vec![0.0f32; num_labels];
 
         // Group subwords by `word_idx` and average softmax probabilities across each word's subwords.
         let mut word_preds: Vec<WordPred> = Vec::with_capacity(chunk_sw.len());
@@ -780,7 +812,7 @@ impl LoadedModel {
         while i < chunk_sw.len() {
             let ws = chunk_sw[i].byte_start;
             let w_idx = chunk_sw[i].word_idx;
-            let mut avg_probs = vec![0.0f32; num_labels];
+            avg_probs.fill(0.0);
             let mut count = 0usize;
             while i < chunk_sw.len() && chunk_sw[i].word_idx == w_idx {
                 // +1 offset in `logits` because index 0 is `[CLS]`.
@@ -1177,6 +1209,49 @@ mod generator_tests {
 mod tests {
     use super::*;
     use localshield_core::ContentHint;
+
+    #[test]
+    fn syntax_pruning_matches_full_inference_in_mixed_windows() {
+        use localshield_core::Gate;
+        let det = Stage2NerDetector::new(NerConfig::default().with_max_seq_len(64)).unwrap();
+        let model = det.model.as_ref().unwrap();
+        let code = "pub fn add(value: usize) -> usize { value + 1 }\n".repeat(12);
+        let clean = ScanInput::new(&code, Gate::RagChunk);
+        let expected = det.scan(model, &clean, &|| Ok(()), false).unwrap();
+        MODEL_CALLS.set(0);
+        assert_eq!(det.detect(&clean).unwrap(), expected);
+        assert_eq!(MODEL_CALLS.get(), 0);
+        for hint in [
+            ContentHint::Unknown,
+            ContentHint::Code,
+            ContentHint::Structured,
+        ] {
+            for data in [
+                "// Kontakt: Dr. Hannah Bergmann",
+                "const LABEL: &str = \"Hannah Bergmann\";",
+                "Firma: Musterwerk Software GmbH",
+                "Kontakt: Dr. Hannah Bergmann",
+                "/* Dr. Hannah Bergmann */",
+            ] {
+                let text = format!("{code}{data}\n{code}");
+                let input = ScanInput::new(&text, Gate::ToolResult).with_hint(hint);
+                let reference = det.scan(model, &input, &|| Ok(()), false).unwrap();
+                if data.starts_with("Kontakt:") {
+                    assert!(
+                        reference
+                            .iter()
+                            .any(|f| f.entity_type == EntityType::Person)
+                    );
+                }
+                assert_eq!(det.detect(&input).unwrap(), reference);
+            }
+        }
+        let plain =
+            Stage2NerDetector::new(NerConfig::default().with_code_awareness(false)).unwrap();
+        MODEL_CALLS.set(0);
+        plain.detect(&clean).unwrap();
+        assert!(MODEL_CALLS.get() > 0);
+    }
 
     #[test]
     fn repeated_windows_reuse_inference_but_keep_offsets_and_unique_tail() {

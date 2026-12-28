@@ -251,15 +251,30 @@ mod paths;
 pub(crate) use paths::{across_oid_arcs, typed_oid};
 
 fn addresses(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorError> {
+    // IP tokens are ASCII. Scan runs directly, avoiding UTF-8 splitting and
+    // parsing the numerous isolated hex fragments in source and prose.
+    let bytes = scan.text.as_bytes();
     let mut offset = 0;
-    let delimiter = |c: char| !c.is_ascii_hexdigit() && !matches!(c, ':' | '.');
-    for piece in scan.text.split_inclusive(delimiter) {
-        let token = piece.trim_end_matches(delimiter);
+    while offset < bytes.len() {
         let start = offset;
-        offset += piece.len();
-        if token.len() < 2 || !token.contains(['.', ':']) {
+        let (mut dots, mut colons) = (0usize, 0usize);
+        while let Some(&b) = bytes.get(offset) {
+            match b {
+                b'.' => dots += 1,
+                b':' => colons += 1,
+                b if b.is_ascii_hexdigit() => {}
+                _ => break,
+            }
+            offset += 1;
+        }
+        let end = offset;
+        offset += 1;
+        // Even a compressed IPv6 address needs two colons. IPv4 needs
+        // three dots. Only slice nonempty ASCII runs at UTF-8 boundaries.
+        if dots < 3 && colons < 2 {
             continue;
         }
+        let token = &scan.text[start..end];
         let raw = token.trim_end_matches('.');
         // A port is outside the IPv4 span. Brackets already delimit IPv6.
         let candidate = if let Some(skip) = paths::compact_label(scan.text, start, raw) {
@@ -475,4 +490,25 @@ pub(super) fn scan(scan: &mut Scan<'_>, mode: IpMode) -> Result<(), DetectorErro
         addresses(scan, mode)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{IpMode, Stage1Detector};
+    use localshield_core::{Detector, EntityType, Gate, ScanInput};
+
+    #[test]
+    fn address_runs_preserve_byte_offsets_and_boundaries() {
+        let detector = Stage1Detector::default().with_ip_mode(IpMode::All);
+        let fixture = "ä🙂192.0.2.1:8080 [::] [2001:db8::1] 192.0.2.3ä 🙂::ffff:192.0.2.2";
+        let hits = detector
+            .detect(&ScanInput::new(fixture, Gate::ToolResult))
+            .unwrap();
+        let ips: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.entity_type == EntityType::IpAddress)
+            .map(|hit| hit.span.slice(fixture).unwrap())
+            .collect();
+        assert_eq!(ips, ["192.0.2.1", "::", "2001:db8::1", "::ffff:192.0.2.2"]);
+    }
 }

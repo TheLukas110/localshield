@@ -330,10 +330,16 @@ fn identifier(d: &[u8], raw: &str, before: &str) -> Option<(EntityType, &'static
 }
 
 fn numeric(scan: &mut Scan<'_>, start: usize, column_end: &mut usize) -> Result<(), DetectorError> {
+    let text = &scan.text[start..];
+    // Every numeric identifier, including split tax numbers, needs at
+    // least ten digits. Short isolated literals cannot affect column_end.
+    let run = text.bytes().take(10).take_while(u8::is_ascii_digit).count();
+    if run < 10 && !text[run..].starts_with(|c| separator(c) || matches!(c, '.' | '/')) {
+        return Ok(());
+    }
     if numbers::in_date_run(scan.text, start) {
         return Ok(());
     }
-    let text = &scan.text[start..];
     if let Some((len, normalized)) = tax_number(text, &scan.text[..start]) {
         scan.push(
             EntityType::Steuernummer,

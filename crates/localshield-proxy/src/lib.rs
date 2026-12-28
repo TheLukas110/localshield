@@ -280,6 +280,15 @@ impl axum::serve::Listener for CancelableListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (stream, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        // A small SSE event often follows the headers in its own write.
+        // Do not wait for a delayed ACK before delivering it on loopback.
+        if stream.set_nodelay(true).is_err() {
+            // This transport hint has no effect on screening or deadlines.
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                eprintln!("localshield: TCP_NODELAY unavailable, streaming may be slower")
+            });
+        }
         (
             CancelableTcpStream::new(stream, Arc::clone(&self.hub)),
             addr,
@@ -624,5 +633,24 @@ impl Server {
         axum::serve(listener, Self::router(self.proxy))
             .with_graceful_shutdown(signal)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::serve::Listener;
+
+    #[tokio::test]
+    async fn streaming_connections_send_small_events_without_nagle_delay() {
+        let inner = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = inner.local_addr().unwrap();
+        let mut listener = CancelableListener {
+            inner,
+            hub: Arc::new(CancelHub::new()),
+        };
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await;
+        assert!(stream.inner.nodelay().unwrap());
     }
 }

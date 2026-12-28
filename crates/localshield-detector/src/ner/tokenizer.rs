@@ -225,8 +225,23 @@ impl WordPieceTokenizer {
                         is_continuation: false,
                     }]
                 };
-                if word.chars().nth(self.max_chars_per_word).is_some() {
+                if word.len() > self.max_chars_per_word
+                    && word.chars().nth(self.max_chars_per_word).is_some()
+                {
                     return unknown();
+                }
+                // Greedy WordPiece tries the entire word first. For an
+                // exact match we need neither an offset table nor a copy.
+                if !self.lowercase && window > 0 && word.len() <= self.max_piece_chars {
+                    if let Some(&id) = self.vocab.get(word) {
+                        return vec![SubwordToken {
+                            id,
+                            word_idx,
+                            byte_start: start,
+                            byte_end: end,
+                            is_continuation: false,
+                        }];
+                    }
                 }
 
                 // Preserve original byte offsets even when lowercasing expands a character.
